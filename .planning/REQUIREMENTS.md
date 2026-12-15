@@ -95,33 +95,33 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| INPUT-01 | — | Pending |
-| INPUT-02 | — | Pending |
-| PE-01 | — | Pending |
-| PE-02 | — | Pending |
-| DEC-01 | — | Pending |
-| ANL-01 | — | Pending |
-| ANL-02 | — | Pending |
-| LIFT-01 | — | Pending |
-| LIFT-02 | — | Pending |
-| LIFT-03 | — | Pending |
-| RT-01 | — | Pending |
-| RT-02 | — | Pending |
-| RT-03 | — | Pending |
-| RT-04 | — | Pending |
-| RT-05 | — | Pending |
-| RT-06 | — | Pending |
-| BLD-01 | — | Pending |
-| BLD-02 | — | Pending |
-| BLD-03 | — | Pending |
-| BLD-04 | — | Pending |
-| VER-01 | — | Pending |
-| VER-02 | — | Pending |
+| INPUT-01 | Phase 1 | Pending |
+| INPUT-02 | Phase 1 | Pending |
+| PE-01 | Phase 2 | Pending |
+| PE-02 | Phase 2 | Pending |
+| DEC-01 | Phase 2 | Pending |
+| ANL-01 | Phase 3 | Pending |
+| ANL-02 | Phase 3 | Pending |
+| LIFT-01 | Phase 4 | Pending |
+| LIFT-02 | Phase 7 | Pending |
+| LIFT-03 | Phase 8 | Pending |
+| RT-01 | Phase 4 | Pending |
+| RT-02 | Phase 6 | Pending |
+| RT-03 | Phase 10 | Pending |
+| RT-04 | Phase 11 | Pending |
+| RT-05 | Phase 10 | Pending |
+| RT-06 | Phase 11 | Pending |
+| BLD-01 | Phase 9 | Pending |
+| BLD-02 | Phase 9 | Pending |
+| BLD-03 | Phase 1 | Pending |
+| BLD-04 | Phase 9 | Pending |
+| VER-01 | Phase 5 | Pending |
+| VER-02 | Phase 9 | Pending |
 
 **Coverage:**
 - v1 requirements: 22 total
-- Mapped to phases: 0
-- Unmapped: 22 ⚠️
+- Mapped to phases: 22
+- Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-12-15*

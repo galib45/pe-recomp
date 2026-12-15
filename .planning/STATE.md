@@ -1,0 +1,70 @@
+---
+gsd_state_version: '1.0'
+status: planning
+progress:
+  total_phases: 11
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
+---
+
+# Project State
+
+## Project Reference
+
+See: .planning/PROJECT.md (updated 2026-12-15)
+
+**Core value:** Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working native Linux binary, with the lifter proven correct per function and each build's gaps reported.
+**Current focus:** Phase 1 - Toolkit skeleton and game input
+
+## Current Position
+
+Phase: 1 of 11 (Toolkit skeleton and game input)
+Plan: 0 of TBD in current phase
+Status: Ready to plan
+Last activity: 2026-12-15 - Roadmap created (11 phases, 22/22 v1 requirements mapped)
+
+Progress: [░░░░░░░░░░] 0%
+
+## Performance Metrics
+
+**Velocity:**
+- Total plans completed: 0
+- Average duration: -
+- Total execution time: 0 hours
+
+**By Phase:**
+
+| Phase | Plans | Total | Avg/Plan |
+|-------|-------|-------|----------|
+| - | - | - | - |
+
+## Accumulated Context
+
+### Decisions
+
+- Roadmap: 11 MVP vertical-slice phases on the Linux path; Windows and Android are milestone 2 and have no phases.
+- Roadmap: Phase 4 fixes the guest base-pointer contract and `zig cc` as the only codegen compiler.
+- Roadmap: x87 precision policy is decided in Phase 7, before any x87 lift.
+- Roadmap: SDL3 for the Linux backend (decided in Phase 10).
+
+### Pending Todos
+
+None yet.
+
+### Blockers/Concerns
+
+None yet.
+
+## Deferred Items
+
+| Category | Item | Status | Deferred At | Milestone |
+|----------|------|--------|-------------|-----------|
+| *(none)* | | | | |
+
+## Session Continuity
+
+Last session: 2026-12-15
+Stopped at: Roadmap created; awaiting approval
+Resume file: None
