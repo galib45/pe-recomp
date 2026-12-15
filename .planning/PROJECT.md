@@ -59,6 +59,7 @@ Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working na
 |----------|-----------|---------|
 | Output via textual LLVM IR, compiled with `zig cc` | Lets one lifted program target Linux, Windows and Android through LLVM backends; no LLVM C API link | — Pending |
 | Zig for the tool, C for runtimes | Chosen by the user; C runtimes match the reference projects | — Pending |
+| Guest memory 1:1 at the PE ImageBase (0x00400000), `.reloc` relocation as fallback | Lifted code embeds the original absolute addresses (immediates, data pointers, jump tables); pcrecomp uses the same fixed-base model with a relocation delta as fallback | — Pending |
 | Toolkit, not a single game | Game projects (such as thotd-recomp) own distribution formats, patches and playthrough verification | — Pending |
 | Milestone 1 verified by per-function oracle and coverage report | Verifies the lifter directly, without needing a full game run | — Pending |
 | Reference projects for learning only, no code copied | Keeps the project's own design and licensing clean | — Pending |

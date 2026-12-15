@@ -31,7 +31,7 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 ### Runtime
 
-- [ ] **RT-01**: Guest memory uses a base pointer, not fixed addresses, so the image is not tied to address `0x00400000`
+- [ ] **RT-01**: Guest memory maps the PE image 1:1 at its ImageBase (0x00400000 for the game), because lifted code uses the original absolute addresses; when that range cannot be reserved, the image is relocated from its `.reloc` table
 - [ ] **RT-02**: Win32 import shims are generated from the import table; an unimplemented import is stubbed and logged by name
 - [ ] **RT-03**: Video: the 640x480 framebuffer scales to a window, with a fullscreen toggle (Linux, SDL3)
 - [ ] **RT-04**: Audio: DirectSound-style buffers mix, play, stop and set volume (Linux)
