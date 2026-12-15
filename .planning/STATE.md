@@ -45,7 +45,7 @@ Progress: [░░░░░░░░░░] 0%
 ### Decisions
 
 - Roadmap: 11 MVP vertical-slice phases on the Linux path; Windows and Android are milestone 2 and have no phases.
-- Roadmap: Phase 4 fixes guest memory placement (1:1 at the PE ImageBase, `.reloc` relocation as fallback, per pcrecomp) and `zig cc` as the only codegen compiler.
+- Roadmap: Phase 4 fixes guest memory placement as build-time rebase (fixups applied to the image bytes, per pcrecomp `tools/pe/rebase.py`), with fixed 0x00400000 mapping as opt-in, and `zig cc` as the only codegen compiler.
 - Roadmap: x87 precision policy is decided in Phase 7, before any x87 lift.
 - Roadmap: SDL3 for the Linux backend (decided in Phase 10).
 

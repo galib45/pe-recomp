@@ -106,10 +106,10 @@ Target platforms: Linux first (milestone 1), then Windows and Android. 64-bit PE
 ## Stack Patterns by Variant
 
 - Target `x86_64-linux-gnu` with `zig cc -c -O2 foo.ll`; link the host with SDL3 built from the vendored source.
-- Guest memory: reserve the 32-bit guest space at `0x00400000` with `mmap` (`MAP_FIXED_NOREPLACE` or a `MAP_FIXED` reservation), as the existing project does.
-- Because the host is 64-bit, guest pointers stay 32-bit values. Keep them as `i32` guest VAs in the IR. In the default mapping the VA is the address, so no base is added. Only a relocated image (fallback, from the `.reloc` table) adds a delta.
+- Guest memory: the image is rebased at build time from its `.reloc` table (HIGHLOW fixups applied to the bytes), and the lifted code is emitted for the chosen base. Fixed mapping at `0x00400000` (`MAP_FIXED_NOREPLACE`) is an opt-in mode only.
+- Because the host is 64-bit, guest pointers stay 32-bit values. Keep them as `i32` guest VAs in the IR. The lifted code uses the rebased addresses directly, so no runtime delta is added.
 - Target `x86_64-windows-gnu`. The lifted code and the host runtime compile with the same `zig cc`.
-- Map guest memory with `VirtualAlloc` at `0x00400000` (native Windows, not Wine). Replace the Linux host with the Windows host in `src/`; the IR is the same.
+- Map guest memory with `VirtualAlloc` at the rebased base chosen for the game (native Windows, not Wine). Replace the Linux host with the Windows host in `src/`; the IR is the same.
 - Target `aarch64-linux-android` (arm64 phones) and `x86_64-linux-android` (emulator). Point `zig cc` at the NDK r30 sysroot.
 - Package the `.so` with Gradle, using SDL3's Android project template.
 - Keep the 27.2 NDK as the fallback (see Development Tools).

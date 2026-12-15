@@ -13,7 +13,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 - [ ] **Phase 1: Toolkit skeleton and game input** - One pinned command builds the toolkit and loads a user's extracted game folder and config
 - [ ] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
 - [ ] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
-- [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively on guest memory mapped at the PE image base (0x00400000)
+- [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, with the image rebased at build time from its `.reloc` table
 - [ ] **Phase 5: Per-function oracle** - User checks any lifted function against the original code under Unicorn
 - [ ] **Phase 6: Win32 import shims and logging stubs** - Lifted code calls Win32 imports through generated shims; unimplemented imports are logged by name
 - [ ] **Phase 7: x87 floating-point lifting** - x87 instructions lift and follow a written precision policy
@@ -68,20 +68,20 @@ Decision recorded in this phase: self-modifying-code policy (unsupported unless 
 **UI hint**: no
 
 ### Phase 4: Integer, flag and control-flow lifting
-**Goal**: A user can lift a real leaf function to textual LLVM IR and run it natively, with guest memory mapped at the PE image base (0x00400000), so the lifted code's absolute addresses are valid.
+**Goal**: A user can lift a real leaf function to textual LLVM IR and run it natively, with the image rebased at build time so every absolute address in the lifted code is valid for the chosen base.
 **Mode:** mvp
 **Depends on**: Phase 3
 **Requirements**: LIFT-01, RT-01
 **Success Criteria** (what must be TRUE):
   1. `lift --function <addr>` writes a `.ll` file covering integer, flag and control-flow instructions, with no `target triple` line
   2. The lifted `.ll` compiles with `zig cc -c -O2` and the resulting program prints the same result for a chosen leaf function as the original's known output
-  3. Guest addresses are the PE's own VAs (`i32`), and the image is mapped 1:1 at its ImageBase; when that range cannot be reserved, the same lifted program is relocated from the `.reloc` table and gives the same output
+  3. The build rebases the image by applying each `.reloc` HIGHLOW fixup to the bytes and records the linked ImageBase in the manifest; the same leaf function gives the same output when lifted and run at the chosen base and at a second base (shifted-base test), so a missed fixup shows up as a diff
   4. A grep test over the lifted output finds no `nsw` or `nuw` flags on guest arithmetic, and the test passes in the repo's test run
 **Plans**: TBD
 **UI hint**: no
 
 Spike (first plan task): `zig cc -c -O2` on real lifter output (not only a trivial `.ll`), with the final flags.
-Decisions recorded in this phase: guest memory placement (RT-01: 1:1 at the PE ImageBase, `.reloc`-based relocation as the fallback); `zig cc` as the only codegen compiler; eager vs lazy flags, decided by measuring the first hot loop.
+Decisions recorded in this phase: guest memory placement (RT-01: build-time rebase from the `.reloc` table; fixed 0x00400000 mapping is opt-in); `zig cc` as the only codegen compiler; eager vs lazy flags, decided by measuring the first hot loop.
 
 ### Phase 5: Per-function oracle
 **Goal**: A user can check any lifted function against the original code on random and edge-case inputs and see pass or fail.
@@ -182,7 +182,7 @@ Decision recorded in this phase: SDL backend. Recommendation: SDL 3.4.22 for Lin
 
 | Decision | Where it is resolved | Why there |
 |----------|----------------------|-----------|
-| Guest memory placement | Phase 4 (1:1 at the PE ImageBase; `.reloc` relocation as fallback) | Lifted code embeds absolute addresses, so the mapping must match the original VAs; fixed before the first lifted code |
+| Guest memory placement | Phase 4 (build-time rebase from `.reloc`; fixed 0x00400000 mapping opt-in) | Lifted code embeds absolute addresses; rebasing the bytes keeps correctness tied to the relocation table; fixed before the first lifted code |
 | Codegen tooling | Phase 4 (`zig cc` only) | Avoid system-clang version mixing (Clang 23 vs bundled 22.1.8) |
 | Zig `.ll` spike | Phase 4, first plan task | First real lifter output must compile with the pinned toolchain |
 | Zydis 32-bit spike | Phase 2, first plan task | Decoder is needed before any analysis |
