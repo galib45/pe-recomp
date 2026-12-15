@@ -14,10 +14,10 @@ Extend `inspect` with the full PE picture (headers, sections, imports, relocatio
 ## Implementation Decisions
 
 ### Decoder
-- **D-01:** Instruction decoding uses Zydis 4.1.1 with Zycore 1.5.0, vendored as C source and built with `zig cc`. Capstone 5.0.9 is a test-only oracle: it is never linked into the tool. The first plan task is a Zydis spike that decodes one real function of thotd in 32-bit mode. — **Reversibility:** costly — the lifter's operand model is built on Zydis.
+- **D-01:** Instruction decoding uses Zydis 4.1.1 with Zycore 1.5.2 (the version Zydis 4.1.1 pins), vendored as C source and built with `zig cc`. Capstone 5.0.9 is a test-only oracle: it is never linked into the tool. The first plan task is a Zydis spike that decodes one real function of thotd in 32-bit mode. — **Reversibility:** costly — the lifter's operand model is built on Zydis.
 
 ### Disassembly command
-- **D-02:** `disasm <hexVA> --len <bytes>` decodes exactly that many bytes starting at the address and prints each instruction with its address, raw bytes and text. The address and length are supplied by the user. — **Reversibility:** reversible.
+- **D-02:** `disasm <hexVA> --len <bytes>` decodes exactly that many bytes starting at the address and prints each instruction with its address, raw bytes and text. `<hexVA>` is the absolute virtual address (ImageBase plus RVA), so `0x00410000` is the start of thotd's code section. `inspect` prints both the RVA and the VA of each section. The address and length are supplied by the user. — **Reversibility:** reversible.
 - **D-03:** If the decoder hits bytes it cannot decode, the command prints the address and raw bytes as an error and exits non-zero. Nothing is skipped silently. Discovery of function boundaries is not part of this phase.
 
 ### Packer and DRM detection
@@ -75,7 +75,7 @@ Extend `inspect` with the full PE picture (headers, sections, imports, relocatio
 <specifics>
 ## Specific Ideas
 
-- Example invocation: `pe-recomp disasm 0x00401000 --len 64 game.exe`.
+- Example invocation: `pe-recomp disasm 0x00410000 --len 64 game.exe`.
 
 </specifics>
 

@@ -105,7 +105,7 @@ coverage:
     requirement: INPUT-01
     verification:
       - kind: human
-        ref: "user ran inspect on their extracted game folder: 8 sections, 10 import DLLs, gamebios.dll required, 39 data files, config=none"
+        ref: "user ran inspect on their extracted game folder: 8 sections, 11 import DLLs, gamebios.dll required, 39 data files, config=none"
         status: pass
     human_judgment: true
 
@@ -139,7 +139,7 @@ status: complete
 - With no `--config`, `pe-recomp.toml` beside the exe is loaded if present; otherwise the output has `config=none`.
 - Config errors exit 1 with `config: <file>: <key>: <reason>`, or `config: unsupported TOML construct: <construct> (<file>:<line>)`. The config is loaded before any stdout is written, so a config error leaves stdout empty.
 - 7 new tests pass. `zig build test`: 61/61.
-- Real game folder (user's extracted thotd game): 8 sections with the raw-size fallback where VirtualSize is 0, 10 import DLLs (9 system, `gamebios.dll` as required with its `required module:` line), 39 data files, `config=none`.
+- Real game folder (user's extracted thotd game): 8 sections with the raw-size fallback where VirtualSize is 0, 11 import DLLs (10 system, `gamebios.dll` as required with its `required module:` line), 39 data files, `config=none`.
 
 ## Task Commits
 
@@ -176,7 +176,7 @@ The fixture folder listing also showed two files my check created (`before`, `ou
 **Approved.** The user ran `./zig-out/bin/pe-recomp inspect` on their own extracted game folder (outside the repo). Output matched expectations:
 
 - 8 sections, with the raw-size fallback shown where VirtualSize is 0
-- 10 import DLLs: 9 system, and `gamebios.dll` as `kind=required` with its `required module:` line
+- 11 import DLLs: 10 system, and `gamebios.dll` as `kind=required` with its `required module:` line
 - 39 data files listed
 - `config=none` (no `pe-recomp.toml` beside the exe)
 
