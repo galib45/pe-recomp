@@ -1,0 +1,319 @@
+const std = @import("std");
+const toml = @import("toml.zig");
+const testing = std.testing;
+
+/// Config files larger than this are rejected before parsing (T-01-05).
+pub const max_bytes: usize = 1024 * 1024;
+
+pub const Failure = error{ ConfigInvalid, OutOfMemory };
+
+pub const Range = struct { start: u32, end: u32 };
+
+/// Per-game config as data. Owns its memory through `arena`.
+pub const Config = struct {
+    arena: std.heap.ArenaAllocator,
+    entry_points: []const u32 = &.{},
+    seeds: []const u32 = &.{},
+    skip_ranges: []const Range = &.{},
+    stub_names: []const []const u8 = &.{},
+
+    pub fn deinit(self: *Config) void {
+        self.arena.deinit();
+    }
+};
+
+/// Diagnostic filled on failure. `key` is copied into `key_buf` so it stays valid
+/// after the parser's memory is freed. Keep the ConfigError where you read it.
+pub const ConfigError = struct {
+    file: []const u8 = "",
+    key: ?[]const u8 = null,
+    construct: ?[]const u8 = null,
+    line: usize = 0,
+    reason: []const u8 = "",
+    key_buf: [160]u8 = undefined,
+
+    pub fn format(self: ConfigError, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.construct) |c| {
+            try w.print("config: unsupported TOML construct: {s} ({s}:{d})", .{ c, self.file, self.line });
+            return;
+        }
+        try w.print("config: {s}", .{self.file});
+        if (self.line != 0) try w.print(":{d}", .{self.line});
+        if (self.key) |k| try w.print(": {s}", .{k});
+        try w.print(": {s}", .{self.reason});
+    }
+};
+
+fn setKey(diag: *ConfigError, comptime fmt: []const u8, args: anytype) void {
+    const s: []const u8 = std.fmt.bufPrint(&diag.key_buf, fmt, args) catch "(key name too long)";
+    diag.key = s;
+}
+
+fn failReason(diag: *ConfigError, reason: []const u8) Failure {
+    diag.reason = reason;
+    return error.ConfigInvalid;
+}
+
+fn failKey(diag: *ConfigError, key: []const u8, reason: []const u8) Failure {
+    setKey(diag, "{s}", .{key});
+    return failReason(diag, reason);
+}
+
+/// Map a parsed TOML document onto the four D-04 lists. Unknown tables and keys are errors (D-05).
+pub fn parse(gpa: std.mem.Allocator, file: []const u8, source: []const u8, diag: *ConfigError) Failure!Config {
+    diag.* = .{ .file = file };
+    if (source.len > max_bytes) return failReason(diag, "config file exceeds 1 MiB");
+
+    var tdiag: toml.ParseError = .{};
+    var doc = toml.parse(gpa, source, &tdiag) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Syntax => {
+            diag.line = tdiag.line;
+            if (tdiag.key) |k| setKey(diag, "{s}", .{k});
+            return failReason(diag, tdiag.reason);
+        },
+        error.Unsupported => {
+            diag.line = tdiag.line;
+            diag.construct = tdiag.construct;
+            return error.ConfigInvalid;
+        },
+    };
+    defer doc.deinit();
+
+    var cfg = Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    errdefer cfg.deinit();
+    const a = cfg.arena.allocator();
+    for (doc.tables) |t| try applyTable(a, diag, &cfg, t);
+    return cfg;
+}
+
+/// Read a config file (read-only, 1 MiB cap enforced by the reader) and parse it.
+pub fn load(io: std.Io, gpa: std.mem.Allocator, path: []const u8, diag: *ConfigError) Failure!Config {
+    diag.* = .{ .file = path };
+    const source = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_bytes + 1)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return failReason(diag, "config file exceeds 1 MiB"),
+        else => return failReason(diag, "cannot read file"),
+    };
+    defer gpa.free(source);
+    return parse(gpa, path, source, diag);
+}
+
+fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Table) Failure!void {
+    if (std.mem.eql(u8, t.name, "entry")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "points")) return unknownKey(diag, t.name, e.key);
+            cfg.entry_points = try u32List(a, diag, "entry.points", e.value);
+        }
+    } else if (std.mem.eql(u8, t.name, "seeds")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "functions")) return unknownKey(diag, t.name, e.key);
+            cfg.seeds = try u32List(a, diag, "seeds.functions", e.value);
+        }
+    } else if (std.mem.eql(u8, t.name, "skip")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "ranges")) return unknownKey(diag, t.name, e.key);
+            cfg.skip_ranges = try rangeList(a, diag, e.value);
+        }
+    } else if (std.mem.eql(u8, t.name, "stubs")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "names")) return unknownKey(diag, t.name, e.key);
+            cfg.stub_names = try nameList(a, diag, e.value);
+        }
+    } else {
+        return failKey(diag, t.name, "unknown table");
+    }
+}
+
+fn unknownKey(diag: *ConfigError, table: []const u8, key: []const u8) Failure {
+    setKey(diag, "{s}.{s}", .{ table, key });
+    return failReason(diag, "unknown key");
+}
+
+fn u32List(a: std.mem.Allocator, diag: *ConfigError, key: []const u8, value: toml.Value) Failure![]const u32 {
+    switch (value) {
+        .empty_array => return &.{},
+        .int_array => |xs| {
+            const out = try a.alloc(u32, xs.len);
+            for (xs, 0..) |x, i| {
+                out[i] = std.math.cast(u32, x) orelse return failKey(diag, key, "value exceeds u32");
+            }
+            return out;
+        },
+        else => return failKey(diag, key, "expected an integer array"),
+    }
+}
+
+fn rangeList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure![]const Range {
+    const key = "skip.ranges";
+    switch (value) {
+        .empty_array => return &.{},
+        .table_array => |items| {
+            const out = try a.alloc(Range, items.len);
+            for (items, 0..) |item, i| {
+                var start: ?u64 = null;
+                var end: ?u64 = null;
+                for (item.fields) |f| {
+                    if (std.mem.eql(u8, f.key, "start")) {
+                        start = f.value;
+                    } else if (std.mem.eql(u8, f.key, "end")) {
+                        end = f.value;
+                    } else {
+                        return failKey(diag, key, "range fields must be start and end");
+                    }
+                }
+                const s = start orelse return failKey(diag, key, "range needs start");
+                const e = end orelse return failKey(diag, key, "range needs end");
+                if (e <= s) return failKey(diag, key, "end must be greater than start");
+                out[i] = .{
+                    .start = std.math.cast(u32, s) orelse return failKey(diag, key, "value exceeds u32"),
+                    .end = std.math.cast(u32, e) orelse return failKey(diag, key, "value exceeds u32"),
+                };
+            }
+            return out;
+        },
+        else => return failKey(diag, key, "expected an array of inline tables"),
+    }
+}
+
+fn validStubName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn nameList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure![]const []const u8 {
+    const key = "stubs.names";
+    switch (value) {
+        .empty_array => return &.{},
+        .string_array => |xs| {
+            const out = try a.alloc([]const u8, xs.len);
+            for (xs, 0..) |name, i| {
+                if (!validStubName(name)) {
+                    return failKey(diag, key, "stub name must use only letters, digits and underscore");
+                }
+                out[i] = try a.dupe(u8, name);
+            }
+            return out;
+        },
+        else => return failKey(diag, key, "expected a string array"),
+    }
+}
+
+const d04_example =
+    \\[entry]
+    \\points = [0x00401000]
+    \\
+    \\[seeds]
+    \\functions = [0x00402340]
+    \\
+    \\[skip]
+    \\ranges = [{ start = 0x00410000, end = 0x00410100 }]
+    \\
+    \\[stubs]
+    \\names = ["ExitProcess"]
+    \\
+;
+
+test "config: the D-04 example parses verbatim" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "d04.toml", d04_example, &diag);
+    defer cfg.deinit();
+    try testing.expectEqualSlices(u32, &.{0x401000}, cfg.entry_points);
+    try testing.expectEqualSlices(u32, &.{0x402340}, cfg.seeds);
+    try testing.expectEqual(@as(usize, 1), cfg.skip_ranges.len);
+    try testing.expectEqual(@as(u32, 0x410000), cfg.skip_ranges[0].start);
+    try testing.expectEqual(@as(u32, 0x410100), cfg.skip_ranges[0].end);
+    try testing.expectEqual(@as(usize, 1), cfg.stub_names.len);
+    try testing.expectEqualStrings("ExitProcess", cfg.stub_names[0]);
+}
+
+test "config: an unknown key in a known table names file and table.key" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[entry]\npionts = [1]\n", &diag),
+    );
+    try testing.expectEqualStrings("game.toml", diag.file);
+    try testing.expectEqualStrings("entry.pionts", diag.key.?);
+}
+
+test "config: an unknown table names the table" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[patches]\nx = 1\n", &diag),
+    );
+    try testing.expectEqualStrings("patches", diag.key.?);
+}
+
+test "config: a skip range whose end is not above its start fails at skip.ranges" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "g.toml", "[skip]\nranges = [{ start = 0x10, end = 0x10 }]\n", &diag),
+    );
+    try testing.expectEqualStrings("skip.ranges", diag.key.?);
+}
+
+test "config: an empty source gives four empty lists" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "empty.toml", "", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg.entry_points.len);
+    try testing.expectEqual(@as(usize, 0), cfg.seeds.len);
+    try testing.expectEqual(@as(usize, 0), cfg.skip_ranges.len);
+    try testing.expectEqual(@as(usize, 0), cfg.stub_names.len);
+}
+
+test "config: a file over 1 MiB is rejected before parsing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try gpa.alloc(u8, max_bytes + 1);
+    defer gpa.free(big);
+    @memset(big, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.toml", .data = big });
+    const path = try tmp.dir.realPathFileAlloc(io, "big.toml", gpa);
+    defer gpa.free(path);
+
+    var diag: ConfigError = .{};
+    try testing.expectError(error.ConfigInvalid, load(io, gpa, path, &diag));
+    try testing.expectEqualStrings("config file exceeds 1 MiB", diag.reason);
+    try testing.expect(diag.key == null);
+}
+
+test "config: a stub name outside letters, digits and underscore fails at stubs.names" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "g.toml", "[stubs]\nnames = [\"Exit-Process\"]\n", &diag),
+    );
+    try testing.expectEqualStrings("stubs.names", diag.key.?);
+}
+
+test "config: an unsupported construct formats as file and line" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "x.toml", "[entry]\npoints = [-1]\n", &diag),
+    );
+    const text = try std.fmt.allocPrint(testing.allocator, "{f}", .{diag});
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("config: unsupported TOML construct: negative integer (x.toml:2)", text);
+}
+
+test "config: a schema error formats as file, key and reason" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "x.toml", "[entry]\npionts = [1]\n", &diag),
+    );
+    const text = try std.fmt.allocPrint(testing.allocator, "{f}", .{diag});
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("config: x.toml: entry.pionts: unknown key", text);
+}

@@ -35,6 +35,7 @@ test {
     _ = @import("pe/pe32.zig");
     _ = @import("inspect.zig");
     _ = @import("config/toml.zig");
+    _ = @import("config/config.zig");
 }
 
 /// Dispatch argv (without the program name). Exit codes: 0 ok, 2 usage or unknown name, 3 reserved.
