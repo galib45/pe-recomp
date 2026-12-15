@@ -100,6 +100,195 @@ pub fn fixture(magic: u16, machine: u16) [fixture_len]u8 {
     return b;
 }
 
+/// Data directory slot 1 holds the import table.
+pub const dir_import: usize = 1;
+/// Data directory slot 13 holds the delay-load import table.
+pub const dir_delay_import: usize = 13;
+/// The Windows loader reads at most this many data directories (min of NumberOfRvaAndSizes and 16).
+pub const max_data_directories: usize = 16;
+
+/// One entry of the section table, with its name trimmed of trailing NULs.
+/// `name` points into the file bytes, so it lives as long as they do.
+pub const SectionInfo = struct {
+    name: []const u8,
+    virtual_size: u32,
+    virtual_address: u32,
+    size_of_raw_data: u32,
+    pointer_to_raw_data: u32,
+};
+
+pub const DataDirectory = struct {
+    rva: u32,
+    size: u32,
+};
+
+pub const Layout = struct {
+    sections: []SectionInfo,
+    dirs: []DataDirectory,
+
+    pub fn deinit(self: Layout, gpa: std.mem.Allocator) void {
+        gpa.free(self.sections);
+        gpa.free(self.dirs);
+    }
+};
+
+pub const LayoutError = error{ TruncatedHeader, TruncatedSections, OutOfMemory };
+
+pub fn layoutReason(err: LayoutError) []const u8 {
+    return switch (err) {
+        error.TruncatedHeader => "optional header data directories are outside the file",
+        error.TruncatedSections => "section table or section data is outside the file",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
+fn readU16(bytes: []const u8, at: usize) u16 {
+    return std.mem.readInt(u16, bytes[at..][0..2], .little);
+}
+
+fn readU32(bytes: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, bytes[at..][0..4], .little);
+}
+
+/// Size of a section for RVA mapping. The Watcom linker leaves VirtualSize 0,
+/// so fall back to SizeOfRawData (thotd native32.c:349-351).
+pub fn effectiveSectionSize(s: SectionInfo) u32 {
+    return if (s.virtual_size != 0) s.virtual_size else s.size_of_raw_data;
+}
+
+/// Map an RVA to a file offset through the section that contains it, or null if none does.
+pub fn rvaToOffset(sections: []const SectionInfo, rva: u32) ?u32 {
+    for (sections) |s| {
+        if (rva < s.virtual_address) continue;
+        const delta = rva - s.virtual_address;
+        if (delta >= effectiveSectionSize(s)) continue;
+        const off = @as(u64, s.pointer_to_raw_data) + delta;
+        if (off > std.math.maxInt(u32)) return null;
+        return @intCast(off);
+    }
+    return null;
+}
+
+/// The data directory at `index`, or an all-zero entry when the image does not declare it.
+pub fn directory(dirs: []const DataDirectory, index: usize) DataDirectory {
+    return if (index < dirs.len) dirs[index] else .{ .rva = 0, .size = 0 };
+}
+
+/// Read the data directories and the section table. Every offset is checked
+/// against the file length with u64 arithmetic before it is read.
+/// The returned slices are owned by the caller; free them with Layout.deinit.
+pub fn readLayout(gpa: std.mem.Allocator, bytes: []const u8, info: Info) LayoutError!Layout {
+    const len: u64 = bytes.len;
+    const pe_off: u64 = info.e_lfanew;
+    // Optional header starts after the PE signature (4) and COFF header (20).
+    const opt: u64 = pe_off + 24;
+
+    // NumberOfRvaAndSizes is at optional offset 92; the directory array starts at 96.
+    if (opt + 96 > len) return error.TruncatedHeader;
+    const declared: usize = readU32(bytes, @intCast(opt + 92));
+    const dir_count = @min(declared, max_data_directories);
+    if (opt + 96 + 8 * @as(u64, dir_count) > len) return error.TruncatedHeader;
+
+    const dirs = try gpa.alloc(DataDirectory, dir_count);
+    errdefer gpa.free(dirs);
+    for (dirs, 0..) |*d, i| {
+        const at: usize = @intCast(opt + 96 + 8 * @as(u64, i));
+        d.* = .{ .rva = readU32(bytes, at), .size = readU32(bytes, at + 4) };
+    }
+
+    // NumberOfSections is COFF offset 2; SizeOfOptionalHeader is COFF offset 16.
+    const section_count: usize = readU16(bytes, @intCast(pe_off + 6));
+    const opt_size: u64 = readU16(bytes, @intCast(pe_off + 20));
+    const table: u64 = opt + opt_size;
+    if (table + 40 * @as(u64, section_count) > len) return error.TruncatedSections;
+
+    const sections = try gpa.alloc(SectionInfo, section_count);
+    errdefer gpa.free(sections);
+    for (sections, 0..) |*s, i| {
+        const h: usize = @intCast(table + 40 * @as(u64, i));
+        const raw_size = readU32(bytes, h + 16);
+        const raw_ptr = readU32(bytes, h + 20);
+        if (raw_size != 0 and @as(u64, raw_ptr) + raw_size > len) return error.TruncatedSections;
+        s.* = .{
+            .name = trimName(bytes[h .. h + 8]),
+            .virtual_size = readU32(bytes, h + 8),
+            .virtual_address = readU32(bytes, h + 12),
+            .size_of_raw_data = raw_size,
+            .pointer_to_raw_data = raw_ptr,
+        };
+    }
+    return .{ .sections = sections, .dirs = dirs };
+}
+
+fn trimName(raw: []const u8) []const u8 {
+    const end = std.mem.indexOfScalar(u8, raw, 0) orelse raw.len;
+    return raw[0..end];
+}
+
+/// A section for the test fixture builder.
+pub const Section = struct {
+    name: []const u8,
+    virtual_size: u32 = 0,
+    virtual_address: u32 = 0,
+    size_of_raw_data: u32 = 0,
+    pointer_to_raw_data: u32 = 0,
+};
+
+/// What the test fixture builder puts in the image. `dirs` sets NumberOfRvaAndSizes.
+pub const Spec = struct {
+    sections: []const Section = &.{},
+    dirs: []const DataDirectory = &.{},
+    /// Minimum file length; the image is zero-padded up to it. 0 means header only.
+    file_len: usize = 0,
+};
+
+/// Build a PE32 image in memory from `spec`. Test use only; the caller frees the result.
+pub fn build(gpa: std.mem.Allocator, spec: Spec) ![]u8 {
+    std.debug.assert(spec.dirs.len <= max_data_directories);
+    const header_len = fixture_len + 40 * spec.sections.len;
+    const b = try gpa.alloc(u8, @max(header_len, spec.file_len));
+    @memset(b, 0);
+    b[0] = 'M';
+    b[1] = 'Z';
+    std.mem.writeInt(u32, b[e_lfanew_offset..][0..4], 0x80, .little);
+    b[128..132].* = .{ 'P', 'E', 0, 0 };
+    std.mem.writeInt(u16, b[132..134], machine_i386, .little);
+    std.mem.writeInt(u16, b[134..136], @intCast(spec.sections.len), .little);
+    std.mem.writeInt(u16, b[148..150], 0xe0, .little);
+    std.mem.writeInt(u16, b[152..154], magic_pe32, .little);
+    std.mem.writeInt(u32, b[244..248], @intCast(spec.dirs.len), .little);
+    for (spec.dirs, 0..) |d, i| {
+        std.mem.writeInt(u32, b[248 + 8 * i ..][0..4], d.rva, .little);
+        std.mem.writeInt(u32, b[252 + 8 * i ..][0..4], d.size, .little);
+    }
+    for (spec.sections, 0..) |s, i| {
+        const h = fixture_len + 40 * i;
+        const n = @min(s.name.len, 8);
+        @memcpy(b[h .. h + n], s.name[0..n]);
+        std.mem.writeInt(u32, b[h + 8 ..][0..4], s.virtual_size, .little);
+        std.mem.writeInt(u32, b[h + 12 ..][0..4], s.virtual_address, .little);
+        std.mem.writeInt(u32, b[h + 16 ..][0..4], s.size_of_raw_data, .little);
+        std.mem.writeInt(u32, b[h + 20 ..][0..4], s.pointer_to_raw_data, .little);
+    }
+    return b;
+}
+
+/// Import-walk fixture: `.text` at RVA 0x1000 (file 0x400, 0x400 bytes, holds DLL names) and
+/// `.idata` at RVA 0x2000 (file 0x800, `idata_raw` bytes). Slot 1 is `import`, slot 13 is `delay`.
+pub fn importImage(gpa: std.mem.Allocator, idata_raw: u32, import: DataDirectory, delay: DataDirectory) ![]u8 {
+    var dirs: [14]DataDirectory = undefined;
+    @memset(&dirs, .{ .rva = 0, .size = 0 });
+    dirs[dir_import] = import;
+    dirs[dir_delay_import] = delay;
+    const text: Section = .{ .name = ".text", .virtual_size = 0x400, .virtual_address = 0x1000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x400 };
+    const idata: Section = .{ .name = ".idata", .virtual_size = 0x400, .virtual_address = 0x2000, .size_of_raw_data = idata_raw, .pointer_to_raw_data = 0x800 };
+    return build(gpa, .{
+        .sections = &.{ text, idata },
+        .dirs = &dirs,
+        .file_len = 0x800 + @as(usize, idata_raw),
+    });
+}
+
 test "identify accepts a PE32 image with machine 0x14c and magic 0x10b" {
     const bytes = fixture(magic_pe32, machine_i386);
     var diag: Diag = .{};
@@ -188,4 +377,81 @@ test "identify rejects magic 0x107 as not PE32" {
         "not a PE file: optional header magic 0x107 is not PE32 (0x10b)",
         reason(error.NotPe32, diag, &buf),
     );
+}
+
+test "sections: a two-section fixture returns .text then .idata in table order" {
+    const gpa = testing.allocator;
+    const text: Section = .{ .name = ".text", .virtual_size = 0x400, .virtual_address = 0x1000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x400 };
+    const idata: Section = .{ .name = ".idata", .virtual_size = 0x400, .virtual_address = 0x2000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x800 };
+    const bytes = try build(gpa, .{ .sections = &.{ text, idata }, .file_len = 0xc00 });
+    defer gpa.free(bytes);
+    var diag: Diag = .{};
+    const info = try identify(bytes, &diag);
+    const layout = try readLayout(gpa, bytes, info);
+    defer layout.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), layout.sections.len);
+    try testing.expectEqualStrings(".text", layout.sections[0].name);
+    try testing.expectEqualStrings(".idata", layout.sections[1].name);
+    try testing.expectEqual(@as(u32, 0x2000), layout.sections[1].virtual_address);
+}
+
+test "effectiveSectionSize uses VirtualSize when non-zero and SizeOfRawData when it is zero" {
+    const watcom: SectionInfo = .{ .name = ".text", .virtual_size = 0, .virtual_address = 0, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0 };
+    try testing.expectEqual(@as(u32, 0x400), effectiveSectionSize(watcom));
+    var sized = watcom;
+    sized.virtual_size = 0x500;
+    try testing.expectEqual(@as(u32, 0x500), effectiveSectionSize(sized));
+}
+
+test "rvaToOffset maps an RVA inside a section to its file offset and misses outside it" {
+    const secs = [_]SectionInfo{.{ .name = ".text", .virtual_size = 0x400, .virtual_address = 0x1000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x400 }};
+    try testing.expectEqual(@as(?u32, 0x410), rvaToOffset(&secs, 0x1010));
+    try testing.expectEqual(@as(?u32, null), rvaToOffset(&secs, 0x1400));
+}
+
+test "a section whose raw range exceeds the file is rejected with TruncatedSections" {
+    const gpa = testing.allocator;
+    const text: Section = .{ .name = ".text", .virtual_size = 0x400, .virtual_address = 0x1000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x400 };
+    const bytes = try build(gpa, .{ .sections = &.{text} });
+    defer gpa.free(bytes);
+    var diag: Diag = .{};
+    const info = try identify(bytes, &diag);
+    try testing.expectError(error.TruncatedSections, readLayout(gpa, bytes, info));
+}
+
+test "data directories: 16 entries with import at 1 and delay at 13; a zero count gives none" {
+    const gpa = testing.allocator;
+    var dirs: [16]DataDirectory = undefined;
+    @memset(&dirs, .{ .rva = 0, .size = 0 });
+    dirs[dir_import] = .{ .rva = 0x2000, .size = 0x50 };
+    dirs[dir_delay_import] = .{ .rva = 0x2080, .size = 0x60 };
+    const bytes = try build(gpa, .{ .dirs = &dirs });
+    defer gpa.free(bytes);
+    var diag: Diag = .{};
+    const info = try identify(bytes, &diag);
+    const layout = try readLayout(gpa, bytes, info);
+    defer layout.deinit(gpa);
+    try testing.expectEqual(@as(usize, 16), layout.dirs.len);
+    try testing.expectEqual(@as(u32, 0x2000), layout.dirs[dir_import].rva);
+    try testing.expectEqual(@as(u32, 0x50), layout.dirs[dir_import].size);
+    try testing.expectEqual(@as(u32, 0x2080), layout.dirs[dir_delay_import].rva);
+
+    const none = try build(gpa, .{});
+    defer gpa.free(none);
+    const info0 = try identify(none, &diag);
+    const layout0 = try readLayout(gpa, none, info0);
+    defer layout0.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), layout0.dirs.len);
+    try testing.expectEqual(@as(u32, 0), directory(layout0.dirs, dir_import).rva);
+    try testing.expectEqual(@as(u32, 0), directory(layout0.dirs, dir_delay_import).size);
+}
+
+test "a section count of 0xFFFF in a 512-byte file is rejected with TruncatedSections" {
+    var big: [512]u8 = @splat(0);
+    const f = fixture(magic_pe32, machine_i386);
+    @memcpy(big[0..fixture_len], f[0..]);
+    std.mem.writeInt(u16, big[134..136], 0xffff, .little);
+    var diag: Diag = .{};
+    const info = try identify(&big, &diag);
+    try testing.expectError(error.TruncatedSections, readLayout(testing.allocator, &big, info));
 }
