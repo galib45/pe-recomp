@@ -30,7 +30,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 **Depends on**: Nothing (first phase)
 **Requirements**: BLD-03, INPUT-01, INPUT-02
 **Success Criteria** (what must be TRUE):
-  1. From a clean checkout, one documented command builds the toolkit with zig 0.17.1 and the tool reports the pinned toolchain version
+  1. From a clean checkout, one documented command builds the toolkit and the tool reports the zig version it used (no pin)
   2. User runs the tool on an extracted game folder and it reads the executable and data files; a folder with no 32-bit PE executable is rejected with a clear message
   3. The per-game config (entry points, seeds, skip list, stub list) is read as data only; an invalid config is reported by file and key, and nothing from it is executed
   4. Running the tool on a game folder leaves no game bytes in the repository (`git status` is clean; game-derived output directories are gitignored)

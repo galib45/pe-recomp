@@ -42,7 +42,7 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 - [ ] **BLD-01**: Toolkit splits lifted output into many translation units or IR files
 - [ ] **BLD-02**: Same input gives byte-identical output (no timestamps, no unordered iteration in the output)
-- [ ] **BLD-03**: Toolchain versions are pinned (zig 0.17.1 and its bundled LLVM), and one command builds from a clean checkout
+- [ ] **BLD-03**: One command builds from a clean checkout; the build reports the zig version it used (no pin; the project follows zig upgrades in its own code)
 - [ ] **BLD-04**: Build produces a native Linux executable with optimization on by default (`-O2`)
 
 ### Verification
@@ -66,6 +66,7 @@ Acknowledged and planned, but not in the current roadmap.
 - **ARCH-03**: Input-hash cache, so each stage reruns only when its input changes
 - **ARCH-04**: Symbol names from linker MAP, PDB, Ghidra or IDA merged into one name source
 - **ARCH-05**: Mod/hook override layer so behaviour changes do not require editing generated code
+- **ARCH-06**: Lift non-system DLLs that the game executable imports (detected and listed in Phase 1)
 
 ## Out of Scope
 

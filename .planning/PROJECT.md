@@ -51,7 +51,7 @@ Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working na
 - **Input**: user-supplied, already-extracted game files; nothing copyrighted is committed — legal and distribution reasons
 - **Scope**: 32-bit x86 Windows only for now — 64-bit deferred
 - **Platforms**: Linux first; Windows and Android are later milestones — sequencing
-- **Toolchain**: zig 0.17.1 with its bundled LLVM, pinned — reproducible builds
+- **Toolchain**: not pinned; the build reports the zig version it used, and the project follows zig upgrades in its own code
 
 ## Key Decisions
 
