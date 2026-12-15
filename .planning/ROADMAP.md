@@ -10,7 +10,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 - Integer phases (1, 2, 3): Planned milestone work
 - Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
 
-- [ ] **Phase 1: Toolkit skeleton and game input** - One pinned command builds the toolkit and loads a user's extracted game folder and config
+- [ ] **Phase 1: Toolkit skeleton and game input** - One command builds the toolkit and loads a user's extracted game folder and config
 - [ ] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
 - [ ] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
 - [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, with the image rebased at build time from its `.reloc` table
@@ -25,13 +25,13 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 ## Phase Details
 
 ### Phase 1: Toolkit skeleton and game input
-**Goal**: A user can build the toolkit with one pinned command from a clean checkout and point it at their own extracted game folder and per-game config.
+**Goal**: A user can build the toolkit with one command from a clean checkout and point it at their own game executable and per-game config.
 **Mode:** mvp
 **Depends on**: Nothing (first phase)
 **Requirements**: BLD-03, INPUT-01, INPUT-02
 **Success Criteria** (what must be TRUE):
   1. From a clean checkout, one documented command builds the toolkit and the tool reports the zig version it used (no pin)
-  2. User runs the tool on an extracted game folder and it reads the executable and data files; a folder with no 32-bit PE executable is rejected with a clear message
+  2. User runs `inspect` on a game executable and the tool reads its headers and lists the data files in its folder; an input that is not a 32-bit PE executable (including a folder) is rejected with a clear message
   3. The per-game config (entry points, seeds, skip list, stub list) is read as data only; an invalid config is reported by file and key, and nothing from it is executed
   4. Running the tool on a game folder leaves no game bytes in the repository (`git status` is clean; game-derived output directories are gitignored)
 **Plans**: TBD

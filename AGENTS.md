@@ -16,7 +16,7 @@ Target platforms: Linux first (milestone 1), then Windows and Android. 64-bit PE
 - **Input**: user-supplied, already-extracted game files; nothing copyrighted is committed — legal and distribution reasons
 - **Scope**: 32-bit x86 Windows only for now — 64-bit deferred
 - **Platforms**: Linux first; Windows and Android are later milestones — sequencing
-- **Toolchain**: zig 0.17.1 with its bundled LLVM, pinned — reproducible builds
+- **Toolchain**: not pinned; the build reports the zig version it used, and the project follows zig upgrades in its own code
 
 <!-- GSD:project-end -->
 
@@ -30,7 +30,7 @@ Target platforms: Linux first (milestone 1), then Windows and Android. 64-bit PE
 
 | Technology | Version | Purpose | Why Recommended |
 |------------|---------|---------|-----------------|
-| **Zig** | **0.17.1** (stable, 2026-11-02) | The tool: PE loader, x86 lifter, IR emitter, build driver. Also the cross C compiler (`zig cc`) and build system (`build.zig`). | Matches the pin in `thotd-recomp` (0.17.1), so both projects can share one toolchain. Zig cross-compiles to Linux, Windows and Android targets from one host with no per-platform toolchain setup. Confidence: HIGH (official download page, release notes). |
+| **Zig** | **0.17.1** (stable, 2026-11-02) | The tool: PE loader, x86 lifter, IR emitter, build driver. Also the cross C compiler (`zig cc`) and build system (`build.zig`). | Same version as `thotd-recomp` today; not pinned, so the project follows zig upgrades in its own code. Zig cross-compiles to Linux, Windows and Android targets from one host with no per-platform toolchain setup. Confidence: HIGH (official download page, release notes). |
 | **LLVM/Clang as bundled by Zig** | **22.1.8** (inside Zig 0.17.1; `zig cc` is Clang 22.1.8) | Codegen from lifted IR to object files, via `zig cc -c foo.ll`. | Using the compiler Zig ships avoids version drift. Zig 0.17.1 already accepts textual `.ll` input: I verified `zig cc -c -O2 add.ll` produces an x86-64 ELF object locally. Confidence: HIGH. |
 | **Textual LLVM IR (`.ll`)** | LLVM 22 syntax (what `zig cc` accepts) | The lift output. Our Zig code writes `.ll` text, one file per module or function group. | Emitting text keeps the Zig tool free of any LLVM C API link dependency, so LLVM version churn does not break the tool. Zig's own roadmap (release notes, item 7) moves away from linking LLVM as a library toward a process dependency on Clang, so a text pipeline is the future-proof choice. Confidence: HIGH for the mechanism, verified by probe. |
 | **Zydis** | **4.1.1** (tag `v4.1.1`, 2025-02-16; needs Zycore ≥ 1.5.0) | x86 instruction decoding (32-bit legacy mode) for the lifter. | Mature, MIT-licensed C library with an amalgamated build, so it drops into `build.zig` as C source. Its decoded-instruction struct gives operands, implicit registers and flag effects, which the lifter needs. Confidence: HIGH for version and C-source form; MEDIUM-HIGH for the feature match, from documentation rather than a test build here. |
@@ -58,7 +58,7 @@ Target platforms: Linux first (milestone 1), then Windows and Android. 64-bit PE
 
 ## Installation
 
-# Toolchain (pin to the same version as thotd-recomp)
+# Toolchain (not pinned; currently the same version as thotd-recomp)
 
 # Zig 0.17.1 from https://ziglang.org/download/ (verify the minisign signature)
 
@@ -139,7 +139,7 @@ Target platforms: Linux first (milestone 1), then Windows and Android. 64-bit PE
 - https://api.github.com/repos/lifting-bits/mcsema — archived; last release v3.0.26 (2021); last push 2022-04-26. HIGH.
 - https://api.github.com/repos/android/ndk/releases/latest — NDK `r30`. HIGH for version; MEDIUM on Zig compatibility (untested).
 - Local probe (this machine): `zig version` → 0.17.1; `zig cc -c -O2 add.ll` → ELF x86-64 object; warning about overriding module target triple; `clang --version` → 23.1.5. HIGH (direct test).
-- `/home/galib/recomp-builds/thotd-recomp/README.md` — existing pins (Zig 0.17.1, NDK 27.2.12479018, SDL2 on Linux and Android, Wine not supported, `0x00400000` mapping issue). HIGH (project's own statement).
+- `/home/galib/recomp-builds/thotd-recomp/README.md` — existing versions (Zig 0.17.1, NDK 27.2.12479018, SDL2 on Linux and Android, Wine not supported, `0x00400000` mapping issue). HIGH (project's own statement).
 
 <!-- GSD:stack-end -->
 
