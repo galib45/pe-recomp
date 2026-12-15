@@ -31,7 +31,7 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 ### Runtime
 
-- [ ] **RT-01**: The lifter rebases each game image at build time: every `.reloc` HIGHLOW (and, for 64-bit later, DIR64) fixup is applied to the image bytes, and the lifted code is emitted for the chosen base (default a base free on all hosts, configurable per game). The linked ImageBase is recorded in the build manifest. Fixed mapping at 0x00400000 stays an opt-in mode
+- [ ] **RT-01**: The lifter rebases each game image at build time: every `.reloc` HIGHLOW (and, for 64-bit later, DIR64) fixup is applied to the image bytes, and the lifted code is emitted for the chosen base (default image base 0x10000000, configurable per game; the whole guest range must be reservable at startup, otherwise the tool stops and names the range). The linked ImageBase is recorded in the build manifest. Fixed mapping at 0x00400000 stays an opt-in mode
 - [ ] **RT-02**: Win32 import shims are generated from the import table; an unimplemented import is stubbed and logged by name
 - [ ] **RT-03**: Video: the 640x480 framebuffer scales to a window, with a fullscreen toggle (Linux, SDL3)
 - [ ] **RT-04**: Audio: DirectSound-style buffers mix, play, stop and set volume (Linux)

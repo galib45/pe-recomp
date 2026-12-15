@@ -59,7 +59,7 @@ Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working na
 |----------|-----------|---------|
 | Output via textual LLVM IR, compiled with `zig cc` | Lets one lifted program target Linux, Windows and Android through LLVM backends; no LLVM C API link | — Pending |
 | Zig for the tool, C for runtimes | Chosen by the user; C runtimes match the reference projects | — Pending |
-| Guest image rebased at build time from the `.reloc` table; fixed 0x00400000 mapping is opt-in | Correctness then depends only on the relocation table, not on decoding each operand; avoids runtime delta (`GVA`) at every address use; verified by a shifted-base test (2026-12-15 experiment on thotd: 50,632 of 50,632 fixups consistent) | — Pending |
+| Guest image rebased at build time from the `.reloc` table; fixed 0x00400000 mapping is opt-in | Correctness then depends only on the relocation table, not on decoding each operand; avoids runtime delta (`GVA`) at every address use; verified by a shifted-base test (2026-12-15 experiment on thotd: 50,632 of 50,632 fixups consistent). Default image base 0x10000000: free on this Linux host for a 16 MB span at every candidate tested, clear of the Wine range 0x00332000–0x00430000, and below the 0x70000000 region used by Android's ART boot image. Windows and Android still need a reservation check | — Pending |
 | Toolkit, not a single game | Game projects (such as thotd-recomp) own distribution formats, patches and playthrough verification | — Pending |
 | Milestone 1 verified by per-function oracle and coverage report | Verifies the lifter directly, without needing a full game run | — Pending |
 | Reference projects for learning only, no code copied | Keeps the project's own design and licensing clean | — Pending |

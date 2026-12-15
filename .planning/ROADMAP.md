@@ -182,7 +182,7 @@ Decision recorded in this phase: SDL backend. Recommendation: SDL 3.4.22 for Lin
 
 | Decision | Where it is resolved | Why there |
 |----------|----------------------|-----------|
-| Guest memory placement | Phase 4 (build-time rebase from `.reloc`; fixed 0x00400000 mapping opt-in) | Lifted code embeds absolute addresses; rebasing the bytes keeps correctness tied to the relocation table; fixed before the first lifted code |
+| Guest memory placement | Phase 4 (build-time rebase from `.reloc`, default image base 0x10000000; fixed 0x00400000 mapping opt-in) | Lifted code embeds absolute addresses; rebasing the bytes keeps correctness tied to the relocation table; fixed before the first lifted code |
 | Codegen tooling | Phase 4 (`zig cc` only) | Avoid system-clang version mixing (Clang 23 vs bundled 22.1.8) |
 | Zig `.ll` spike | Phase 4, first plan task | First real lifter output must compile with the pinned toolchain |
 | Zydis 32-bit spike | Phase 2, first plan task | Decoder is needed before any analysis |
