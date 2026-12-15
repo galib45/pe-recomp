@@ -1,6 +1,7 @@
 const std = @import("std");
 const pe32 = @import("pe/pe32.zig");
 const imports = @import("pe/imports.zig");
+const config = @import("config/config.zig");
 const testing = std.testing;
 
 /// `inspect <path>`: identify the executable and print what was found.
@@ -13,10 +14,30 @@ pub fn runWith(
     args: []const []const u8,
 ) u8 {
     if (args.len == 0) {
-        err.print("inspect: missing path; usage: pe-recomp inspect <exe>\n", .{}) catch {};
+        err.print("inspect: missing path; usage: pe-recomp inspect <exe> [--config <file>]\n", .{}) catch {};
         return 2;
     }
     const path = args[0];
+
+    // Options come after the path. Usage errors are reported before any file is read.
+    var explicit_config: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (!std.mem.eql(u8, args[i], "--config")) {
+            err.print("inspect: unknown argument '{s}'; usage: pe-recomp inspect <exe> [--config <file>]\n", .{args[i]}) catch {};
+            return 2;
+        }
+        if (explicit_config != null) {
+            err.print("inspect: --config given more than once; usage: pe-recomp inspect <exe> [--config <file>]\n", .{}) catch {};
+            return 2;
+        }
+        if (i + 1 >= args.len) {
+            err.print("inspect: --config needs a path; usage: pe-recomp inspect <exe> [--config <file>]\n", .{}) catch {};
+            return 2;
+        }
+        explicit_config = args[i + 1];
+        i += 1;
+    }
 
     // A directory is not an executable: reject it before trying to read it as one.
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |e| {
@@ -63,6 +84,26 @@ pub fn runWith(
     };
     defer gpa.free(dlls);
 
+    // The config is read only after the exe is identified and accepted (a rejected exe never reads one).
+    // It is loaded before anything is printed, so a config error leaves stdout empty.
+    const cfg_path = resolveConfigPath(io, gpa, path, explicit_config) catch |e| {
+        err.print("inspect: {s}: cannot check config ({s})\n", .{ path, @errorName(e) }) catch {};
+        return 1;
+    };
+    defer if (cfg_path) |p| gpa.free(p);
+    var cfg_file: ?config.Config = null;
+    defer if (cfg_file) |*c| c.deinit();
+    if (cfg_path) |p| {
+        var cdiag: config.ConfigError = .{};
+        cfg_file = config.load(io, gpa, p, &cdiag) catch |e| {
+            switch (e) {
+                error.ConfigInvalid => err.print("{f}\n", .{cdiag}) catch {},
+                error.OutOfMemory => err.print("inspect: config: out of memory\n", .{}) catch {},
+            }
+            return 1;
+        };
+    }
+
     out.print("file={s}\nsize={d}\nmachine=0x{x}\nmagic=0x{x}\n", .{
         path, bytes.len, info.machine, info.magic,
     }) catch {};
@@ -75,7 +116,44 @@ pub fn runWith(
         err.print("inspect: {s}: cannot list folder ({s})\n", .{ folder, @errorName(e) }) catch {};
         return 1;
     };
+
+    if (cfg_file) |*c| {
+        printConfig(out, cfg_path.?, c);
+    } else {
+        out.print("config=none\n", .{}) catch {};
+    }
     return 0;
+}
+
+const default_config_name = "pe-recomp.toml";
+
+/// The config to read: `--config <file>` as given (not checked here; a missing file is a load error),
+/// else `pe-recomp.toml` beside the executable if it exists, else null. Returns an owned copy.
+fn resolveConfigPath(io: std.Io, gpa: std.mem.Allocator, exe_path: []const u8, explicit: ?[]const u8) !?[]u8 {
+    if (explicit) |p| return try gpa.dupe(u8, p);
+    const folder = std.fs.path.dirname(exe_path) orelse ".";
+    const candidate = try std.fs.path.join(gpa, &.{ folder, default_config_name });
+    errdefer gpa.free(candidate);
+    _ = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch |e| switch (e) {
+        error.FileNotFound => {
+            gpa.free(candidate);
+            return null;
+        },
+        else => return e,
+    };
+    return candidate;
+}
+
+/// The `config=` block: the path, the count line, then one line per entry, seed, skip range and stub.
+fn printConfig(out: *std.Io.Writer, path: []const u8, cfg: *const config.Config) void {
+    out.print("config={s}\n", .{path}) catch {};
+    out.print("config.entry_points={d} config.seeds={d} config.skip_ranges={d} config.stub_names={d}\n", .{
+        cfg.entry_points.len, cfg.seeds.len, cfg.skip_ranges.len, cfg.stub_names.len,
+    }) catch {};
+    for (cfg.entry_points) |v| out.print("entry=0x{x:0>8}\n", .{v}) catch {};
+    for (cfg.seeds) |v| out.print("seed=0x{x:0>8}\n", .{v}) catch {};
+    for (cfg.skip_ranges) |r| out.print("skip=0x{x:0>8}-0x{x:0>8}\n", .{ r.start, r.end }) catch {};
+    for (cfg.stub_names) |n| out.print("stub={s}\n", .{n}) catch {};
 }
 
 /// One `section=` line per section, in table order. A zero VirtualSize prints the raw size used instead.
@@ -411,4 +489,177 @@ test "inspect rejects an import RVA outside every section with the stated line a
     defer errw.deinit();
     try testing.expectEqual(@as(u8, 1), try runOnBytes(gpa, bytes, &out, &errw));
     try testing.expect(std.mem.endsWith(u8, errw.written(), ": rejected: import directory RVA not in any section\n"));
+}
+
+const full_cfg =
+    \\[entry]
+    \\points = [0x00401000]
+    \\
+    \\[seeds]
+    \\functions = [0x00402340]
+    \\
+    \\[skip]
+    \\ranges = [{ start = 0x00410000, end = 0x00410100 }]
+    \\
+    \\[stubs]
+    \\names = ["ExitProcess"]
+    \\
+;
+
+test "inspect --config prints the count line and one line per config entry" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = pe32.fixture(0x10b, 0x14c);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = &image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cfg.toml", .data = full_cfg });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "cfg.toml", gpa);
+    defer gpa.free(cfg_path);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ exe, "--config", cfg_path };
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out.writer, &errw.writer, &args));
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text, "config.entry_points=1 config.seeds=1 config.skip_ranges=1 config.stub_names=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "entry=0x00401000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "seed=0x00402340\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "skip=0x00410000-0x00410100\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "stub=ExitProcess\n") != null);
+    // The config block comes after the file summary.
+    try testing.expect(std.mem.indexOf(u8, text, "machine=0x14c").? < std.mem.indexOf(u8, text, "config.entry_points=").?);
+}
+
+test "inspect loads pe-recomp.toml beside the executable when no --config is given" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = pe32.fixture(0x10b, 0x14c);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = &image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pe-recomp.toml", .data = "[entry]\npoints = [0x00401000]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{exe};
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "entry=0x00401000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "config=none\n") == null);
+}
+
+test "inspect prints config=none when no pe-recomp.toml is beside the executable" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = pe32.fixture(0x10b, 0x14c);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = &image });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{exe};
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "config=none\n") != null);
+}
+
+test "inspect --config with an unknown key prints the file and key and exits 1" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = pe32.fixture(0x10b, 0x14c);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = &image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.toml", .data = "[entry]\npionts = [1]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "bad.toml", gpa);
+    defer gpa.free(cfg_path);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ exe, "--config", cfg_path };
+    try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out.writer, &errw.writer, &args));
+    const expected = try std.fmt.allocPrint(gpa, "config: {s}: entry.pionts: unknown key\n", .{cfg_path});
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, errw.written());
+}
+
+test "inspect --config with no following path returns 2 with a usage message" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = pe32.fixture(0x10b, 0x14c);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = &image });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ exe, "--config" };
+    try testing.expectEqual(@as(u8, 2), runWith(io, gpa, &out.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "usage: pe-recomp inspect <exe> [--config <file>]") != null);
+}
+
+test "inspect rejects a non-PE exe before reading an invalid config" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = "this is not an executable\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.toml", .data = "[entry]\npionts = [1]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "bad.toml", gpa);
+    defer gpa.free(cfg_path);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ exe, "--config", cfg_path };
+    try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "rejected: not a PE file") != null);
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "config:") == null);
+}
+
+test "inspect --config with a negative integer prints the unsupported construct and exits 1" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = pe32.fixture(0x10b, 0x14c);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = &image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "neg.toml", .data = "[entry]\npoints = [-1]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "neg.toml", gpa);
+    defer gpa.free(cfg_path);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ exe, "--config", cfg_path };
+    try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out.writer, &errw.writer, &args));
+    const expected = try std.fmt.allocPrint(gpa, "config: unsupported TOML construct: negative integer ({s}:2)\n", .{cfg_path});
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, errw.written());
 }
