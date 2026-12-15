@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const inspect = @import("inspect.zig");
 
 /// Everything a subcommand needs from the process. Writers are owned by main.
 pub const Ctx = struct {
@@ -19,18 +20,20 @@ const Command = struct {
 };
 
 const commands = [_]Command{
-    .{ .name = "inspect", .handler = inspectStub },
+    .{ .name = "inspect", .handler = inspectHandler },
     .{ .name = "analyze", .handler = null },
     .{ .name = "lift", .handler = null },
 };
 
 const usage_line = "usage: pe-recomp inspect <exe> | analyze <x> | lift <x> | --version\n";
 
-/// Temporary until Task 2 wires in src/inspect.zig.
-fn inspectStub(ctx: Ctx, args: []const []const u8) u8 {
-    _ = args;
-    ctx.err.print("pe-recomp: inspect: not implemented yet\n", .{}) catch {};
-    return 1;
+fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
+    return inspect.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
+}
+
+test {
+    _ = @import("pe/pe32.zig");
+    _ = @import("inspect.zig");
 }
 
 /// Dispatch argv (without the program name). Exit codes: 0 ok, 2 usage or unknown name, 3 reserved.
