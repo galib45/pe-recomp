@@ -33,6 +33,7 @@ fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
 
 test {
     _ = @import("pe/pe32.zig");
+    _ = @import("pe/imports.zig");
     _ = @import("inspect.zig");
     _ = @import("config/toml.zig");
     _ = @import("config/config.zig");
