@@ -34,6 +34,7 @@ fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
 test {
     _ = @import("pe/pe32.zig");
     _ = @import("inspect.zig");
+    _ = @import("config/toml.zig");
 }
 
 /// Dispatch argv (without the program name). Exit codes: 0 ok, 2 usage or unknown name, 3 reserved.
