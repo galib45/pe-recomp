@@ -2,13 +2,13 @@
 
 ## What This Is
 
-A reusable static-recompilation toolchain. It lifts 32-bit x86 Windows (PE) programs to LLVM IR, then builds them into native applications for Linux, Windows and Android. The game's own code runs natively, with its Win32 and DirectX calls routed to a host runtime. It is written in Zig, with the host runtimes in C.
+A reusable static-recompilation toolkit. It lifts 32-bit x86 Windows (PE) programs to LLVM IR and builds them into native applications. Individual game projects (such as `thotd-recomp`) use it as a library-like toolkit, and supply their own distribution handling, game-specific patches and verification. It is written in Zig, with the host runtimes in C.
 
-The first target program is *The House of the Dead* (SEGA, 1998, Win32), built by the existing `thotd-recomp` project. This project's output will be compared against that project's output.
+Target platforms: Linux first (milestone 1), then Windows and Android. 64-bit PE comes later.
 
 ## Core Value
 
-Turn a user-supplied 32-bit Windows game into a working native build on Linux, reliably and reproducibly. If the thotd-recomp full playthrough does not work end-to-end, nothing else matters.
+Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working native Linux binary, with the lifter proven correct per function and each build's gaps reported. If the lifter is not correct, nothing built on it works.
 
 ## Requirements
 
@@ -18,17 +18,21 @@ Turn a user-supplied 32-bit Windows game into a working native build on Linux, r
 
 ### Active
 
-- [ ] Lift 32-bit x86 PE code to LLVM IR using Zig tooling
-- [ ] Build native Linux executables from the lifted IR
-- [ ] C host runtime that maps Win32 and DirectX calls to the host platform (Linux first)
-- [ ] thotd-recomp is fully playable end-to-end on Linux (first milestone)
-- [ ] Accept the user's own game copy in any of: disc image (`.cue`/`.bin`), ISO, zip, or extracted folder
-- [ ] Compare output against the existing thotd-recomp build to verify correctness
-- [ ] Build native Windows executables from the lifted IR
-- [ ] Build native Android executables from the lifted IR
+- [ ] Load an already-extracted 32-bit PE game folder and parse it (headers, sections, imports, relocations)
+- [ ] Decode x86-32 (including x87 and SSE) and lift to textual LLVM IR
+- [ ] Generate Win32 import shims from the import table; log and stub anything unimplemented
+- [ ] Linux host runtime in C: video (windowed and fullscreen), DirectSound-style audio, input (including DirectInput light gun), settings
+- [ ] Per-function oracle (Unicorn) verifies lifted code against the original
+- [ ] Per-build coverage report (unknown instructions, unresolved imports and indirect sites, function count)
+- [ ] Split, deterministic output from a pinned toolchain, built with one command
+- [ ] Windows native target (milestone 2)
+- [ ] Android native target (milestone 2)
 
 ### Out of Scope
 
+- Extracting disc images (`.cue`/`.bin`), ISO and zip inputs — game-specific distribution formats, owned by the game projects
+- Game-specific binary patches (for example no-CD) — owned by the game projects
+- Deterministic replay and diff against thotd-recomp — owned by the thotd project
 - Shipping any game files or assets in the repository — the user always supplies their own copy — legal and distribution reasons
 - 64-bit Windows programs — deferred to a later milestone
 - Copying code from pcrecomp, the recomp-kit fork, xboxrecomp, n64recomp or rexglue — they are references for learning only
@@ -36,25 +40,27 @@ Turn a user-supplied 32-bit Windows game into a working native build on Linux, r
 
 ## Context
 
-- **Existing work:** `/home/galib/recomp-builds/thotd-recomp` is a working static recompilation of The House of the Dead. It uses a Python lifter that writes C, plus a C host runtime (SDL2 on Linux and Android, the Windows API on Windows), built with zig. It is in early alpha. Its README and `AGENTS.md` describe the current pipeline.
+- **Existing work:** `/home/galib/recomp-builds/thotd-recomp` is a working static recompilation of The House of the Dead. It uses a Python lifter that writes C, plus a C host runtime (SDL2 on Linux and Android, the Windows API on Windows), built with zig. It is in early alpha. Its README and `AGENTS.md` describe the current pipeline. It is the comparison baseline and the first game project to consume this toolkit.
 - **References:** pcrecomp (sp00nznet), the recomp-kit fork, xboxrecomp, n64recomp and rexglue. All are for studying design only.
-- **Target game (first):** The House of the Dead. Distribution formats differ per title: this one ships as a `.cue`/`.bin` disc image, but others may ship as ISO, zip, or an extracted folder.
-- **Known gap:** the existing project has not yet been played start to finish. Its Windows, Android and some host features are only partly verified.
+- **Distribution formats differ per title:** The House of the Dead ships as a `.cue`/`.bin` disc image; others may ship as ISO, zip or an extracted folder. Each game project handles its own format.
+- **Known gap:** the existing thotd-recomp has not yet been played start to finish. Its Windows, Android and some host features are only partly verified.
 
 ## Constraints
 
 - **Language**: Zig for the tool, C for host runtimes — chosen by the user
-- **Input**: user-supplied game files only; nothing copyrighted is committed — legal and distribution reasons
+- **Input**: user-supplied, already-extracted game files; nothing copyrighted is committed — legal and distribution reasons
 - **Scope**: 32-bit x86 Windows only for now — 64-bit deferred
-- **Platforms**: Linux first; Windows and Android are later targets — milestone sequencing
+- **Platforms**: Linux first; Windows and Android are later milestones — sequencing
+- **Toolchain**: zig 0.17.1 with its bundled LLVM, pinned — reproducible builds
 
 ## Key Decisions
 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
-| Output via LLVM IR | Lets one lifted program target Linux, Windows and Android through LLVM backends | — Pending |
+| Output via textual LLVM IR, compiled with `zig cc` | Lets one lifted program target Linux, Windows and Android through LLVM backends; no LLVM C API link | — Pending |
 | Zig for the tool, C for runtimes | Chosen by the user; C runtimes match the reference projects | — Pending |
-| First milestone: thotd-recomp full playthrough on Linux | A concrete end-to-end test; the existing project gives a comparison baseline | — Pending |
+| Toolkit, not a single game | Game projects (such as thotd-recomp) own distribution formats, patches and playthrough verification | — Pending |
+| Milestone 1 verified by per-function oracle and coverage report | Verifies the lifter directly, without needing a full game run | — Pending |
 | Reference projects for learning only, no code copied | Keeps the project's own design and licensing clean | — Pending |
 | User supplies their own game files | No copyrighted content in the repo | — Pending |
 
@@ -76,4 +82,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-15 after initialization*
+*Last updated: 2026-12-15 after requirements scoping*
