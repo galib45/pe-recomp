@@ -9,8 +9,8 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 ### Input
 
-- [ ] **INPUT-01**: Toolkit loads an already-extracted 32-bit PE game folder (executable plus data files) as its input
-- [ ] **INPUT-02**: Toolkit reads a per-game config file (entry points, function seeds, skip list, stub list) that is data-only
+- [x] **INPUT-01**: Toolkit loads an already-extracted 32-bit PE game folder (executable plus data files) as its input
+- [x] **INPUT-02**: Toolkit reads a per-game config file (entry points, function seeds, skip list, stub list) that is data-only
 
 ### PE Parsing
 
@@ -42,7 +42,7 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 - [ ] **BLD-01**: Toolkit splits lifted output into many translation units or IR files
 - [ ] **BLD-02**: Same input gives byte-identical output (no timestamps, no unordered iteration in the output)
-- [ ] **BLD-03**: One command builds from a clean checkout; the build reports the zig version it used (no pin; the project follows zig upgrades in its own code)
+- [x] **BLD-03**: One command builds from a clean checkout; the build reports the zig version it used (no pin; the project follows zig upgrades in its own code)
 - [ ] **BLD-04**: Build produces a native Linux executable with optimization on by default (`-O2`)
 
 ### Verification
@@ -96,8 +96,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| INPUT-01 | Phase 1 | Pending |
-| INPUT-02 | Phase 1 | Pending |
+| INPUT-01 | Phase 1 | Complete |
+| INPUT-02 | Phase 1 | Complete |
 | PE-01 | Phase 2 | Pending |
 | PE-02 | Phase 2 | Pending |
 | DEC-01 | Phase 2 | Pending |
@@ -114,7 +114,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RT-06 | Phase 11 | Pending |
 | BLD-01 | Phase 9 | Pending |
 | BLD-02 | Phase 9 | Pending |
-| BLD-03 | Phase 1 | Pending |
+| BLD-03 | Phase 1 | Complete |
 | BLD-04 | Phase 9 | Pending |
 | VER-01 | Phase 5 | Pending |
 | VER-02 | Phase 9 | Pending |

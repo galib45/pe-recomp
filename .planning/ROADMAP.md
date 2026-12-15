@@ -10,7 +10,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 - Integer phases (1, 2, 3): Planned milestone work
 - Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
 
-- [ ] **Phase 1: Toolkit skeleton and game input** - One command builds the toolkit and loads a user's extracted game folder and config
+- [x] **Phase 1: Toolkit skeleton and game input** - One command builds the toolkit and loads a user's extracted game folder and config
 - [ ] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
 - [ ] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
 - [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, with the image rebased at build time from its `.reloc` table
@@ -34,7 +34,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
   2. User runs `inspect` on a game executable and the tool reads its headers and lists the data files in its folder; an input that is not a 32-bit PE executable (including a folder) is rejected with a clear message
   3. The per-game config (entry points, seeds, skip list, stub list) is read as data only; an invalid config is reported by file and key, and nothing from it is executed
   4. Running the tool on a game folder leaves no game bytes in the repository (`git status` is clean; game-derived output directories are gitignored)
-**Plans**: TBD
+**Plans**: 4 plans
 **UI hint**: no
 
 ### Phase 2: PE parsing and instruction decoding
@@ -199,7 +199,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Toolkit skeleton and game input | 0/TBD | Not started | - |
+| 1. Toolkit skeleton and game input | 4/4 | Complete | 2026-12-15 |
 | 2. PE parsing and instruction decoding | 0/TBD | Not started | - |
 | 3. Function discovery and indirect sites | 0/TBD | Not started | - |
 | 4. Integer, flag and control-flow lifting | 0/TBD | Not started | - |
