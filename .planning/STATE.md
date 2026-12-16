@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 current_phase: 2
 current_phase_name: PE parsing and instruction decoding
 status: executing
-stopped_at: Completed 02-01-PLAN.md (Phase 2 Plan 1)
-last_updated: "2026-12-16T12:35:00.000Z"
+stopped_at: Completed 02-02-PLAN.md (Phase 2 Plan 2)
+last_updated: "2026-12-16T13:10:00.000Z"
 last_activity: 2026-12-16
-last_activity_desc: Executed 02-01-PLAN.md: vendored Zydis/Zycore, disasm command, decode table
+last_activity_desc: Executed 02-02-PLAN.md: zero-fill rule, relocations, imports with ordinals
 state_head: d390885f1e2c3d4a5b6c7d8e9f0a1b2c3d4e5f6a
 progress:
   total_phases: 11
   completed_phases: 1
-  total_plans: 1
-  completed_plans: 1
-  percent: 18
+  total_plans: 6
+  completed_plans: 2
+  percent: 33
 ---
 
 # Project State
@@ -28,11 +28,11 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 2 of 11 (PE parsing and instruction decoding)
-Plan: 1 of TBD in current phase
+Plan: 2 of 6 in current phase
 Status: Ready to plan next
-Last activity: 2026-12-16 - Executed 02-01-PLAN.md: vendored Zydis/Zycore, disasm command, decode table
+Last activity: 2026-12-16 - Executed 02-02-PLAN.md: zero-fill rule, relocations, imports with ordinals
 
-Progress: [██░░░░░░░░░░] 18%
+Progress: [████░░░░░░░░] 33%
 
 ## Performance Metrics
 
@@ -60,6 +60,8 @@ Progress: [██░░░░░░░░░░] 18%
 - Phase 2: `disasm <hexVA> --len <bytes>` uses absolute VA = ImageBase + RVA (D-02).
 - Phase 2: Undecodable bytes exit 1 with address and status (D-03).
 - Phase 2: Zycore version corrected to 1.5.2 (pinned by Zydis wrap file).
+- Phase 2: Zero-fill rule locked - sections without file bytes never map to file offsets.
+- Phase 2: Phase 1 gate retired (no thunk/IAT refs in imports.zig); replaced by Phase 2 gate (no thunk/IAT writes, no patch helpers in src/pe/).
 
 ### Pending Todos
 
@@ -77,6 +79,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-16T12:35:00.000Z
-Stopped at: Completed 02-01-PLAN.md (Phase 2 Plan 1)
-Resume file: .planning/phases/02-pe-parsing-and-instruction-decoding/02-02-PLAN.md
+Last session: 2026-12-16T13:10:00.000Z
+Stopped at: Completed 02-02-PLAN.md (Phase 2 Plan 2)
+Resume file: .planning/phases/02-pe-parsing-and-instruction-decoding/02-03-PLAN.md
