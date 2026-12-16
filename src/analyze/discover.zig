@@ -972,8 +972,11 @@ const Pass = struct {
     cc_evidence: std.AutoHashMap(u32, CcEvidence),
     /// Undecodable samples from this pass (up to 10).
     undecodable_samples: []UndecodableSample,
+    /// One flag per code byte: set when a decoded instruction of this pass covers it.
+    covered: []bool,
 
     fn deinit(self: *Pass, gpa: std.mem.Allocator) void {
+        gpa.free(self.covered);
         gpa.free(self.functions);
         gpa.free(self.rejections);
         gpa.free(self.ambiguous);
@@ -1085,6 +1088,10 @@ fn runPass(
     var undecodable_samples = w.undecodable_samples;
     w.undecodable_samples = std.ArrayList(UndecodableSample).empty;
 
+    // Move the byte coverage map out; the walker's deinit then frees an empty slice.
+    const covered = w.covered;
+    w.covered = &.{};
+
     return .{
         .functions = try functions.toOwnedSlice(gpa),
         .rejections = rejections,
@@ -1099,6 +1106,7 @@ fn runPass(
         .block_owners = block_owners,
         .cc_evidence = cc_evidence,
         .undecodable_samples = try undecodable_samples.toOwnedSlice(gpa),
+        .covered = covered,
     };
 }
 
@@ -1353,10 +1361,10 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
         markRange(final_excluded, in.code_va, c.va, @as(u64, c.va) + @as(u64, c.len));
     }
 
-    // Count bytes that are either covered (in code_refs) or excluded
+    // Count bytes that a decoded instruction of the final pass covers (every byte of
+    // the instruction, not only its first) or that are excluded.
     for (0..in.code.len) |i| {
-        const va = in.code_va +% @as(u32, @truncate(i));
-        const is_covered = code_refs.contains(va);
+        const is_covered = last.covered[i];
         const is_excluded = final_excluded[i];
         if (is_covered or is_excluded) {
             covered_or_excluded += 1;
@@ -1380,6 +1388,7 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
     gpa.free(last.functions);
     gpa.free(last.rejections);
     gpa.free(last.excluded);
+    gpa.free(last.covered);
     last.block_owners.deinit();
     // Don't free last.ambiguous, last.sites, last.jmp_edges - they're returned in Analysis
     // Don't call last.deinit() - it would double-free the returned slices

@@ -519,7 +519,7 @@ test "analyze thotd pins" {
     try testing.expect(std.mem.indexOf(u8, text, "unresolved=1072\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "indirect_pending=1229\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "tail_calls=46\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "unreached_code_bytes=1408105\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "unreached_code_bytes=1011883\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "excluded_overlap=1182\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "undecodable=98\n") != null);
 
