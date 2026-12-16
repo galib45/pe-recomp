@@ -301,10 +301,10 @@ pub fn build(gpa: std.mem.Allocator, spec: Spec) ![]u8 {
     std.mem.writeInt(u16, b[134..136], @intCast(spec.sections.len), .little);
     std.mem.writeInt(u16, b[148..150], 0xe0, .little);
     std.mem.writeInt(u16, b[152..154], magic_pe32, .little);
-    // AddressOfEntryPoint at optional header offset 16 (file offset 144).
-    std.mem.writeInt(u32, b[144..148], spec.entry_rva, .little);
-    // ImageBase at optional header offset 28 (file offset 156).
-    std.mem.writeInt(u32, b[156..160], spec.image_base, .little);
+    // AddressOfEntryPoint at optional header offset 16 (file offset 152 + 16 = 168).
+    std.mem.writeInt(u32, b[168..172], spec.entry_rva, .little);
+    // ImageBase at optional header offset 28 (file offset 152 + 28 = 180).
+    std.mem.writeInt(u32, b[180..184], spec.image_base, .little);
     std.mem.writeInt(u32, b[244..248], @intCast(spec.dirs.len), .little);
     for (spec.dirs, 0..) |d, i| {
         std.mem.writeInt(u32, b[248 + 8 * i ..][0..4], d.rva, .little);
