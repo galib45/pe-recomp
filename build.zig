@@ -80,7 +80,77 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run pe-recomp");
     run_step.dependOn(&run_cmd.step);
 
+    // Root module tests (existing unit tests)
     const unit_tests = b.addTest(.{ .root_module = root_module });
+
+    // Oracle test module: separate module with Capstone, not linked into the product.
+    const oracle_test_module = b.createModule(.{
+        .root_source_file = b.path("src/oracle_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    // Zydis and Zycore are needed by the oracle tests (they call decodeOne).
+    oracle_test_module.addIncludePath(b.path("third_party/zydis/include"));
+    oracle_test_module.addIncludePath(b.path("third_party/zydis/src"));
+    oracle_test_module.addIncludePath(b.path("third_party/zycore/include"));
+    oracle_test_module.addIncludePath(b.path("third_party/zycore/src"));
+    oracle_test_module.addCSourceFiles(.{
+        .files = zydis_src,
+        .flags = &.{ "-std=c11", "-DZYDIS_STATIC_BUILD", "-DZYDIS_DISABLE_ENCODER" },
+    });
+    oracle_test_module.addCSourceFiles(.{
+        .files = zycore_src,
+        .flags = &.{ "-std=c11" },
+    });
+    oracle_test_module.addCSourceFiles(.{
+        .files = &.{ "src/x86/zydis_shim.c" },
+        .flags = &.{ "-std=c11" },
+    });
+    // Capstone ONLY on the oracle test module (inlined here to avoid nested function parsing issue)
+    oracle_test_module.addIncludePath(b.path("third_party/capstone/include"));
+    oracle_test_module.addIncludePath(b.path("third_party/capstone"));
+    oracle_test_module.addIncludePath(b.path("third_party/capstone/arch/X86"));
+
+    const capstone_core_src = &.{
+        "third_party/capstone/cs.c",
+        "third_party/capstone/Mapping.c",
+        "third_party/capstone/MCInst.c",
+        "third_party/capstone/MCInstrDesc.c",
+        "third_party/capstone/MCRegisterInfo.c",
+        "third_party/capstone/SStream.c",
+        "third_party/capstone/utils.c",
+    };
+
+    const capstone_x86_src = &.{
+        "third_party/capstone/arch/X86/X86ATTInstPrinter.c",
+        "third_party/capstone/arch/X86/X86Disassembler.c",
+        "third_party/capstone/arch/X86/X86DisassemblerDecoder.c",
+        "third_party/capstone/arch/X86/X86InstPrinterCommon.c",
+        "third_party/capstone/arch/X86/X86IntelInstPrinter.c",
+        "third_party/capstone/arch/X86/X86Mapping.c",
+        "third_party/capstone/arch/X86/X86Module.c",
+    };
+
+    oracle_test_module.addCSourceFiles(.{
+        .files = capstone_core_src,
+        .flags = &.{ "-std=c11", "-DCAPSTONE_HAS_X86", "-DCAPSTONE_USE_SYS_DYN_MEM", "-DCAPSTONE_X86_ATT_DISABLE" },
+    });
+
+    oracle_test_module.addCSourceFiles(.{
+        .files = capstone_x86_src,
+        .flags = &.{ "-std=c11", "-DCAPSTONE_HAS_X86", "-DCAPSTONE_USE_SYS_DYN_MEM", "-DCAPSTONE_X86_ATT_DISABLE" },
+    });
+
+    // Add the oracle shim
+    oracle_test_module.addCSourceFiles(.{
+        .files = &.{ "test/capstone_oracle.c" },
+        .flags = &.{ "-std=c11" },
+    });
+
+    const oracle_tests = b.addTest(.{ .root_module = oracle_test_module });
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    test_step.dependOn(&b.addRunArtifact(oracle_tests).step);
 }

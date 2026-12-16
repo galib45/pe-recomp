@@ -30,7 +30,21 @@
 - **Build flags:** `-std=c11`
 - **Include paths:** `third_party/zycore/include`, `third_party/zycore/src`
 
+## Capstone 5.0.9 (test only)
+- **Upstream:** https://github.com/capstone-engine/capstone
+- **Tag:** 5.0.9
+- **Tarball SHA-256:** 0619da31af08152600af95c481527ef6d756c0a8404fca7544a4fdf6dfc2c0f9
+- **License:** BSD-style (see `capstone/LICENSE.TXT`)
+- **Files included:**
+  - `include/capstone/` — all headers
+  - `*.c` — 7 core sources: `cs.c`, `Mapping.c`, `MCInst.c`, `MCInstrDesc.c`, `MCRegisterInfo.c`, `SStream.c`, `utils.c`
+  - `arch/X86/` — all X86 sources, headers and `.inc` tables
+- **Files excluded:** all non-X86 arch directories
+- **Build flags:** `-std=c11 -DCAPSTONE_HAS_X86 -DCAPSTONE_USE_SYS_DYN_MEM -DCAPSTONE_X86_ATT_DISABLE`
+- **Include paths:** `third_party/capstone/include`, `third_party/capstone`, `third_party/capstone/arch/X86`
+
 ## Notes
 - Both libraries are built from source by `zig build` using `zig cc`. No system package manager is used.
 - The encoder is excluded because this toolkit only needs decoding (D-01).
 - Zycore v1.5.2 is the exact version pinned by Zydis 4.1.1's wrap file. The locked decision D-01 originally said "1.5.0"; this was corrected to the actual pinned version 1.5.2.
+- Capstone is test-only: it is added only to the oracle test module and never linked into the product executable.
