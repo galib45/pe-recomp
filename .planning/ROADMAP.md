@@ -46,7 +46,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
   1. `inspect` lists headers, sections (with the SizeOfRawData fallback for Watcom sections), imports including delay-load imports, and relocations for the game executable
   2. A packed or DRM-protected executable stops the tool with a message naming the detected protection; no lifting is attempted
   3. User disassembles a function at a given address in 32-bit mode; x87 and SSE forms decode, and an undecodable opcode is reported with its address rather than skipped
-  4. The decoded output for a sample function matches the Capstone 5.0.9 test oracle (Capstone is a test-only dependency, never linked into the tool)
+  4. The decoded output over the decoded range matches the Capstone 5.0.9 test oracle (Capstone is a test-only dependency, never linked into the tool)
   5. `inspect --histogram` prints an instruction histogram for the game's code, showing the counts of x87 and SSE forms
 **Plans**: TBD
 **UI hint**: no
