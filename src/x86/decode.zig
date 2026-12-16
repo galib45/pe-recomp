@@ -54,6 +54,10 @@ pub const operand_register: u32 = 1;
 pub const operand_memory: u32 = 2;
 pub const operand_immediate: u32 = 4;
 
+/// Zydis operand action masks (ZYDIS_OPERAND_ACTION_MASK_*, SharedTypes.h).
+pub const operand_action_read: u32 = 1;
+pub const operand_action_write: u32 = 2;
+
 /// Number of operands Zydis reported (hidden operands included).
 pub fn operandCount(insn: *const Insn) u32 {
     return insn.operand_count;

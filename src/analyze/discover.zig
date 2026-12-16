@@ -132,15 +132,30 @@ pub const Analysis = struct {
     /// Code bytes in .text that no function start reaches and that are not excluded.
     /// Computed as code.len minus the union of covered bytes and excluded bytes.
     unreached_code_bytes: u32,
+    /// CC evidence: per-function register write counts at call sites.
+    /// Maps function VA to CcEvidence.
+    cc_evidence: std.AutoHashMap(u32, CcEvidence),
+    /// Up to 10 undecodable samples (VA, bytes hex, status).
+    undecodable_samples: []UndecodableSample,
 
-    pub fn deinit(self: Analysis, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Analysis, gpa: std.mem.Allocator) void {
         gpa.free(self.functions);
         gpa.free(self.rejections);
         gpa.free(self.tables);
         gpa.free(self.ambiguous);
         freeSites(gpa, self.sites);
         gpa.free(self.tail_calls);
+        self.cc_evidence.deinit();
+        gpa.free(self.undecodable_samples);
     }
+};
+
+/// An undecodable instruction sample: VA, first few bytes as hex, Zydis status.
+pub const UndecodableSample = struct {
+    va: u32,
+    bytes: [4]u8,
+    bytes_len: u8,
+    status: u32,
 };
 
 /// The bound on exclusion passes (T-03-07). Non-convergence is printed, not looped on.
@@ -323,6 +338,46 @@ fn scanThunkRuns(
 /// A direct jmp edge recorded during descent: source VA, target VA, owning function VA.
 const JmpEdge = struct { from: u32, to: u32, owner: u32 };
 
+/// Block ownership record: which function VA owns this block start offset and the block's end VA.
+const BlockOwner = struct {
+    owner: u32,
+    end: u32,
+};
+
+/// Calling-convention evidence: per-function register write counts at call sites.
+/// Register order: eax, ecx, edx, ebx, esi, edi, ebp (7 registers, ESP excluded).
+const cc_reg_count: usize = 7;
+
+/// Maps Zydis GPR index to CC register index (0=eax, 1=ecx, 2=edx, 3=ebx, 4=esi, 5=edi, 6=ebp).
+/// Returns 7 for non-CC registers (esp, etc.).
+fn gprToCcIndex(gpr: u32) u4 {
+    // Zydis register enum values (from EnumRegister.h):
+    // EAX=37, ECX=38, EDX=39, EBX=40, ESP=41, EBP=42, ESI=43, EDI=44
+    return switch (gpr) {
+        37 => 0,  // EAX
+        38 => 1,  // ECX
+        39 => 2,  // EDX
+        40 => 3,  // EBX
+        43 => 4,  // ESI
+        44 => 5,  // EDI
+        42 => 6,  // EBP
+        else => 7,
+    };
+}
+
+/// Per-function CC evidence: call count and per-register write counts.
+const CcEvidence = struct {
+    calls: u32 = 0,
+    writes: [cc_reg_count]u32 = undefined,
+    
+    fn init() CcEvidence {
+        const e: CcEvidence = .{ .calls = 0, .writes = undefined };
+        const result = e;
+        for (result.writes) |*w| w.* = 0;
+        return result;
+    }
+};
+
 const Walker = struct {
     gpa: std.mem.Allocator,
     code: []const u8,
@@ -350,6 +405,16 @@ const Walker = struct {
     sites: std.ArrayList(Site),
     /// Direct jmp edges recorded during this pass (source, target, owning function).
     jmp_edges: std.ArrayList(JmpEdge),
+    /// Block ownership: maps block start offset to owning function VA and block end VA.
+    /// A block is owned by the function whose descent first decodes it (first-claim in
+    /// min-VA start order, with covered map making the first decode final).
+    block_owners: std.AutoHashMap(usize, BlockOwner),
+    /// CC evidence per function VA.
+    cc_evidence: std.AutoHashMap(u32, CcEvidence),
+    /// Current block's register write set (bitmask of cc_reg_count bits).
+    current_block_writes: u16 = 0,
+    /// Undecodable samples (up to 10).
+    undecodable_samples: std.ArrayList(UndecodableSample),
     /// IAT VA range for import-slot detection.
     iat_va_start: u32,
     iat_va_end: u32,
@@ -383,6 +448,9 @@ const Walker = struct {
             .queued = .empty,
             .sites = .empty,
             .jmp_edges = .empty,
+            .block_owners = std.AutoHashMap(usize, BlockOwner).init(gpa),
+            .cc_evidence = std.AutoHashMap(u32, CcEvidence).init(gpa),
+            .undecodable_samples = std.ArrayList(UndecodableSample).empty,
             .iat_va_start = iat_va_start,
             .iat_va_end = iat_va_end,
         };
@@ -400,6 +468,9 @@ const Walker = struct {
         self.queued.deinit(self.gpa);
         freeSites(self.gpa, self.sites.items);
         self.gpa.free(self.jmp_edges.items);
+        self.block_owners.deinit();
+        self.cc_evidence.deinit();
+        self.undecodable_samples.deinit(self.gpa);
     }
 
     /// Offset of `va` inside the code range, or null when it lies outside it.
@@ -431,16 +502,25 @@ const Walker = struct {
         while (self.pending.pop()) |start| try self.walkFunction(start);
     }
 
-    /// Walk every block reachable from `start` without leaving the function, and
-    /// record the largest block end as the function end.
+    /// Walk every block reachable from `start` without leaving the function.
+    /// The function's end is the maximum end of blocks it owns (first-claim ownership).
     fn walkFunction(self: *Walker, start: u32) !void {
         const start_off = self.offsetOf(start) orelse return;
         var blocks: std.ArrayList(usize) = .empty;
         defer blocks.deinit(self.gpa);
+        // Dummy end variable for walkBlock (ownership tracking uses block_owners)
         var end: u32 = start;
         try blocks.append(self.gpa, start_off);
         while (blocks.pop()) |off| try self.walkBlock(off, &blocks, &end, start);
-        if (self.records.getPtr(start)) |rec| rec.end = end;
+        // Compute function end as max end of owned blocks
+        var func_end: u32 = start;
+        var it = self.block_owners.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.owner == start and entry.value_ptr.end > func_end) {
+                func_end = entry.value_ptr.end;
+            }
+        }
+        if (self.records.getPtr(start)) |rec| rec.end = func_end;
     }
 
     /// A queued block start (a config block, or a table entry queued by plan 04). It is
@@ -458,8 +538,22 @@ const Walker = struct {
     /// Decode one straight-line block from `block_off`, stopping at a return, ud2,
     /// an unconditional branch, an uncovered byte run end, an undecodable byte, or an
     /// excluded byte (D-07). `owner` is the function VA that owns this block (0 for queued blocks).
+    /// Block ownership: the first function to decode a block owns it. Starts are processed in
+    /// ascending VA order, and the covered map makes the first decode final.
+    /// CC evidence: at each direct call, snapshot the registers written since block start.
     fn walkBlock(self: *Walker, block_off: usize, blocks: *std.ArrayList(usize), end: *u32, owner: u32) !void {
         var off = block_off;
+        // Claim ownership of this block start if not already owned.
+        // Only function blocks (owner != 0) can own blocks.
+        const block_start_va: u32 = self.code_va +% @as(u32, @truncate(block_off));
+        if (owner != 0) {
+            const gop = try self.block_owners.getOrPut(block_off);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .{ .owner = owner, .end = block_start_va };
+            }
+        }
+        // Reset register write set at block start
+        self.current_block_writes = 0;
         while (off < self.code.len and !self.covered[off]) {
             const va: u32 = self.code_va +% @as(u32, @truncate(off));
             // A block may not start on an excluded byte.
@@ -468,11 +562,35 @@ const Walker = struct {
             const d = decode.decodeOne(self.code[off..], va);
             if (!d.ok) {
                 self.undecodable += 1;
+                if (self.undecodable_samples.items.len < 10) {
+                    var sample = UndecodableSample{
+                        .va = va,
+                        .bytes = .{0, 0, 0, 0},
+                        .bytes_len = 0,
+                        .status = d.insn.status,
+                    };
+                    const bytes_to_copy = @min(4, self.code.len - off);
+                    sample.bytes_len = @intCast(bytes_to_copy);
+                    @memcpy(&sample.bytes, self.code[off .. off + bytes_to_copy]);
+                    try self.undecodable_samples.append(self.gpa, sample);
+                }
                 return;
             }
             const len: usize = d.insn.length;
             if (len == 0 or len > self.code.len - off) {
                 self.undecodable += 1;
+                if (self.undecodable_samples.items.len < 10) {
+                    var sample = UndecodableSample{
+                        .va = va,
+                        .bytes = .{0, 0, 0, 0},
+                        .bytes_len = 0,
+                        .status = d.insn.status,
+                    };
+                    const bytes_to_copy = @min(4, self.code.len - off);
+                    sample.bytes_len = @intCast(bytes_to_copy);
+                    @memcpy(&sample.bytes, self.code[off .. off + bytes_to_copy]);
+                    try self.undecodable_samples.append(self.gpa, sample);
+                }
                 return;
             }
             // An instruction may not cover an excluded byte. Nothing decoded is kept.
@@ -485,6 +603,23 @@ const Walker = struct {
 
             const insn_end: u32 = va +% @as(u32, @truncate(len));
             if (insn_end > end.*) end.* = insn_end;
+            // Update block end for ownership tracking
+            if (owner != 0) {
+                if (self.block_owners.getPtr(block_off)) |bo| {
+                    if (insn_end > bo.end) bo.end = insn_end;
+                }
+            }
+
+            // Track register writes for CC evidence: check all operands for writes
+            var op_idx: usize = 0;
+            while (decode.operand(&d.insn, op_idx)) |op| : (op_idx += 1) {
+                if (op.type == decode.operand_register and op.actions & decode.operand_action_write != 0) {
+                    const cc_idx = gprToCcIndex(op.gpr_index);
+                    if (cc_idx != 7) {
+                        self.current_block_writes |= (@as(u16, 1) << cc_idx);
+                    }
+                }
+            }
 
             const mn = decode.mnemonic(&d.insn);
             const cat = decode.categoryName(&d.insn);
@@ -494,6 +629,21 @@ const Walker = struct {
 
             if (std.mem.eql(u8, cat, "CALL")) {
                 if (target) |t| {
+                    // Snapshot register writes for CC evidence at this direct call
+                    if (owner != 0) {
+                        const gop = try self.cc_evidence.getOrPut(owner);
+                        if (!gop.found_existing) {
+                            inline for (0..cc_reg_count) |i| {
+                                gop.value_ptr.*.writes[i] = 0;
+                            }
+                        }
+                        gop.value_ptr.*.calls += 1;
+                        inline for (0..cc_reg_count) |i| {
+                            if ((self.current_block_writes >> i) & 1 != 0) {
+                                gop.value_ptr.*.writes[i] += 1;
+                            }
+                        }
+                    }
                     if (self.offsetOf(t) != null) {
                         try self.addStart(t, .call, va);
                     } else {
@@ -782,8 +932,14 @@ const Pass = struct {
     sites: []Site,
     /// Direct jmp edges recorded in this pass (source, target, owning function).
     jmp_edges: []JmpEdge,
+    /// Block ownership from this pass: maps block start offset to owning function VA and block end VA.
+    block_owners: std.AutoHashMap(usize, BlockOwner),
+    /// CC evidence from this pass: per-function register write counts at call sites.
+    cc_evidence: std.AutoHashMap(u32, CcEvidence),
+    /// Undecodable samples from this pass (up to 10).
+    undecodable_samples: []UndecodableSample,
 
-    fn deinit(self: Pass, gpa: std.mem.Allocator) void {
+    fn deinit(self: *Pass, gpa: std.mem.Allocator) void {
         gpa.free(self.functions);
         gpa.free(self.rejections);
         gpa.free(self.ambiguous);
@@ -791,6 +947,9 @@ const Pass = struct {
         gpa.free(self.data_consts);
         freeSites(gpa, self.sites);
         gpa.free(self.jmp_edges);
+        self.block_owners.deinit();
+        self.cc_evidence.deinit();
+        gpa.free(self.undecodable_samples);
     }
 
     /// True when the two passes have the same function starts and the same excluded map.
@@ -879,6 +1038,19 @@ fn runPass(
     var jmp_edges = w.jmp_edges;
     w.jmp_edges = std.ArrayList(JmpEdge).empty;
 
+    // Move block_owners from walker to pass
+    const block_owners = w.block_owners;
+    // Put a new empty hash map in the walker so its deinit doesn't double-free
+    w.block_owners = std.AutoHashMap(usize, BlockOwner).init(gpa);
+
+    // Move cc_evidence from walker to pass
+    const cc_evidence = w.cc_evidence;
+    w.cc_evidence = std.AutoHashMap(u32, CcEvidence).init(gpa);
+
+    // Move undecodable_samples from walker to pass
+    var undecodable_samples = w.undecodable_samples;
+    w.undecodable_samples = std.ArrayList(UndecodableSample).empty;
+
     return .{
         .functions = try functions.toOwnedSlice(gpa),
         .rejections = rejections,
@@ -890,6 +1062,9 @@ fn runPass(
         .data_consts = data_consts,
         .sites = try sites.toOwnedSlice(gpa),
         .jmp_edges = try jmp_edges.toOwnedSlice(gpa),
+        .block_owners = block_owners,
+        .cc_evidence = cc_evidence,
+        .undecodable_samples = try undecodable_samples.toOwnedSlice(gpa),
     };
 }
 
@@ -978,8 +1153,7 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
     var queue: std.ArrayList(u32) = .empty;
     defer queue.deinit(gpa);
 
-    var prev: ?Pass = null;
-    defer if (prev) |p| p.deinit(gpa);
+    var prev: ?*Pass = null;
 
     var passes: u32 = 0;
     var converged = false;
@@ -996,7 +1170,8 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
         const q_in = try queue.toOwnedSlice(gpa);
         defer gpa.free(q_in);
         const prev_consts: []const DataConst = if (prev) |p| p.data_consts else &.{};
-        const cur = try runPass(gpa, in, &st, &code_refs, prev_consts, block_seeds, q_in, &queue);
+        const cur = try gpa.create(Pass);
+        cur.* = try runPass(gpa, in, &st, &code_refs, prev_consts, block_seeds, q_in, &queue);
         
         // Resolve table-form sites in this pass
         try resolveTableSites(gpa, in, &st, cur.sites);
@@ -1021,8 +1196,11 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
             }
         }
 
-        const same = if (prev) |p| p.sameAs(cur) else false;
-        if (prev) |p| p.deinit(gpa);
+        const same = if (prev) |p| p.sameAs(cur.*) else false;
+        if (prev) |p| {
+            p.deinit(gpa);
+            gpa.destroy(p);
+        }
         prev = cur;
         // Convergence needs the same starts and map as the pass before, and no queued work.
         // Also include table entries queue in convergence check.
@@ -1042,14 +1220,16 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
     for (last.excluded) |b| {
         if (b) excluded_count += 1;
     }
-    gpa.free(last.excluded);
-    // Don't free last.data_consts yet - we need it for unreached_code_bytes computation
+    // Don't free last.excluded here - last.deinit will handle it
+    // Don't free last.rejections here - last.deinit will handle it
+    // Don't free last.data_consts here - last.deinit will handle it
+    // Don't free last.jmp_edges here - last.deinit will handle it
 
     const all_rej = try gpa.alloc(Rejection, st.rejections.len + last.rejections.len);
     errdefer gpa.free(all_rej);
     @memcpy(all_rej[0..st.rejections.len], st.rejections);
     @memcpy(all_rej[st.rejections.len..], last.rejections);
-    gpa.free(last.rejections);
+    // Don't free last.rejections - last.deinit will handle it
     std.mem.sort(Rejection, all_rej, {}, lessRejection);
 
     const tbl = try gpa.dupe(Table, st.tables);
@@ -1062,13 +1242,35 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
 
     // Collect all jmp_edges from the final pass (edges are recorded per pass).
     const final_jmp_edges = last.jmp_edges;
-    // Free the last pass's jmp_edges slice (we own it now via final_jmp_edges reference)
-    defer gpa.free(last.jmp_edges);
+    // Free after computing tail_calls
+    defer gpa.free(final_jmp_edges);
+
+    // Recompute function ends from the final pass's block ownership.
+    // A function's end is the maximum end of blocks it owns (first-claim ownership).
+    var corrected_functions = try gpa.alloc(Function, last.functions.len);
+    errdefer gpa.free(corrected_functions);
+    for (last.functions, 0..) |f, i| {
+        var func_end: u32 = f.va;
+        var it = last.block_owners.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.owner == f.va and entry.value_ptr.end > func_end) {
+                func_end = entry.value_ptr.end;
+            }
+        }
+        corrected_functions[i] = .{
+            .va = f.va,
+            .end = func_end,
+            .clue = f.clue,
+            .from = f.from,
+        };
+    }
+    // Sort by VA (should already be sorted, but ensure)
+    std.mem.sort(Function, corrected_functions, {}, lessFunction);
 
     // Build a set of function start VAs for fast lookup.
     var function_starts = std.AutoHashMap(u32, void).init(gpa);
     defer function_starts.deinit();
-    for (last.functions) |f| {
+    for (corrected_functions) |f| {
         _ = try function_starts.put(f.va, {});
     }
 
@@ -1129,23 +1331,45 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
     const unreached_code_bytes = @as(u32, @truncate(in.code.len)) - covered_or_excluded;
     gpa.free(last.data_consts);
 
+    // Extract values from last pass before cleanup
+    const last_ambiguous = last.ambiguous;
+    const last_undecodable = last.undecodable;
+    const last_decoded = last.decoded;
+    // Move cc_evidence from last pass
+    const last_cc_evidence = last.cc_evidence;
+    last.cc_evidence = std.AutoHashMap(u32, CcEvidence).init(gpa);
+    // Move undecodable_samples from last pass
+    const last_undecodable_samples = last.undecodable_samples;
+    last.undecodable_samples = &[_]UndecodableSample{};
+
+    // Clean up fields we don't return (transfer ownership of ambiguous, sites, jmp_edges to return value)
+    gpa.free(last.functions);
+    gpa.free(last.rejections);
+    gpa.free(last.excluded);
+    last.block_owners.deinit();
+    // Don't free last.ambiguous, last.sites, last.jmp_edges - they're returned in Analysis
+    // Don't call last.deinit() - it would double-free the returned slices
+    gpa.destroy(last);
+
     return .{
-        .functions = last.functions,
+        .functions = corrected_functions,
         .rejections = all_rej,
         .tables = tbl,
-        .ambiguous = last.ambiguous,
-        .undecodable = last.undecodable,
+        .ambiguous = last_ambiguous,
+        .undecodable = last_undecodable,
+        .undecodable_samples = last_undecodable_samples,
         .sites = final_sites,
         .indirect_pending = @as(u32, @intCast(final_sites.len)),
         .reloc_skipped = st.reloc_skipped,
         .skip_ranges = in.skip_ranges,
-        .decoded = last.decoded,
+        .decoded = last_decoded,
         .excluded_count = excluded_count,
         .passes = passes,
         .converged = converged,
         .unresolved_queued = if (converged) 0 else @as(u32, @intCast(queue.items.len)),
         .tail_calls = tail_calls,
         .unreached_code_bytes = unreached_code_bytes,
+        .cc_evidence = last_cc_evidence,
     };
 }
 
