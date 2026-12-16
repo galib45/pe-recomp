@@ -115,6 +115,7 @@ pub const SectionInfo = struct {
     virtual_address: u32,
     size_of_raw_data: u32,
     pointer_to_raw_data: u32,
+    characteristics: u32,
 };
 
 pub const DataDirectory = struct {
@@ -158,17 +159,45 @@ pub fn effectiveSectionSize(s: SectionInfo) u32 {
     return if (s.virtual_size != 0) s.virtual_size else s.size_of_raw_data;
 }
 
+/// Returns true if the section has file bytes (nonzero PointerToRawData and not uninitialized).
+pub fn hasFileBytes(s: SectionInfo) bool {
+    return s.pointer_to_raw_data != 0 and (s.characteristics & 0x80) == 0;
+}
+
 /// Map an RVA to a file offset through the section that contains it, or null if none does.
+/// Sections without file bytes (PointerToRawData == 0 or uninitialized-data flag) return null.
 pub fn rvaToOffset(sections: []const SectionInfo, rva: u32) ?u32 {
     for (sections) |s| {
         if (rva < s.virtual_address) continue;
         const delta = rva - s.virtual_address;
         if (delta >= effectiveSectionSize(s)) continue;
+        if (!hasFileBytes(s)) return null;
         const off = @as(u64, s.pointer_to_raw_data) + delta;
         if (off > std.math.maxInt(u32)) return null;
         return @intCast(off);
     }
     return null;
+}
+
+/// Returns the index of the section containing the RVA, or null if in a gap.
+pub fn sectionForRva(sections: []const SectionInfo, rva: u32) ?usize {
+    for (sections, 0..) |s, i| {
+        if (rva < s.virtual_address) continue;
+        const delta = rva - s.virtual_address;
+        if (delta >= effectiveSectionSize(s)) continue;
+        return i;
+    }
+    return null;
+}
+
+/// Returns true if the characteristics indicate executable memory.
+pub fn isExecutable(characteristics: u32) bool {
+    return (characteristics & 0x20000000) != 0; // IMAGE_SCN_MEM_EXECUTE
+}
+
+/// Returns true if the characteristics indicate writable memory.
+pub fn isWritable(characteristics: u32) bool {
+    return (characteristics & 0x80000000) != 0; // IMAGE_SCN_MEM_WRITE
 }
 
 /// The data directory at `index`, or an all-zero entry when the image does not declare it.
@@ -215,13 +244,17 @@ pub fn readLayout(gpa: std.mem.Allocator, bytes: []const u8, info: Info) LayoutE
         const h: usize = @intCast(table + 40 * @as(u64, i));
         const raw_size = readU32(bytes, h + 16);
         const raw_ptr = readU32(bytes, h + 20);
-        if (raw_size != 0 and @as(u64, raw_ptr) + raw_size > len) return error.TruncatedSections;
+        const characteristics = readU32(bytes, h + 36);
+        const is_zero_fill = (raw_ptr == 0) or ((characteristics & 0x80) != 0);
+        // Zero-fill sections (PointerToRawData == 0 or uninitialized flag) don't occupy file space
+        if (raw_size != 0 and !is_zero_fill and @as(u64, raw_ptr) + raw_size > len) return error.TruncatedSections;
         s.* = .{
             .name = trimName(bytes[h .. h + 8]),
             .virtual_size = readU32(bytes, h + 8),
             .virtual_address = readU32(bytes, h + 12),
             .size_of_raw_data = raw_size,
             .pointer_to_raw_data = raw_ptr,
+            .characteristics = characteristics,
         };
     }
     return .{ .sections = sections, .dirs = dirs, .image_base = image_base, .entry_rva = entry_rva };
@@ -239,6 +272,7 @@ pub const Section = struct {
     virtual_address: u32 = 0,
     size_of_raw_data: u32 = 0,
     pointer_to_raw_data: u32 = 0,
+    characteristics: u32 = 0,
 };
 
 /// What the test fixture builder puts in the image. `dirs` sets NumberOfRvaAndSizes.
@@ -284,6 +318,18 @@ pub fn build(gpa: std.mem.Allocator, spec: Spec) ![]u8 {
         std.mem.writeInt(u32, b[h + 12 ..][0..4], s.virtual_address, .little);
         std.mem.writeInt(u32, b[h + 16 ..][0..4], s.size_of_raw_data, .little);
         std.mem.writeInt(u32, b[h + 20 ..][0..4], s.pointer_to_raw_data, .little);
+        // Default characteristics based on section name (Watcom convention)
+        var ch: u32 = s.characteristics;
+        if (ch == 0) {
+            if (std.mem.eql(u8, s.name, ".text") or std.mem.eql(u8, s.name, "BEGTEXT")) {
+                ch = 0x60000020; // MEM_EXECUTE | MEM_READ | CNT_CODE
+            } else if (std.mem.eql(u8, s.name, ".data") or std.mem.eql(u8, s.name, "DGROUP")) {
+                ch = 0xC0000040; // MEM_WRITE | MEM_READ | CNT_INITIALIZED_DATA
+            } else if (std.mem.eql(u8, s.name, ".bss")) {
+                ch = 0x80; // CNT_UNINITIALIZED_DATA
+            }
+        }
+        std.mem.writeInt(u32, b[h + 36 ..][0..4], ch, .little);
     }
     return b;
 }
@@ -411,7 +457,7 @@ test "sections: a two-section fixture returns .text then .idata in table order" 
 }
 
 test "effectiveSectionSize uses VirtualSize when non-zero and SizeOfRawData when it is zero" {
-    const watcom: SectionInfo = .{ .name = ".text", .virtual_size = 0, .virtual_address = 0, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0 };
+    const watcom: SectionInfo = .{ .name = ".text", .virtual_size = 0, .virtual_address = 0, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0, .characteristics = 0 };
     try testing.expectEqual(@as(u32, 0x400), effectiveSectionSize(watcom));
     var sized = watcom;
     sized.virtual_size = 0x500;
@@ -419,7 +465,7 @@ test "effectiveSectionSize uses VirtualSize when non-zero and SizeOfRawData when
 }
 
 test "rvaToOffset maps an RVA inside a section to its file offset and misses outside it" {
-    const secs = [_]SectionInfo{.{ .name = ".text", .virtual_size = 0x400, .virtual_address = 0x1000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x400 }};
+    const secs = [_]SectionInfo{.{ .name = ".text", .virtual_size = 0x400, .virtual_address = 0x1000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x400, .characteristics = 0x60000020 }};
     try testing.expectEqual(@as(?u32, 0x410), rvaToOffset(&secs, 0x1010));
     try testing.expectEqual(@as(?u32, null), rvaToOffset(&secs, 0x1400));
 }
@@ -469,4 +515,92 @@ test "a section count of 0xFFFF in a 512-byte file is rejected with TruncatedSec
     var diag: Diag = .{};
     const info = try identify(&big, &diag);
     try testing.expectError(error.TruncatedSections, readLayout(testing.allocator, &big, info));
+}
+
+// ==== Phase 2 Task 1: Zero-fill rule, section characteristics, sectionForRva ====
+
+test "hasFileBytes returns false for section with PointerToRawData 0" {
+    const s = SectionInfo{
+        .name = ".bss",
+        .virtual_size = 0x1000,
+        .virtual_address = 0x870000,
+        .size_of_raw_data = 0x1000,
+        .pointer_to_raw_data = 0,
+        .characteristics = 0,
+    };
+    try testing.expect(!hasFileBytes(s));
+    try testing.expect(rvaToOffset(&[_]SectionInfo{s}, 0x870000) == null);
+    try testing.expect(rvaToOffset(&[_]SectionInfo{s}, 0x870500) == null);
+}
+
+test "hasFileBytes returns false for section with IMAGE_SCN_CNT_UNINITIALIZED_DATA flag" {
+    const s = SectionInfo{
+        .name = ".bss",
+        .virtual_size = 0x1000,
+        .virtual_address = 0x870000,
+        .size_of_raw_data = 0x1000,
+        .pointer_to_raw_data = 0x400,
+        .characteristics = 0x80,
+    };
+    try testing.expect(!hasFileBytes(s));
+    try testing.expect(rvaToOffset(&[_]SectionInfo{s}, 0x870000) == null);
+    try testing.expect(rvaToOffset(&[_]SectionInfo{s}, 0x870500) == null);
+}
+
+test "ordinary section maps RVA to file offset as before" {
+    const s = SectionInfo{
+        .name = ".text",
+        .virtual_size = 0x1000,
+        .virtual_address = 0x1000,
+        .size_of_raw_data = 0x1000,
+        .pointer_to_raw_data = 0x400,
+        .characteristics = 0x60000020,
+    };
+    try testing.expect(hasFileBytes(s));
+    try testing.expect(rvaToOffset(&[_]SectionInfo{s}, 0x1000) == 0x400);
+    try testing.expect(rvaToOffset(&[_]SectionInfo{s}, 0x1500) == 0x900);
+    try testing.expect(rvaToOffset(&[_]SectionInfo{s}, 0x2000) == null);
+}
+
+test "sectionForRva returns index of section containing RVA and null for gap" {
+    const secs = [_]SectionInfo{
+        .{ .name = ".text", .virtual_size = 0x1000, .virtual_address = 0x1000, .size_of_raw_data = 0x1000, .pointer_to_raw_data = 0x400, .characteristics = 0x60000020 },
+        .{ .name = ".data", .virtual_size = 0x1000, .virtual_address = 0x3000, .size_of_raw_data = 0x1000, .pointer_to_raw_data = 0x1400, .characteristics = 0xC0000040 },
+    };
+    try testing.expect(sectionForRva(&secs, 0x1000) == 0);
+    try testing.expect(sectionForRva(&secs, 0x1500) == 0);
+    try testing.expect(sectionForRva(&secs, 0x3000) == 1);
+    try testing.expect(sectionForRva(&secs, 0x3500) == 1);
+    try testing.expect(sectionForRva(&secs, 0x2000) == null);
+    try testing.expect(sectionForRva(&secs, 0x4000) == null);
+}
+
+test "isExecutable and isWritable from characteristics" {
+    const exec_only = @as(u32, 0x60000020); // MEM_EXECUTE | MEM_READ | CNT_CODE
+    const write_only = @as(u32, 0xC0000040); // MEM_WRITE | MEM_READ | CNT_INITIALIZED_DATA
+    try testing.expect(isExecutable(exec_only));
+    try testing.expect(!isExecutable(write_only));
+    try testing.expect(isWritable(write_only));
+    try testing.expect(!isWritable(exec_only));
+    try testing.expect(!isExecutable(0));
+    try testing.expect(!isWritable(0));
+}
+
+test "readLayout exposes characteristics of each section" {
+    const gpa = testing.allocator;
+    const text: Section = .{ .name = ".text", .virtual_size = 0x1000, .virtual_address = 0x1000, .size_of_raw_data = 0x1000, .pointer_to_raw_data = 0x400 };
+    const data: Section = .{ .name = ".data", .virtual_size = 0x1000, .virtual_address = 0x3000, .size_of_raw_data = 0x1000, .pointer_to_raw_data = 0x1400 };
+    const bss: Section = .{ .name = ".bss", .virtual_size = 0x1000, .virtual_address = 0x5000, .size_of_raw_data = 0x1000, .pointer_to_raw_data = 0 };
+    const bytes = try build(gpa, .{
+        .sections = &.{ text, data, bss },
+        .file_len = 0x3400,
+    });
+    defer gpa.free(bytes);
+    var diag: Diag = .{};
+    const info = try identify(bytes, &diag);
+    const layout = try readLayout(gpa, bytes, info);
+    defer layout.deinit(gpa);
+    try testing.expect(layout.sections[0].characteristics == 0x60000020); // .text default
+    try testing.expect(layout.sections[1].characteristics == 0xC0000040); // .data default
+    try testing.expect(layout.sections[2].characteristics == 0x80); // .bss gets uninitialized flag
 }

@@ -157,16 +157,30 @@ fn printConfig(out: *std.Io.Writer, path: []const u8, cfg: *const config.Config)
 }
 
 /// One `section=` line per section, in table order. A zero VirtualSize prints the raw size used instead.
+/// Sections without file bytes print offset=none.
 fn printSections(out: *std.Io.Writer, sections: []const pe32.SectionInfo) void {
     for (sections) |s| {
+        const has_file = pe32.hasFileBytes(s);
         if (s.virtual_size == 0) {
-            out.print("section={s} vsize=0 (using raw 0x{x}) rva=0x{x} offset=0x{x}\n", .{
-                s.name, s.size_of_raw_data, s.virtual_address, s.pointer_to_raw_data,
-            }) catch {};
+            if (has_file) {
+                out.print("section={s} vsize=0 (using raw 0x{x}) rva=0x{x} offset=0x{x}\n", .{
+                    s.name, s.size_of_raw_data, s.virtual_address, s.pointer_to_raw_data,
+                }) catch {};
+            } else {
+                out.print("section={s} vsize=0 (using raw 0x{x}) rva=0x{x} offset=none\n", .{
+                    s.name, s.size_of_raw_data, s.virtual_address,
+                }) catch {};
+            }
         } else {
-            out.print("section={s} vsize={d} rva=0x{x} offset=0x{x}\n", .{
-                s.name, pe32.effectiveSectionSize(s), s.virtual_address, s.pointer_to_raw_data,
-            }) catch {};
+            if (has_file) {
+                out.print("section={s} vsize={d} rva=0x{x} offset=0x{x}\n", .{
+                    s.name, pe32.effectiveSectionSize(s), s.virtual_address, s.pointer_to_raw_data,
+                }) catch {};
+            } else {
+                out.print("section={s} vsize={d} rva=0x{x} offset=none\n", .{
+                    s.name, pe32.effectiveSectionSize(s), s.virtual_address,
+                }) catch {};
+            }
         }
     }
 }
@@ -662,4 +676,56 @@ test "inspect --config with a negative integer prints the unsupported construct 
     const expected = try std.fmt.allocPrint(gpa, "config: unsupported TOML construct: negative integer ({s}:2)\n", .{cfg_path});
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, errw.written());
+}
+
+// ==== Phase 2 Task 1: Zero-fill rule - inspect output ====
+
+test "zero-fill section prints offset=none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Build an image with a .bss section that has PointerToRawData 0
+    // Use importImage fixture pattern which includes proper data directories
+    const bytes = try pe32.importImage(gpa, 0x100, .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 });
+    defer gpa.free(bytes);
+    // Now add a .bss section by rebuilding with proper sections
+    // Actually let's just use a proper build with import and delay directories
+    const full_bytes = try pe32.build(gpa, .{
+        .sections = &.{
+            .{ .name = ".text", .virtual_address = 0x1000, .size_of_raw_data = 0x400, .pointer_to_raw_data = 0x400 },
+            .{ .name = ".idata", .virtual_address = 0x2000, .size_of_raw_data = 0x100, .pointer_to_raw_data = 0x800 },
+            .{ .name = ".bss", .virtual_address = 0x870000, .size_of_raw_data = 0x71d400, .pointer_to_raw_data = 0 },
+        },
+        .dirs = &.{
+            .{ .rva = 0, .size = 0 },  // 0: export
+            .{ .rva = 0x2000, .size = 0x40 }, // 1: import
+            .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 },
+            .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 },
+            .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 },
+            .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 }, .{ .rva = 0, .size = 0 },
+            .{ .rva = 0, .size = 0 }, // 13: delay
+        },
+        .file_len = 0x4400,
+    });
+    defer gpa.free(full_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = full_bytes });
+    const path = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(path);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{path};
+    const code = runWith(io, gpa, &out.writer, &errw.writer, &args);
+    if (code != 0) {
+        std.debug.print("Error: {s}\n", .{errw.written()});
+    }
+    try testing.expectEqual(@as(u8, 0), code);
+    const text = out.written();
+    // .bss should print offset=none, not offset=0x0
+    try testing.expect(std.mem.indexOf(u8, text, "section=.bss vsize=0 (using raw 0x71d400) rva=0x870000 offset=none\n") != null);
+    // .text should still print offset=0x400
+    try testing.expect(std.mem.indexOf(u8, text, "section=.text vsize=0 (using raw 0x400) rva=0x1000 offset=0x400\n") != null);
 }
