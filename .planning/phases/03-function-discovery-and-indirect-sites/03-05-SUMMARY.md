@@ -44,5 +44,11 @@ Option B (a `jmp` clue for targets inside code) is a deferred follow-up that nee
 ## Deviations from Plan
 None - plan executed exactly as written.
 
+## Known Issues (carried from 03-04)
+- `undecodable=98` on thotd BEGTEXT — pre-existing, not addressed by this plan
+- Several misdecoded `data_ptr` starts at 8-byte stride in BEGTEXT around 0x4bebc0–0x4beda0 — pre-existing
+- Small-integer table at 0x0051e810 decoded as code instead of data — pre-existing
+These are documented per the plan's instruction: "Do not silently change unrelated behaviour; if your plan owns the fix, do it, otherwise record them in the SUMMARY."
+
 ## Self-Check
 PASSED
