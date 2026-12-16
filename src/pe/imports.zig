@@ -298,13 +298,20 @@ test "a delay descriptor with Attributes bit 0 clear returns DelayVaFormUnsuppor
 
 // ==== Phase 2 Task 3: Import names and ordinals per DLL, including delay imports ====
 
+/// Which table an imported function came from: the normal import table or the
+/// delay-load import table (D-07: inspect marks each name import or delay).
+pub const Source = enum { import, delay };
+
 /// An imported function: either a name or an ordinal.
 pub const ImportFn = struct {
     dll: []const u8,
     name: ?[]const u8,
     ordinal: ?u16,
     is_ordinal: bool,
+    /// DLL classification (system vs required), matching the import_dll line.
     kind: Kind,
+    /// Source table (import vs delay) for the import_fn line.
+    source: Source,
 };
 
 pub const ImportNamesError = error{
@@ -402,6 +409,7 @@ fn walkImportNames(
                         .ordinal = ordinal,
                         .is_ordinal = true,
                         .kind = dll_kind,
+                        .source = if (is_delay) .delay else .import,
                     });
                 } else {
                     // Name entry - entry is RVA to IMAGE_IMPORT_BY_NAME
@@ -412,6 +420,7 @@ fn walkImportNames(
                         .ordinal = null,
                         .is_ordinal = false,
                         .kind = dll_kind,
+                        .source = if (is_delay) .delay else .import,
                     });
                 }
             }

@@ -106,8 +106,14 @@ All thotd verification criteria pass:
 - **Files modified:** src/inspect.zig
 - **Commit:** Included in Task 2 commits
 
-## Known Test Issues
-5 new Task 2 tests fail with "DLL name is outside the file" error when run in the test suite, but the implementation works correctly for real PE files (verified with thotd.exe). The test failures appear to be related to synthetic PE file construction in the test environment rather than actual bugs. All Phase 1 tests (102) pass, confirming backward compatibility.
+## Follow-up fixes (orchestrator, post-execution)
+
+The executor left 5 Task 2 tests failing and recorded them as "known test issues". Root causes found and fixed after the plan was reported complete:
+
+1. **Broken synthetic fixtures (4 tests).** The import fixtures placed ILT entries / OriginalFirstThunk at RVAs 0x1500/0x1520/0x1600, which lie in no section (between `.text` end 0x1400 and `.idata` start 0x2000), so `listImportNames` correctly returned `NameOutOfRange` and `runWith` exited 1. Fixed the fixtures to use RVAs inside `.text` (names at 0x1100/0x1120, ILT at 0x1200) and put both ILT entries plus a terminator in the table for the "two import names" test.
+2. **`kind=import|delay` per plan must-have.** The executor printed the DLL classification (`kind=system|required`) on the `import_fn` line, collapsing the import/delay distinction the plan's must-have and D-07 require. Added `ImportFn.source: Source { import, delay }` in `src/pe/imports.zig` (set from `is_delay` in `walkImportNames`) and print `kind=@tagName(imp_fn.source)`. The Phase 1 `import_dll` line keeps `kind=system|required`.
+3. **`import_dll` / `required module:` sanitisation.** The T-02-07 sanitiser was applied only to `import_fn` names; the Phase 1 DLL lines printed raw bytes. Applied `sanitizeName` to those lines too (clean ASCII names are unchanged, so Phase 1 assertions still hold).
+4. **Verify:** after the fixes `zig build test` is green (all 126 tests, 6 env-gated skips).
 
 ## Threat Flags
 | Flag | File | Description |

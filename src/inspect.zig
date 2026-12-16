@@ -133,7 +133,10 @@ pub fn runWith(
         layout.image_base, layout.entry_rva, entry_va,
     }) catch {};
     printSections(out, layout.sections, layout.image_base);
-    printDlls(out, dlls);
+    printDlls(gpa, out, dlls) catch |e| {
+        err.print("inspect: {s}: rejected: {s}\n", .{ path, @errorName(e) }) catch {};
+        return 1;
+    };
     printImportFns(gpa, out, import_fns) catch |e| {
         err.print("inspect: {s}: rejected: {s}\n", .{ path, @errorName(e) }) catch {};
         return 1;
@@ -258,16 +261,22 @@ fn printSections(out: *std.Io.Writer, sections: []const pe32.SectionInfo, image_
 }
 
 /// One `import_dll=` line per DLL (D-07), then one `required module:` line per non-system DLL.
-fn printDlls(out: *std.Io.Writer, dlls: []const imports.DllImport) void {
+fn printDlls(gpa: std.mem.Allocator, out: *std.Io.Writer, dlls: []const imports.DllImport) !void {
     if (dlls.len == 0) {
         out.print("import_dll=none\n", .{}) catch {};
         return;
     }
     for (dlls) |d| {
-        out.print("import_dll={s} kind={s}\n", .{ d.name, @tagName(d.kind) }) catch {};
+        const name = try sanitizeName(gpa, d.name);
+        defer gpa.free(name);
+        out.print("import_dll={s} kind={s}\n", .{ name, @tagName(d.kind) }) catch {};
     }
     for (dlls) |d| {
-        if (d.kind == .required) out.print("required module: {s}\n", .{d.name}) catch {};
+        if (d.kind == .required) {
+            const name = try sanitizeName(gpa, d.name);
+            defer gpa.free(name);
+            out.print("required module: {s}\n", .{name}) catch {};
+        }
     }
 }
 
@@ -306,7 +315,7 @@ fn printImportFns(gpa: std.mem.Allocator, out: *std.Io.Writer, import_fns: []con
             sanitized_name = try sanitizeName(gpa, imp_fn.name.?);
         }
         defer gpa.free(sanitized_name);
-        const kind_str = @tagName(imp_fn.kind);
+        const kind_str = @tagName(imp_fn.source);
         out.print("import_fn dll={s} name={s} kind={s}\n", .{ sanitized_dll, sanitized_name, kind_str }) catch {};
     }
     out.print("import_fn_total={d}\n", .{import_fns.len}) catch {};
@@ -1074,11 +1083,13 @@ test "two import names in one DLL prints two import_fn lines and import_fn_total
     putStr(bytes, 0x400, "KERNEL32.dll\x00");
     put16(bytes, 0x500, 0); putStr(bytes, 0x502, "LoadLibraryA\x00");
     put16(bytes, 0x520, 0); putStr(bytes, 0x522, "GetProcAddress\x00");
-    put32(bytes, 0x600, 0x1500); put32(bytes, 0x604, 0);
-    put32(bytes, 0x610, 0x1520); put32(bytes, 0x614, 0);
-    put32(bytes, 0x800 + 0, 0x1600);
+    // ILT at RVA 0x1200 (file 0x600): two name entries then a terminator.
+    put32(bytes, 0x600, 0x1100);
+    put32(bytes, 0x604, 0x1120);
+    put32(bytes, 0x608, 0);
+    put32(bytes, 0x800 + 0, 0x1200);
     put32(bytes, 0x800 + 12, 0x1000);
-    put32(bytes, 0x800 + 16, 0x1600);
+    put32(bytes, 0x800 + 16, 0x1200);
     put32(bytes, 0x814 + 0, 0);
     put32(bytes, 0x814 + 12, 0);
     try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = bytes });
@@ -1093,8 +1104,8 @@ test "two import names in one DLL prints two import_fn lines and import_fn_total
     const code = runWith(io, gpa, &out.writer, &errw.writer, &args);
     try testing.expectEqual(@as(u8, 0), code);
     const text = out.written();
-    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=KERNEL32.dll name=LoadLibraryA kind=system\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=KERNEL32.dll name=GetProcAddress kind=system\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=KERNEL32.dll name=LoadLibraryA kind=import\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=KERNEL32.dll name=GetProcAddress kind=import\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "import_fn_total=2\n") != null);
 }
 
@@ -1124,9 +1135,9 @@ test "ordinal entry prints name=ordinal#17" {
     putStr(bytes, 0x400, "COMCTL32.dll\x00");
     put32(bytes, 0x600, 0x80000011); // ordinal 17
     put32(bytes, 0x604, 0);
-    put32(bytes, 0x800 + 0, 0x1600);
+    put32(bytes, 0x800 + 0, 0x1200);
     put32(bytes, 0x800 + 12, 0x1000);
-    put32(bytes, 0x800 + 16, 0x1600);
+    put32(bytes, 0x800 + 16, 0x1200);
     put32(bytes, 0x814 + 0, 0);
     put32(bytes, 0x814 + 12, 0);
     try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = bytes });
@@ -1141,7 +1152,7 @@ test "ordinal entry prints name=ordinal#17" {
     const code = runWith(io, gpa, &out.writer, &errw.writer, &args);
     try testing.expectEqual(@as(u8, 0), code);
     const text = out.written();
-    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=COMCTL32.dll name=ordinal#17 kind=system\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=COMCTL32.dll name=ordinal#17 kind=import\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "import_fn_total=1\n") != null);
 }
 
@@ -1169,11 +1180,11 @@ test "delay import prints kind=delay" {
     defer gpa.free(bytes);
     putStr(bytes, 0x400, "DELAYED.dll\x00");
     put16(bytes, 0x500, 0); putStr(bytes, 0x502, "DelayedFunc\x00");
-    put32(bytes, 0x600, 0x1500); put32(bytes, 0x604, 0);
+    put32(bytes, 0x600, 0x1100); put32(bytes, 0x604, 0);
     // Delay descriptor at RVA 0x2080 (file 0x880)
     put32(bytes, 0x880 + 0, 1); // Attributes RVA form
     put32(bytes, 0x880 + 4, 0x1000); // DllNameRVA
-    put32(bytes, 0x880 + 16, 0x1600); // ImportNameTableRVA
+    put32(bytes, 0x880 + 16, 0x1200); // ImportNameTableRVA (ILT at file 0x600)
     put32(bytes, 0x8A0 + 0, 0); // Terminator
     try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = bytes });
     const path = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
@@ -1187,8 +1198,7 @@ test "delay import prints kind=delay" {
     const code = runWith(io, gpa, &out.writer, &errw.writer, &args);
     try testing.expectEqual(@as(u8, 0), code);
     const text = out.written();
-    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=DELAYED.dll name=DelayedFunc kind=required\n") != null);
-    // Note: kind is based on DLL name (not system), not import vs delay
+    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=DELAYED.dll name=DelayedFunc kind=delay\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "import_fn_total=1\n") != null);
 }
 
@@ -1225,10 +1235,10 @@ test "name with byte 0x07 prints sanitized with ?" {
     bytes[0x406] = 'L';
     bytes[0x407] = 0;
     put16(bytes, 0x500, 0); putStr(bytes, 0x502, "Func\x00");
-    put32(bytes, 0x600, 0x1500); put32(bytes, 0x604, 0);
-    put32(bytes, 0x800 + 0, 0x1600);
+    put32(bytes, 0x600, 0x1100); put32(bytes, 0x604, 0);
+    put32(bytes, 0x800 + 0, 0x1200);
     put32(bytes, 0x800 + 12, 0x1000);
-    put32(bytes, 0x800 + 16, 0x1600);
+    put32(bytes, 0x800 + 16, 0x1200);
     put32(bytes, 0x814 + 0, 0);
     put32(bytes, 0x814 + 12, 0);
     try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = bytes });
@@ -1246,7 +1256,7 @@ test "name with byte 0x07 prints sanitized with ?" {
     // DLL name should be sanitized: BAD?DLL
     try testing.expect(std.mem.indexOf(u8, text, "import_dll=BAD?DLL kind=required\n") != null);
     // Function name should also be sanitized if it has bad bytes
-    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=BAD?DLL name=Func kind=required\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "import_fn dll=BAD?DLL name=Func kind=import\n") != null);
 }
 
 test "relocation summary prints total, highlow, other, unmapped and reloc_section lines" {
@@ -1346,11 +1356,11 @@ test "aaa_no IAT slot or per-site relocation lines in output" {
     putStr(bytes, 0x400, "KERNEL32.dll\x00");
     put16(bytes, 0x500, 0); putStr(bytes, 0x502, "LoadLibraryA\x00");
     put16(bytes, 0x520, 0); putStr(bytes, 0x522, "GetProcAddress\x00");
-    put32(bytes, 0x600, 0x1500); put32(bytes, 0x604, 0);
-    put32(bytes, 0x610, 0x1520); put32(bytes, 0x614, 0);
-    put32(bytes, 0x800 + 0, 0x1600);
+    put32(bytes, 0x600, 0x1100); put32(bytes, 0x604, 0);
+    put32(bytes, 0x610, 0x1120); put32(bytes, 0x614, 0);
+    put32(bytes, 0x800 + 0, 0x1200);
     put32(bytes, 0x800 + 12, 0x1000);
-    put32(bytes, 0x800 + 16, 0x1600);
+    put32(bytes, 0x800 + 16, 0x1200);
     put32(bytes, 0x814 + 0, 0);
     put32(bytes, 0x814 + 12, 0);
     try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = bytes });
