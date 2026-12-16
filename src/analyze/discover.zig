@@ -22,22 +22,25 @@ const pe32 = @import("../pe/pe32.zig");
 const relocs = @import("../pe/relocs.zig");
 const config = @import("../config/config.zig");
 const tables = @import("tables.zig");
+const probe = @import("probe.zig");
 
 /// Why a function start exists. Declaration order is the precedence order:
-/// a lower rank wins (see `clueRank`).
-pub const Clue = enum { entry, seed, data_ptr, thunk, call };
+/// a lower rank wins (see `clueRank`). `probed` (plan 03-07) outranks `data_ptr`, so a
+/// data word whose target passes the seed probe is labelled `probed`.
+pub const Clue = enum { entry, seed, probed, data_ptr, thunk, call };
 
 pub fn clueName(c: Clue) []const u8 {
     return switch (c) {
         .entry => "entry",
         .seed => "seed",
+        .probed => "probed",
         .data_ptr => "data_ptr",
         .thunk => "thunk",
         .call => "call",
     };
 }
 
-/// Position in the precedence order: entry 0, seed 1, data_ptr 2, thunk 3, call 4.
+/// Position in the precedence order: entry 0, seed 1, probed 2, data_ptr 3, thunk 4, call 5.
 pub fn clueRank(c: Clue) u8 {
     return @intFromEnum(c);
 }
@@ -571,7 +574,7 @@ const Walker = struct {
                     };
                     const bytes_to_copy = @min(4, self.code.len - off);
                     sample.bytes_len = @intCast(bytes_to_copy);
-                    @memcpy(&sample.bytes, self.code[off .. off + bytes_to_copy]);
+                    @memcpy(sample.bytes[0..bytes_to_copy], self.code[off .. off + bytes_to_copy]);
                     try self.undecodable_samples.append(self.gpa, sample);
                 }
                 return;
@@ -588,7 +591,7 @@ const Walker = struct {
                     };
                     const bytes_to_copy = @min(4, self.code.len - off);
                     sample.bytes_len = @intCast(bytes_to_copy);
-                    @memcpy(&sample.bytes, self.code[off .. off + bytes_to_copy]);
+                    @memcpy(sample.bytes[0..bytes_to_copy], self.code[off .. off + bytes_to_copy]);
                     try self.undecodable_samples.append(self.gpa, sample);
                 }
                 return;
@@ -903,6 +906,23 @@ fn buildStatic(gpa: std.mem.Allocator, in: Inputs) !Static {
         .outside_any_section => try rejs.append(gpa, .{ .va = c.target, .from = c.from, .reason = reason_data_outside_any }),
     };
 
+    // Plan 03-07 seed probe. A relocated word stored outside the executable sections whose
+    // stored VA lies in code is a candidate. It becomes a `probed` start only when the bytes
+    // there decode as a function body (probe.zig). Table entries and config skip ranges are
+    // never probed. The Walker keeps the higher-ranked clue when several name one VA.
+    const code_end_va = in.code_va +% @as(u32, @truncate(in.code.len));
+    for (in.highlow_sites) |site_rva| {
+        const idx = pe32.sectionForRva(in.sections, site_rva) orelse continue;
+        if (pe32.isExecutable(in.sections[idx].characteristics)) continue;
+        const off = pe32.rvaToOffset(in.sections, site_rva) orelse continue;
+        if (@as(u64, off) + 4 > in.file.len) continue;
+        const stored = std.mem.readInt(u32, in.file[off..][0..4], .little);
+        if (codeOffset(stored, in.code_va, in.code.len) == null) continue;
+        if (inTables(tbl.items, stored) or inSkip(in.skip_ranges, stored)) continue;
+        const r = probe.probeFunctionBody(in.code, in.code_va, code_end_va, stored, probe.MAX_PROBE_WINDOW);
+        if (r.accepted) try starts.append(gpa, .{ .va = stored, .clue = .probed, .from = in.image_base +% site_rva });
+    }
+
     const starts_s = try starts.toOwnedSlice(gpa);
     errdefer gpa.free(starts_s);
     const rejs_s = try rejs.toOwnedSlice(gpa);
@@ -913,6 +933,20 @@ fn buildStatic(gpa: std.mem.Allocator, in: Inputs) !Static {
         .tables = try tbl.toOwnedSlice(gpa),
         .reloc_skipped = data_skipped + ptrs.skipped,
     };
+}
+
+/// True when `va` lies in one of the jump tables (their entries are data, not code).
+fn inTables(ts: []const Table, va: u32) bool {
+    for (ts) |t| {
+        const lo: u64 = t.va;
+        if (@as(u64, va) >= lo and @as(u64, va) < lo + 4 * @as(u64, t.entries)) return true;
+    }
+    return false;
+}
+
+fn inSkip(ranges: []const config.Range, va: u32) bool {
+    for (ranges) |r| if (va >= r.start and va < r.end) return true;
+    return false;
 }
 
 fn lessTable(_: void, a: Table, b: Table) bool {
@@ -1547,7 +1581,8 @@ test "discover (B1): a relocated .data word pointing into .text makes a data_ptr
 
     try testing.expectEqual(@as(usize, 2), a.functions.len);
     try testing.expectEqual(base + 0x1008, a.functions[1].va);
-    try testing.expectEqual(Clue.data_ptr, a.functions[1].clue);
+    // The target is a `ret`, so it passes the seed probe (plan 03-07): clue probed.
+    try testing.expectEqual(Clue.probed, a.functions[1].clue);
     try testing.expectEqual(base + 0x5000, a.functions[1].from);
     try testing.expectEqual(@as(usize, 0), a.rejections.len);
     try testing.expectEqual(@as(u32, 0), a.reloc_skipped);
@@ -1595,7 +1630,9 @@ test "discover (B4): a data word and a direct call to the same .text VA give clu
     try testing.expectEqual(@as(usize, 2), a.functions.len);
     try testing.expectEqual(base + 0x1000, a.functions[0].va);
     try testing.expectEqual(base + 0x1008, a.functions[1].va);
-    try testing.expectEqual(Clue.data_ptr, a.functions[1].clue);
+    // A ret target passes the probe, and probed outranks data_ptr (plan 03-07). The
+    // data word stays the naming clue only when the probe rejects its target.
+    try testing.expectEqual(Clue.probed, a.functions[1].clue);
     try testing.expectEqual(@as(usize, 0), a.rejections.len);
 }
 
@@ -1614,6 +1651,35 @@ test "discover (B5): a relocation site in no section is counted in reloc_skipped
     try testing.expectEqual(@as(u32, 1), a.reloc_skipped);
     try testing.expectEqual(@as(usize, 0), a.rejections.len);
     try testing.expectEqual(@as(usize, 1), a.functions.len);
+}
+
+test "discover (P1): a data word whose target fails the seed probe keeps clue data_ptr" {
+    const gpa = testing.allocator;
+    // 0: ret (entry). 0x1008: a zero byte, which decodes as nothing, so the probe rejects it.
+    var code: [0x9]u8 = undefined;
+    @memset(&code, 0x00);
+    code[0] = 0xc3;
+    const bytes = try dataImage(gpa, &.{0x0000}, &.{base + 0x1008});
+    defer gpa.free(bytes);
+    var a = try runDiscover(gpa, bytes, &code, base + 0x1000);
+    defer a.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), a.functions.len);
+    try testing.expectEqual(Clue.data_ptr, a.functions[1].clue);
+}
+
+test "discover (P2): a data word to a function that a direct call also names keeps probed label" {
+    const gpa = testing.allocator;
+    // The entry calls 0x1008 (a ret) and a data word names it too. Both clues are
+    // present; probed outranks call here, so the label is probed, and there is one start.
+    const code = [_]u8{ 0xe8, 0x03, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90, 0xc3 };
+    const bytes = try dataImage(gpa, &.{0x0000}, &.{base + 0x1008});
+    defer gpa.free(bytes);
+    var a = try runDiscover(gpa, bytes, &code, base + 0x1000);
+    defer a.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), a.functions.len);
+    try testing.expectEqual(Clue.probed, a.functions[1].clue);
 }
 
 // --- excluded bytes, tables and passes (plan 03-03) ----------------------------
