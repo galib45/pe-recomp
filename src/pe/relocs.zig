@@ -63,24 +63,18 @@ pub fn reason(err: RelocError) []const u8 {
 /// Type is top 4 bits, offset is low 12 bits. Type 0 (ABSOLUTE) is skipped.
 /// For HIGHLOW (type 3), target RVA = page RVA + offset; section found via sectionForRva.
 /// Other types counted in other[]. BlockSize < 8 or past directory end returns error.BlockInvalid.
-pub fn countRelocations(
-    gpa: std.mem.Allocator,
-    bytes: []const u8,
-    layout: pe32.Layout,
-) RelocError!RelocCounts {
+/// Walk every relocation block and entry, with the bounds checks that make a
+/// malformed block an error. Each HIGHLOW entry goes to `visitor.highlow` with its
+/// target RVA (`page_rva +% offset`); each other type 1..15 goes to
+/// `visitor.other`. ABSOLUTE entries (type 0) reach neither. Shared by
+/// `countRelocations` and `highlowSites` so both see the same sites.
+fn walkBlocks(bytes: []const u8, layout: pe32.Layout, visitor: anytype) RelocError!void {
     const reloc_dir = pe32.directory(layout.dirs, 5); // Base relocation table
-    if (reloc_dir.rva == 0 or reloc_dir.size == 0) {
-        return RelocCounts.init(gpa, layout.sections.len);
-    }
+    if (reloc_dir.rva == 0 or reloc_dir.size == 0) return;
 
     const start: u64 = pe32.rvaToOffset(layout.sections, reloc_dir.rva) orelse return error.OutOfMemory;
     const limit: u64 = @min(start + reloc_dir.size, bytes.len);
-    if (start >= limit) {
-        return RelocCounts.init(gpa, layout.sections.len);
-    }
-
-    var counts = try RelocCounts.init(gpa, layout.sections.len);
-    errdefer counts.deinit(gpa);
+    if (start >= limit) return;
 
     var pos: u64 = start;
     while (pos < limit) {
@@ -105,42 +99,102 @@ pub fn countRelocations(
             if (reloc_type == 0) continue; // ABSOLUTE - skip
 
             if (reloc_type == 3) { // HIGHLOW
-                const target_rva = page_rva + offset;
-                const section_idx = pe32.sectionForRva(layout.sections, target_rva);
-                counts.highlow_total += 1;
-                if (section_idx) |idx| {
-                    counts.per_section[idx] += 1;
-                } else {
-                    counts.unmapped += 1;
-                }
+                try visitor.highlow(page_rva +% offset);
             } else if (reloc_type < 16) {
-                counts.other[reloc_type] += 1;
+                try visitor.other(reloc_type);
             }
         }
 
         pos += block_size;
     }
+}
 
+/// Counts HIGHLOW sites per section (and unmapped), other types by number.
+const CountVisitor = struct {
+    counts: *RelocCounts,
+    sections: []const pe32.SectionInfo,
+
+    fn highlow(self: *CountVisitor, target_rva: u32) RelocError!void {
+        self.counts.highlow_total += 1;
+        if (pe32.sectionForRva(self.sections, target_rva)) |idx| {
+            self.counts.per_section[idx] += 1;
+        } else {
+            self.counts.unmapped += 1;
+        }
+    }
+
+    fn other(self: *CountVisitor, reloc_type: u16) RelocError!void {
+        self.counts.other[reloc_type] += 1;
+    }
+};
+
+/// Count relocations in the base relocation directory (data directory index 5).
+/// Walks blocks: each block has 4-byte page RVA, 4-byte block size, then (BlockSize-8)/2 u16 entries.
+/// Type is top 4 bits, offset is low 12 bits. Type 0 (ABSOLUTE) is skipped.
+/// For HIGHLOW (type 3), target RVA = page RVA + offset; section found via sectionForRva.
+/// Other types counted in other[]. BlockSize < 8 or past directory end returns error.BlockInvalid.
+pub fn countRelocations(
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    layout: pe32.Layout,
+) RelocError!RelocCounts {
+    var counts = try RelocCounts.init(gpa, layout.sections.len);
+    errdefer counts.deinit(gpa);
+
+    var visitor = CountVisitor{ .counts = &counts, .sections = layout.sections };
+    try walkBlocks(bytes, layout, &visitor);
     return counts;
+}
+
+/// Collects the RVA of every HIGHLOW site, in block order.
+const SiteCollector = struct {
+    gpa: std.mem.Allocator,
+    list: *std.ArrayList(u32),
+
+    fn highlow(self: *SiteCollector, target_rva: u32) RelocError!void {
+        try self.list.append(self.gpa, target_rva);
+    }
+
+    fn other(_: *SiteCollector, _: u16) RelocError!void {}
+};
+
+fn lessU32(_: void, a: u32, b: u32) bool {
+    return a < b;
+}
+
+/// Every HIGHLOW site RVA in the relocation directory, sorted ascending. The
+/// length equals `countRelocations(...).highlow_total` for the same image. An image
+/// without a relocation directory gives an empty slice. The caller frees the slice.
+pub fn highlowSites(gpa: std.mem.Allocator, bytes: []const u8, layout: pe32.Layout) RelocError![]u32 {
+    var list: std.ArrayList(u32) = .empty;
+    errdefer list.deinit(gpa);
+
+    var collector = SiteCollector{ .gpa = gpa, .list = &list };
+    try walkBlocks(bytes, layout, &collector);
+    std.mem.sort(u32, list.items, {}, lessU32);
+    return list.toOwnedSlice(gpa);
 }
 
 // ==== Phase 2 Task 2: HIGHLOW relocation counts per section ====
 
-fn put32(b: []u8, off: usize, v: u32) void {
+pub fn put32(b: []u8, off: usize, v: u32) void {
     std.mem.writeInt(u32, b[off..][0..4], v, .little);
 }
 
-fn put16(b: []u8, off: usize, v: u16) void {
+pub fn put16(b: []u8, off: usize, v: u16) void {
     std.mem.writeInt(u16, b[off..][0..2], v, .little);
 }
 
-fn layoutOf(gpa: std.mem.Allocator, bytes: []const u8) !pe32.Layout {
+pub fn layoutOf(gpa: std.mem.Allocator, bytes: []const u8) !pe32.Layout {
     var diag: pe32.Diag = .{};
     const info = try pe32.identify(bytes, &diag);
     return pe32.readLayout(gpa, bytes, info);
 }
 
-fn relocImage(gpa: std.mem.Allocator, reloc_raw: u32, reloc_dir: pe32.DataDirectory) ![]u8 {
+/// A PE32 image with .text (RVA 0x1000, file 0x400), .data (RVA 0x5000, file 0x4400)
+/// and a .reloc section at RVA 0x7000 (file 0x6400) holding `reloc_raw` bytes. The
+/// base relocation directory is `reloc_dir`; the caller fills the block bytes.
+pub fn relocImage(gpa: std.mem.Allocator, reloc_raw: u32, reloc_dir: pe32.DataDirectory) ![]u8 {
     var dirs: [16]pe32.DataDirectory = undefined;
     @memset(&dirs, .{ .rva = 0, .size = 0 });
     dirs[5] = reloc_dir; // base relocation table at index 5
@@ -302,6 +356,11 @@ test "thotd relocation counts match expectations (env-gated)" {
 
     try testing.expectEqual(@as(u32, 50632), counts.highlow_total);
 
+    const sites = try highlowSites(gpa, bytes, layout);
+    defer gpa.free(sites);
+    try testing.expectEqual(@as(usize, 50632), sites.len);
+    try testing.expectEqual(counts.highlow_total, @as(u32, @intCast(sites.len)));
+
     // Find BEGTEXT and DGROUP section indices
     var begtext_idx: ?usize = null;
     var dgroup_idx: ?usize = null;
@@ -336,4 +395,89 @@ test "block with BlockSize 0 returns error.BlockInvalid and does not loop" {
     defer layout.deinit(gpa);
 
     try testing.expectError(error.BlockInvalid, countRelocations(gpa, bytes, layout));
+}
+
+test "highlowSites (A1): length equals highlow_total on the synthetic image" {
+    const gpa = testing.allocator;
+    const reloc_bytes = 14 + 10; // same two blocks as the per-section test
+    const bytes = try relocImage(gpa, reloc_bytes, .{ .rva = 0x7000, .size = reloc_bytes });
+    defer gpa.free(bytes);
+
+    put32(bytes, 0x6400, 0x1000);
+    put32(bytes, 0x6404, 14);
+    put16(bytes, 0x6408, 0x3100);
+    put16(bytes, 0x640A, 0x3200);
+    put16(bytes, 0x640C, 0x0000);
+    put32(bytes, 0x640E, 0x5000);
+    put32(bytes, 0x6412, 10);
+    put16(bytes, 0x6416, 0x3300);
+    put16(bytes, 0x6418, 0x0000);
+
+    const layout = try layoutOf(gpa, bytes);
+    defer layout.deinit(gpa);
+
+    const counts = try countRelocations(gpa, bytes, layout);
+    defer counts.deinit(gpa);
+    const sites = try highlowSites(gpa, bytes, layout);
+    defer gpa.free(sites);
+
+    try testing.expectEqual(@as(usize, 3), sites.len);
+    try testing.expectEqual(counts.highlow_total, @as(u32, @intCast(sites.len)));
+    try testing.expectEqualSlices(u32, &.{ 0x1100, 0x1200, 0x5300 }, sites);
+}
+
+test "highlowSites (A2): RVAs are strictly ascending when blocks are out of order" {
+    const gpa = testing.allocator;
+    const reloc_bytes = 10 + 14;
+    const bytes = try relocImage(gpa, reloc_bytes, .{ .rva = 0x7000, .size = reloc_bytes });
+    defer gpa.free(bytes);
+
+    // Block 1 at page 0x5000 first (one site, 0x5300); block 2 at page 0x1000 second (sites 0x1200, 0x1100).
+    put32(bytes, 0x6400, 0x5000);
+    put32(bytes, 0x6404, 10);
+    put16(bytes, 0x6408, 0x3300);
+    put32(bytes, 0x640A, 0x1000);
+    put32(bytes, 0x640E, 14);
+    put16(bytes, 0x6412, 0x3200);
+    put16(bytes, 0x6414, 0x3100);
+    put16(bytes, 0x6416, 0x0000);
+
+    const layout = try layoutOf(gpa, bytes);
+    defer layout.deinit(gpa);
+
+    const sites = try highlowSites(gpa, bytes, layout);
+    defer gpa.free(sites);
+
+    try testing.expectEqualSlices(u32, &.{ 0x1100, 0x1200, 0x5300 }, sites);
+    var k: usize = 1;
+    while (k < sites.len) : (k += 1) {
+        try testing.expect(sites[k - 1] < sites[k]);
+    }
+}
+
+test "highlowSites on an image without a relocation directory is empty" {
+    const gpa = testing.allocator;
+    const bytes = try relocImage(gpa, 8, .{ .rva = 0, .size = 0 });
+    defer gpa.free(bytes);
+
+    const layout = try layoutOf(gpa, bytes);
+    defer layout.deinit(gpa);
+
+    const sites = try highlowSites(gpa, bytes, layout);
+    defer gpa.free(sites);
+    try testing.expectEqual(@as(usize, 0), sites.len);
+}
+
+test "highlowSites rejects a BlockSize 6 block with error.BlockInvalid" {
+    const gpa = testing.allocator;
+    const bytes = try relocImage(gpa, 8, .{ .rva = 0x7000, .size = 8 });
+    defer gpa.free(bytes);
+
+    put32(bytes, 0x6400, 0x1000);
+    put32(bytes, 0x6404, 6);
+
+    const layout = try layoutOf(gpa, bytes);
+    defer layout.deinit(gpa);
+
+    try testing.expectError(error.BlockInvalid, highlowSites(gpa, bytes, layout));
 }
