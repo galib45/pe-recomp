@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 3
-current_phase_name: Function discovery and indirect sites
-status: executing
-stopped_at: Completed Phase 3 Plan 06
-last_updated: "2026-12-16T17:13:33Z"
-last_activity: 2026-12-16
-last_activity_desc: Completed Phase 3 Plan 06 (final output order, function size, CC evidence, thotd pins); 200/200 env-gated tests pass
+current_phase: 4
+current_phase_name: Integer, flag and control-flow lifting
+status: planned
+stopped_at: Phase 3 complete, ready to start Phase 4
+last_updated: "2026-12-17T00:30:00Z"
+last_activity: 2026-12-17
+last_activity_desc: Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
 state_head: 11657c1f3e0b3b5b5e5c5d5e5f5a5b5c5d5e5f5a5
 progress:
-  total_phases: 11
+  total_phases: 10
   completed_phases: 3
   total_plans: 16
   completed_plans: 11
-  percent: 27
+  percent: 30
 ---
 
 # Project State
@@ -23,16 +23,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working native Linux binary, with the lifter proven correct per function and each build's gaps reported.
-**Current focus:** Phase 3 - Function discovery and indirect sites (Phase 2 complete)
+**Current focus:** Phase 4 - Integer, flag and control-flow lifting (Phase 3 complete)
 
 ## Current Position
 
-Phase: 3 (Function discovery and indirect sites) — COMPLETE
-Plan: 6 of 6 in completed phase
+Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
+Plan: 0 of N in Phase 4
 Status: Phase 3 complete; ready for Phase 4
-Last activity: 2026-12-16 - Completed Phase 3 Plan 06 (final output order, function size, CC evidence, thotd pins); 200/200 env-gated tests pass
+Last activity: 2026-12-17 - Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
 
-Progress: [███░░░░░░░] 27%
+Progress: [███░░░░░░░] 30%
 
 ## Performance Metrics
 
@@ -91,6 +91,7 @@ Progress: [███░░░░░░░] 27%
 - [Phase 03 P06]: Function size uses first-claim block ownership (min-VA start order, covered map makes first decode final); size = max end of owned blocks minus start VA.
 - [Phase 03 P06]: Calling-convention evidence: per-function register write counts at direct call sites (eax, ecx, edx, ebx, esi, edi, ebp) with cc=unknown; verdict deferred to Phase 4.
 - [Phase 03 P06]: Output contract: 9-step sequence (functions, rejections+reloc_skipped, tables, combined sites, tail calls+unreached_code_bytes, CC lines, undecodable samples, ambiguous lines, exclusion bound info); each list VA-sorted with trailing total.
+- Roadmap (2026-12-17): pe-recomp is a game-neutral toolkit plus runtime. Phase 8 is now pluggable calling conventions (conventions are config data; Watcom is one built-in). Phase 10 is `pert` (pe-recomp runtime: core plus `pert-posix` for Linux and later Android) with default SDL3 video, audio, input and config backends that game projects can replace. The old Phase 11 (audio and settings) was removed; fullscreen, mouse grab, light guns and XDG settings belong to game projects.
 - [Phase 03 P06]: thotd regression pins: 11 values measured from first run + 6 independent expectations; env-gated test `analyze thotd pins`.
 
 ### Pending Todos

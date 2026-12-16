@@ -2,7 +2,7 @@
 
 ## Overview
 
-pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Windows game folder into a native Linux build. Milestone 1 walks the Linux path in vertical slices: input and build skeleton, PE parsing and decoding, function discovery, lifting to LLVM IR and running it, proof by a per-function oracle, Win32 shims, x87 and Watcom/SEH semantics, a deterministic split build with a coverage report, and then the Linux host runtime (video, input, audio, settings). Windows and Android targets, 64-bit input, and game-specific distribution and patches are out of scope for this roadmap.
+pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Windows game folder into a native Linux build. Milestone 1 walks the Linux path in vertical slices: input and build skeleton, PE parsing and decoding, function discovery, lifting to LLVM IR and running it, proof by a per-function oracle, Win32 shims, x87, pluggable calling conventions and SEH frames, a deterministic split build with a coverage report, and then `pert`, the reusable runtime library that game projects link (its POSIX backend serves Linux and later Android). The toolkit and `pert` stay game-neutral: compiler-specific conventions are configuration data, and features such as fullscreen toggles, mouse grab, light guns and settings persistence belong to each game project, which builds them on `pert`'s replaceable backends. Windows and Android targets, 64-bit input, and game-specific distribution and patches are out of scope for this roadmap.
 
 ## Phases
 
@@ -12,15 +12,14 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 
 - [x] **Phase 1: Toolkit skeleton and game input** - One command builds the toolkit and loads a user's extracted game folder and config
 - [x] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
-- [ ] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
+- [x] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
 - [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, with the image rebased at build time from its `.reloc` table
 - [ ] **Phase 5: Per-function oracle** - User checks any lifted function against the original code under Unicorn
 - [ ] **Phase 6: Win32 import shims and logging stubs** - Lifted code calls Win32 imports through generated shims; unimplemented imports are logged by name
 - [ ] **Phase 7: x87 floating-point lifting** - x87 instructions lift and follow a written precision policy
-- [ ] **Phase 8: Watcom calling convention and SEH frames** - Guest calls, host callbacks and exception frames behave as the original expects
+- [ ] **Phase 8: Calling conventions and SEH frames** - Calling conventions are pluggable data; guest calls, host callbacks and SEH frames behave as the original expects
 - [ ] **Phase 9: Deterministic split build and coverage report** - One command builds a split, byte-identical, -O2 Linux executable with a coverage report
-- [ ] **Phase 10: Video and input host** - Scaled 640x480 video, fullscreen toggle, mouse grab and DirectInput light gun reach the game
-- [ ] **Phase 11: Audio and persistent settings** - DirectSound-style audio plays and settings persist under XDG with a reset path
+- [ ] **Phase 10: pert runtime (POSIX backend)** - Game projects link `pert`: Win32 runtime core plus default, replaceable video, audio, input and config backends
 
 ## Phase Details
 
@@ -139,16 +138,17 @@ Decisions recorded in this phase: guest memory placement (RT-01: build-time reba
 
 Decision recorded in this phase: x87 precision policy (before the first x87 lift). Use `-ffp-contract=off` for codegen.
 
-### Phase 8: Watcom calling convention and SEH frames
-**Goal**: Guest calls, host callbacks and exception frames behave as the Watcom-compiled original expects.
+### Phase 8: Calling conventions and SEH frames
+**Goal**: The lifter follows whichever calling convention each function uses, chosen from configuration or analysis evidence rather than hard-coded, and guest calls, host callbacks and SEH frames behave as the original expects.
 **Mode:** mvp
 **Depends on**: Phase 6
 **Requirements**: LIFT-03
 **Success Criteria** (what must be TRUE):
-  1. Calls with several register arguments pass and return values as in the original, and the per-function oracle passes on those functions
-  2. A host callback (for example a timer or window procedure) enters guest code through the dispatch table with its real argument layout and gets back `ebx`, `esi`, `edi` and `ebp` unchanged
-  3. A guest function that installs an SEH frame, raises an exception and catches it runs its handler and continues as the original does
-  4. `fs:`-relative accesses read and write the guest TEB in guest memory, never the host's `%fs`
+  1. A calling convention is a data description (argument registers, return registers, callee-saved registers, stack cleanup); the toolkit ships cdecl, stdcall, fastcall, thiscall and Watcom register (`__watcall`), and a game project adds or selects one per game or per function in its config without changing the toolkit
+  2. Calls with several register arguments pass and return values as in the original, and the per-function oracle passes on test functions under at least two conventions (stdcall and `__watcall`)
+  3. A host callback (for example a timer or window procedure) enters guest code through the dispatch table with its real argument layout and gets back `ebx`, `esi`, `edi` and `ebp` unchanged
+  4. A guest function that installs an SEH frame, raises an exception and catches it runs its handler and continues as the original does
+  5. `fs:`-relative accesses read and write the guest TEB in guest memory, never the host's `%fs`
 **Plans**: TBD
 **UI hint**: no
 
@@ -165,33 +165,21 @@ Decision recorded in this phase: x87 precision policy (before the first x87 lift
 **Plans**: TBD
 **UI hint**: no
 
-### Phase 10: Video and input host
-**Goal**: The guest's 640x480 framebuffer is shown in a scaled window with a fullscreen toggle, and keyboard, mouse and light-gun input reach the game.
+### Phase 10: pert runtime (POSIX backend)
+**Goal**: A game project links `pert` (pe-recomp runtime) and gets a working Win32 runtime with default video, audio, input and config backends, any of which it can replace with its own.
 **Mode:** mvp
 **Depends on**: Phase 6
-**Requirements**: RT-03, RT-05
+**Requirements**: RT-03, RT-04, RT-05, RT-06
 **Success Criteria** (what must be TRUE):
-  1. The 640x480 framebuffer scales to the window size, and the window can be resized while the game runs
-  2. A fullscreen key toggles between window and fullscreen and back without restarting the game
-  3. Mouse grab confines the pointer and passes relative motion to the guest; releasing the grab restores the cursor
-  4. DirectInput light-gun state (position and trigger) reaches the guest through the DirectInput state model, and keyboard input reaches the guest in the same run
-**Plans**: TBD
-**UI hint**: yes
-
-Decision recorded in this phase: SDL backend. Recommendation: SDL 3.4.22 for Linux; SDL2 kept only for Android until SDL3's Android path is verified (Windows and Android are later milestones).
-
-### Phase 11: Audio and persistent settings
-**Goal**: DirectSound-style audio plays through the host, and window and audio settings persist across runs with a documented reset path.
-**Mode:** mvp
-**Depends on**: Phase 6
-**Requirements**: RT-04, RT-06
-**Success Criteria** (what must be TRUE):
-  1. A DirectSound-style buffer plays, stops and changes volume on request, and the output is audible
-  2. Two buffers play at once and are mixed into the single output device
-  3. Window size, fullscreen state and volume are saved under the XDG config directory and restored on the next run
-  4. The documented reset path (named in the docs) restores default settings, and the game starts with defaults afterward
+  1. `pert` is built as a C library by `zig cc` in two parts: a platform-neutral core (guest memory, dispatch, TEB, import-stub logging, backend interfaces) and `pert-posix`, which implements the Win32 imports on POSIX; neither part contains game-specific code
+  2. A lifted program linked with `pert-posix` shows the guest's DirectDraw-style framebuffer in a window through the default SDL3 video backend, scaled to the window size
+  3. DirectSound-style buffers play, stop and change volume through the default audio backend, and two buffers play at once mixed into one output
+  4. Keyboard and mouse state reach the guest through the default input backend, and the default config backend stores and reads key/value settings in a file
+  5. An example host in the repo replaces one backend (for example video) through `pert`'s registration interface without changing `pert`, showing how a game project adds features such as fullscreen toggles, mouse grab, light guns or XDG settings
 **Plans**: TBD
 **UI hint**: no
+
+Decision recorded in this phase: SDL 3.4.22 for the default backends. Only backend files use SDL or other host libraries, so `pert-posix` stays portable to Android (a later milestone).
 
 ## Open Decisions
 
@@ -202,15 +190,15 @@ Decision recorded in this phase: SDL backend. Recommendation: SDL 3.4.22 for Lin
 | Zig `.ll` spike | Phase 4, first plan task | First real lifter output must compile with the pinned toolchain |
 | Zydis 32-bit spike | Phase 2, first plan task | Decoder is needed before any analysis |
 | Self-modifying-code policy | Phase 2 | Detection belongs with PE checks |
-| Watcom calling convention | Phase 3 (confirmed from call sites), Phase 8 (modelled and tested) | Analysis needs it; the lifter must follow it |
+| Calling conventions | Phase 3 (evidence from call sites), Phase 8 (pluggable model; conventions are config data) | Not every game is Watcom-built; the convention is a per-game choice, not toolkit code |
 | Lazy vs eager flags | Phase 4 (measured on first hot loop) | Trade-off needs real output |
 | x87 precision policy | Phase 7, before the first x87 lift | Affects only x87 code; integer lifting does not depend on it |
-| SDL backend | Phase 10 (SDL3 on Linux) | Host runtime work starts there |
+| Runtime library | Phase 10 (`pert`: core plus `pert-posix`; SDL3 default backends, replaceable by game projects) | Game projects link a shared runtime; game-specific host features stay in the game project |
 
 ## Progress
 
 **Execution Order:**
-Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11
+Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
@@ -221,7 +209,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | 5. Per-function oracle | 0/TBD | Not started | - |
 | 6. Win32 import shims and logging stubs | 0/TBD | Not started | - |
 | 7. x87 floating-point lifting | 0/TBD | Not started | - |
-| 8. Watcom calling convention and SEH frames | 0/TBD | Not started | - |
+| 8. Calling conventions and SEH frames | 0/TBD | Not started | - |
 | 9. Deterministic split build and coverage report | 0/TBD | Not started | - |
-| 10. Video and input host | 0/TBD | Not started | - |
-| 11. Audio and persistent settings | 0/TBD | Not started | - |
+| 10. pert runtime (POSIX backend) | 0/TBD | Not started | - |

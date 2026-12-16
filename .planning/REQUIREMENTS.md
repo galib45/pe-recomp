@@ -27,16 +27,16 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 - [ ] **LIFT-01**: Toolkit lifts integer, flag and control-flow instructions to textual LLVM IR (`.ll`)
 - [ ] **LIFT-02**: Toolkit lifts x87 floating-point instructions to LLVM IR
-- [ ] **LIFT-03**: Toolkit follows the Watcom calling convention and models SEH frames in the lifted code
+- [ ] **LIFT-03**: Toolkit follows each function's calling convention, described as data (built-ins: cdecl, stdcall, fastcall, thiscall, Watcom register; game projects can add more), and models SEH frames in the lifted code
 
 ### Runtime
 
 - [ ] **RT-01**: The lifter rebases each game image at build time: every `.reloc` HIGHLOW (and, for 64-bit later, DIR64) fixup is applied to the image bytes, and the lifted code is emitted for the chosen base (default image base 0x10000000, configurable per game; the whole guest range must be reservable at startup, otherwise the tool stops and names the range). The linked ImageBase is recorded in the build manifest. Fixed mapping at 0x00400000 stays an opt-in mode
 - [ ] **RT-02**: Win32 import shims are generated from the import table; an unimplemented import is stubbed and logged by name
-- [ ] **RT-03**: Video: the 640x480 framebuffer scales to a window, with a fullscreen toggle (Linux, SDL3)
-- [ ] **RT-04**: Audio: DirectSound-style buffers mix, play, stop and set volume (Linux)
-- [ ] **RT-05**: Input: keyboard, mouse with grab and relative motion, and DirectInput for light-gun style devices (Linux)
-- [ ] **RT-06**: Settings persist under XDG config directories, with a documented reset path
+- [ ] **RT-03**: `pert` runtime library (core plus `pert-posix`) with a default video backend: the guest's DirectDraw-style framebuffer is shown scaled in a window (SDL3)
+- [ ] **RT-04**: `pert` default audio backend: DirectSound-style buffers mix, play, stop and set volume
+- [ ] **RT-05**: `pert` default input backend: keyboard and mouse state reach the guest
+- [ ] **RT-06**: `pert` backends (video, audio, input, config) are replaceable by a game project through a registration interface; game-specific features (fullscreen toggle, mouse grab, light guns, XDG settings) are built by game projects on this interface, not in pe-recomp
 
 ### Build
 
@@ -109,9 +109,9 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RT-01 | Phase 4 | Pending |
 | RT-02 | Phase 6 | Pending |
 | RT-03 | Phase 10 | Pending |
-| RT-04 | Phase 11 | Pending |
+| RT-04 | Phase 10 | Pending |
 | RT-05 | Phase 10 | Pending |
-| RT-06 | Phase 11 | Pending |
+| RT-06 | Phase 10 | Pending |
 | BLD-01 | Phase 9 | Pending |
 | BLD-02 | Phase 9 | Pending |
 | BLD-03 | Phase 1 | Complete |

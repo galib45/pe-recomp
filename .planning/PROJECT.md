@@ -21,7 +21,7 @@ Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working na
 - [ ] Load an already-extracted 32-bit PE game folder and parse it (headers, sections, imports, relocations)
 - [ ] Decode x86-32 (including x87 and SSE) and lift to textual LLVM IR
 - [ ] Generate Win32 import shims from the import table; log and stub anything unimplemented
-- [ ] Linux host runtime in C: video (windowed and fullscreen), DirectSound-style audio, input (including DirectInput light gun), settings
+- [ ] `pert` runtime library in C (core plus `pert-posix` for Linux and later Android): Win32 runtime with default, replaceable video, audio, input and config backends; game-specific host features stay in game projects
 - [ ] Per-function oracle (Unicorn) verifies lifted code against the original
 - [ ] Per-build coverage report (unknown instructions, unresolved imports and indirect sites, function count)
 - [ ] Split, deterministic output from a pinned toolchain, built with one command
