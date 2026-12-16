@@ -191,13 +191,28 @@ fn analyzeBytes(
         out.print("0x{x:0>8} size={d} clue={s}\n", .{ f.va, f.size(), discover.clueName(f.clue) }) catch {};
     }
     out.print("functions={d}\n", .{analysis.functions.len}) catch {};
+    for (analysis.tables) |t| {
+        out.print("table at 0x{x:0>8} entries={d}\n", .{ t.va, t.entries }) catch {};
+    }
+    out.print("tables={d}\n", .{analysis.tables.len}) catch {};
     for (analysis.rejections) |r| {
         out.print("rejected 0x{x:0>8} from=0x{x:0>8} reason={s}\n", .{ r.va, r.from, r.reason }) catch {};
     }
     out.print("rejected={d}\n", .{analysis.rejections.len}) catch {};
+    for (analysis.ambiguous) |va| {
+        out.print("ambiguous 0x{x:0>8} reason={s}\n", .{ va, discover.reason_ambiguous }) catch {};
+    }
+    out.print("excluded_overlap={d}\n", .{analysis.ambiguous.len}) catch {};
     out.print("indirect_pending={d}\n", .{analysis.indirect_pending}) catch {};
     out.print("undecodable={d}\n", .{analysis.undecodable}) catch {};
     out.print("reloc_skipped={d}\n", .{analysis.reloc_skipped}) catch {};
+    if (!analysis.converged) {
+        // The pass bound stopped the fixpoint: say so, and say what was still queued.
+        out.print("exclusion_passes={d} converged=false\n", .{analysis.passes}) catch {};
+        if (analysis.unresolved_queued > 0) {
+            out.print("unresolved_queued={d}\n", .{analysis.unresolved_queued}) catch {};
+        }
+    }
     return 0;
 }
 
