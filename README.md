@@ -22,6 +22,14 @@ Run it from a clean checkout. The build prints the zig version it used. The tool
 zig build test
 ```
 
+Game-gated tests (those that read `PE_RECOMP_GAME`) run with the game path given to the build:
+
+```sh
+zig build test -Dgame=<path-to-game.exe>
+```
+
+Do not rely on exporting `PE_RECOMP_GAME` by itself: the test run steps are cached, so an exported variable can leave them as `run test cached` and the gated tests never run. `-Dgame` makes the game file a cache input, so the tests rerun when the path or the file contents change.
+
 ## Inspect
 
 ```sh

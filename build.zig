@@ -150,7 +150,21 @@ pub fn build(b: *std.Build) void {
 
     const oracle_tests = b.addTest(.{ .root_module = oracle_test_module });
 
+    // -Dgame=<path>: export PE_RECOMP_GAME to both test run steps and make the game
+    // file a cache input, so env-gated tests rerun when the path or contents change
+    // instead of being served from a cached run that never saw the variable.
+    const game = b.option([]const u8, "game", "Path to a user-supplied game executable for env-gated tests");
+
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    const run_oracle_tests = b.addRunArtifact(oracle_tests);
+    if (game) |g| {
+        run_unit_tests.setEnvironmentVariable("PE_RECOMP_GAME", g);
+        run_unit_tests.addFileInput(.{ .cwd_relative = g });
+        run_oracle_tests.setEnvironmentVariable("PE_RECOMP_GAME", g);
+        run_oracle_tests.addFileInput(.{ .cwd_relative = g });
+    }
+
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
-    test_step.dependOn(&b.addRunArtifact(oracle_tests).step);
+    test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_oracle_tests.step);
 }
