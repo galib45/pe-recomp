@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const pe32 = @import("pe/pe32.zig");
+const protect = @import("pe/protect.zig");
 const decode = @import("x86/decode.zig");
 
 /// `disasm <hexVA> --len <n> <exe>`: decode exactly N bytes starting at VA.
@@ -81,6 +82,23 @@ pub fn runWith(
     };
     defer layout.deinit(gpa);
 
+    // Protection check before any decode
+    var protect_result: ?protect.CheckResult = null;
+    defer if (protect_result) |*r| r.verdict.deinit(gpa);
+    protect_result = protect.check(gpa, bytes, layout, &.{}) catch |e| {
+        err.print("disasm: {s}: protection check failed: {s}\n", .{ exe_path, @errorName(e) }) catch {};
+        return 1;
+    };
+    if (protect_result.?.verdict.refusal) |refusal| {
+        err.print("disasm: {s}: refused: {s} ({s} {s})\n", .{
+            exe_path,
+            refusal.label,
+            @tagName(refusal.kind),
+            refusal.name,
+        }) catch {};
+        return 1;
+    }
+
     // Convert VA to RVA
     if (va < layout.image_base) {
         err.print("disasm: {s}: address 0x{x:0>8} is below image base 0x{x:0>8}\n", .{ exe_path, va, layout.image_base }) catch {};
@@ -90,7 +108,7 @@ pub fn runWith(
 
     // Find section by RVA and get file offset
     const offset = pe32.rvaToOffset(layout.sections, rva) orelse {
-        err.print("disasm: {s}: address 0x{x:0>8} (RVA 0x{x:0>8}) not in any section\n", .{ exe_path, va, rva }) catch {};
+        err.print("disasm: 0x{x:0>8} is outside every section\n", .{va}) catch {};
         return 1;
     };
 
@@ -118,11 +136,11 @@ pub fn runWith(
             return 1;
         }
         if (sec.pointer_to_raw_data == 0) {
-            err.print("disasm: {s}: section '{s}' has no file bytes (uninitialized)\n", .{ exe_path, sec.name }) catch {};
+            err.print("disasm: 0x{x:0>8} is in section {s}, which has no file bytes\n", .{va, sec.name}) catch {};
             return 1;
         }
     } else {
-        err.print("disasm: {s}: address 0x{x:0>8} (RVA 0x{x:0>8}) not in any section\n", .{ exe_path, va, rva }) catch {};
+        err.print("disasm: 0x{x:0>8} is outside every section\n", .{va}) catch {};
         return 1;
     }
 
@@ -141,7 +159,22 @@ pub fn runWith(
                 err.print("disasm: {s}: instruction at 0x{x:0>8} crosses the --len end\n", .{ exe_path, current_va }) catch {};
                 return 1;
             }
-            err.print("disasm: {s}: undecodable at 0x{x:0>8}, status 0x{x}\n", .{ exe_path, current_va, result.insn.status }) catch {};
+            // Format raw bytes of the failing instruction (up to 15 bytes)
+            var raw_bytes_buf: [48]u8 = undefined;
+            var raw_bytes_idx: usize = 0;
+            const fail_slice = bytes[offset + cursor .. offset + cursor + @min(15, remaining)];
+            for (fail_slice, 0..) |b, i| {
+                if (i > 0) {
+                    raw_bytes_buf[raw_bytes_idx] = ' ';
+                    raw_bytes_idx += 1;
+                }
+                const hex_chars = "0123456789abcdef";
+                raw_bytes_buf[raw_bytes_idx] = hex_chars[(b >> 4) & 0xF];
+                raw_bytes_buf[raw_bytes_idx + 1] = hex_chars[b & 0xF];
+                raw_bytes_idx += 2;
+            }
+            const raw_bytes_str = raw_bytes_buf[0..raw_bytes_idx];
+            err.print("disasm: {s}: undecodable at 0x{x:0>8}, bytes {s}, status 0x{x}\n", .{ exe_path, current_va, raw_bytes_str, result.insn.status }) catch {};
             return 1;
         }
 

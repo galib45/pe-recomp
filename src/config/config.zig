@@ -16,6 +16,7 @@ pub const Config = struct {
     seeds: []const u32 = &.{},
     skip_ranges: []const Range = &.{},
     stub_names: []const []const u8 = &.{},
+    allow_writable_executable: []const []const u8 = &.{},
 
     pub fn deinit(self: *Config) void {
         self.arena.deinit();
@@ -120,6 +121,11 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
             if (!std.mem.eql(u8, e.key, "names")) return unknownKey(diag, t.name, e.key);
             cfg.stub_names = try nameList(a, diag, e.value);
         }
+    } else if (std.mem.eql(u8, t.name, "code")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "allow_writable_executable")) return unknownKey(diag, t.name, e.key);
+            cfg.allow_writable_executable = try stringList(a, diag, "code.allow_writable_executable", e.value);
+        }
     } else {
         return failKey(diag, t.name, "unknown table");
     }
@@ -194,6 +200,20 @@ fn nameList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure
                 if (!validStubName(name)) {
                     return failKey(diag, key, "stub name must use only letters, digits and underscore");
                 }
+                out[i] = try a.dupe(u8, name);
+            }
+            return out;
+        },
+        else => return failKey(diag, key, "expected a string array"),
+    }
+}
+
+fn stringList(a: std.mem.Allocator, diag: *ConfigError, key: []const u8, value: toml.Value) Failure![]const []const u8 {
+    switch (value) {
+        .empty_array => return &.{},
+        .string_array => |xs| {
+            const out = try a.alloc([]const u8, xs.len);
+            for (xs, 0..) |name, i| {
                 out[i] = try a.dupe(u8, name);
             }
             return out;
@@ -316,4 +336,56 @@ test "config: a schema error formats as file, key and reason" {
     const text = try std.fmt.allocPrint(testing.allocator, "{f}", .{diag});
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("config: x.toml: entry.pionts: unknown key", text);
+}
+
+// ==== Task 2: [code] allow_writable_executable config key ====
+
+test "config: [code] allow_writable_executable parses list of section names" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "game.toml", "[code]\nallow_writable_executable = [\"BEGTEXT\", \".text\"]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 2), cfg.allow_writable_executable.len);
+    try testing.expectEqualStrings("BEGTEXT", cfg.allow_writable_executable[0]);
+    try testing.expectEqualStrings(".text", cfg.allow_writable_executable[1]);
+}
+
+test "config: missing [code] table gives empty allow_writable_executable list" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "game.toml", "[entry]\npoints = [0x1000]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg.allow_writable_executable.len);
+}
+
+test "config: unknown key in [code] table names file and code.key" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[code]\nallow_writeable = [\"BEGTEXT\"]\n", &diag),
+    );
+    try testing.expectEqualStrings("game.toml", diag.file);
+    try testing.expectEqualStrings("code.allow_writeable", diag.key.?);
+}
+
+test "config: non-list value for allow_writable_executable is an error" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[code]\nallow_writable_executable = \"BEGTEXT\"\n", &diag),
+    );
+    try testing.expectEqualStrings("code.allow_writable_executable", diag.key.?);
+}
+
+test "config: the D-04 example still parses unchanged" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "d04.toml", d04_example, &diag);
+    defer cfg.deinit();
+    try testing.expectEqualSlices(u32, &.{0x401000}, cfg.entry_points);
+    try testing.expectEqualSlices(u32, &.{0x402340}, cfg.seeds);
+    try testing.expectEqual(@as(usize, 1), cfg.skip_ranges.len);
+    try testing.expectEqual(@as(u32, 0x410000), cfg.skip_ranges[0].start);
+    try testing.expectEqual(@as(u32, 0x410100), cfg.skip_ranges[0].end);
+    try testing.expectEqual(@as(usize, 1), cfg.stub_names.len);
+    try testing.expectEqualStrings("ExitProcess", cfg.stub_names[0]);
+    // New field should be empty
+    try testing.expectEqual(@as(usize, 0), cfg.allow_writable_executable.len);
 }

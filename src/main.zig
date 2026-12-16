@@ -41,6 +41,7 @@ test {
     _ = @import("pe/pe32.zig");
     _ = @import("pe/imports.zig");
     _ = @import("pe/relocs.zig");
+    _ = @import("pe/protect.zig");
     _ = @import("inspect.zig");
     _ = @import("disasm.zig");
     _ = @import("x86/decode.zig");

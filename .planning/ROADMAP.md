@@ -51,10 +51,10 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 **Plans**: 1/TBD
 - [x] 02-01-PLAN.md
 - [x] 02-02-PLAN.md
-- [ ] 02-03-PLAN.md
-- [ ] 02-04-PLAN.md
+- [x] 02-03-PLAN.md
+- [x] 02-04-PLAN.md
 - [ ] 02-05-PLAN.md
-- [ ] 02-06-PLAN.md
+- [x] 02-06-PLAN.md
 
 **UI hint**: no
 
@@ -208,7 +208,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Toolkit skeleton and game input | 4/4 | Complete | 2026-12-15 |
-| 2. PE parsing and instruction decoding | 2/6 | In Progress |  |
+| 2. PE parsing and instruction decoding | 5/6 | In Progress |  |
 | 3. Function discovery and indirect sites | 0/TBD | Not started | - |
 | 4. Integer, flag and control-flow lifting | 0/TBD | Not started | - |
 | 5. Per-function oracle | 0/TBD | Not started | - |

@@ -3,6 +3,7 @@ const pe32 = @import("pe/pe32.zig");
 const imports = @import("pe/imports.zig");
 const relocs = @import("pe/relocs.zig");
 const config = @import("config/config.zig");
+const protect = @import("pe/protect.zig");
 const testing = std.testing;
 
 /// `inspect <path>`: identify the executable and print what was found.
@@ -139,6 +140,36 @@ pub fn runWith(
     };
     printRelocations(out, reloc_counts, layout.sections);
 
+    // Protection check (after layout, imports, relocations; before protection line)
+    var protect_result: ?protect.CheckResult = null;
+    defer if (protect_result) |*r| r.verdict.deinit(gpa);
+    const allow_list = if (cfg_file) |c| c.allow_writable_executable else &.{};
+    protect_result = protect.check(gpa, bytes, layout, allow_list) catch |e| {
+        err.print("inspect: {s}: protection check failed: {s}\n", .{ path, @errorName(e) }) catch {};
+        return 1;
+    };
+
+    // Print protection line
+    if (protect_result.?.verdict.refusal) |refusal| {
+        out.print("protection: refused: {s} ({s} {s})\n", .{
+            refusal.label,
+            @tagName(refusal.kind),
+            refusal.name,
+        }) catch {};
+    } else {
+        out.print("protection: none\n", .{}) catch {};
+    }
+
+    // Print hints
+    for (protect_result.?.verdict.hints) |hint| {
+        out.print("hint: {s} signature found\n", .{hint.label}) catch {};
+    }
+
+    // Print W+X warnings
+    for (protect_result.?.verdict.wx_findings) |wx| {
+        out.print("warning: section {s} is writable and executable; lifting refused (allow with [code] allow_writable_executable)\n", .{wx.section_name}) catch {};
+    }
+
     const folder = std.fs.path.dirname(path) orelse ".";
     const exe_name = std.fs.path.basename(path);
     _ = listFolder(io, gpa, out, folder, exe_name) catch |e| {
@@ -150,6 +181,9 @@ pub fn runWith(
         printConfig(out, cfg_path.?, c);
     } else {
         out.print("config=none\n", .{}) catch {};
+    }
+    if (protect_result.?.verdict.refusal) |_| {
+        return 1;
     }
     return 0;
 }

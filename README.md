@@ -38,7 +38,7 @@ zig build test
 
 The config is TOML, read as data only. Nothing in it is executed or evaluated. Every game project writes its config in this format (D-03).
 
-Example, with the four lists:
+Example, with the five lists:
 
 ```toml
 [entry]
@@ -52,12 +52,16 @@ ranges = [{ start = 0x00410000, end = 0x00410100 }]
 
 [stubs]
 names = ["ExitProcess"]
+
+[code]
+allow_writable_executable = ["BEGTEXT"]
 ```
 
 - `[entry] points`: entry-point addresses.
 - `[seeds] functions`: extra function addresses to lift.
 - `[skip] ranges`: byte ranges that are data inside code. `end` is exclusive and must be greater than `start`.
 - `[stubs] names`: imports to stub by name. Names use only letters, digits and underscore.
+- `[code] allow_writable_executable`: list of section names that are allowed to be lifted despite being both writable and executable (D-05, discretion item). If a section has both `MEM_WRITE` and `MEM_EXECUTE` flags, lifting is refused unless the section name appears in this list.
 
 The config holds no byte patches. Game projects own those.
 

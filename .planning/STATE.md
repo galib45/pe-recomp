@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 current_phase: 2
 current_phase_name: PE parsing and instruction decoding
 status: executing
-stopped_at: Completed 02-02-PLAN.md (Phase 2 Plan 2)
-last_updated: "2026-12-16T13:10:00.000Z"
+stopped_at: Completed 02-04-PLAN.md
+last_updated: "2026-12-16T10:16:24.245Z"
 last_activity: 2026-12-16
-last_activity_desc: Executed 02-02-PLAN.md: zero-fill rule, relocations, imports with ordinals
-state_head: d390885f1e2c3d4a5b6c7d8e9f0a1b2c3d4e5f6a
+last_activity_desc: "Executed 02-02-PLAN.md: zero-fill rule, relocations, imports with ordinals"
+state_head: 77109d869abac2a255628b6dfc2229c2259b3df1
 progress:
   total_phases: 11
   completed_phases: 1
-  total_plans: 6
-  completed_plans: 2
-  percent: 33
+  total_plans: 10
+  completed_plans: 9
+  percent: 9
 ---
 
 # Project State
@@ -28,11 +28,11 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 2 of 11 (PE parsing and instruction decoding)
-Plan: 2 of 6 in current phase
+Plan: 4 of 6 in current phase
 Status: Ready to plan next
 Last activity: 2026-12-16 - Executed 02-02-PLAN.md: zero-fill rule, relocations, imports with ordinals
 
-Progress: [████░░░░░░░░] 33%
+Progress: [█░░░░░░░░░] 9%
 
 ## Performance Metrics
 
@@ -47,6 +47,12 @@ Progress: [████░░░░░░░░] 33%
 |-------|-------|-------|----------|
 | 1 | 4 | ~3 hours | ~45 min |
 | 2 | 1 | ~45 min | ~45 min |
+**Per-Plan Metrics:**
+
+| Plan | Duration | Tasks | Files |
+|------|----------|-------|-------|
+| Phase 02 P06 | 3600 | 2 tasks | 97 files |
+| Phase 2 P04 | 7200 | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -62,6 +68,15 @@ Progress: [████░░░░░░░░] 33%
 - Phase 2: Zycore version corrected to 1.5.2 (pinned by Zydis wrap file).
 - Phase 2: Zero-fill rule locked - sections without file bytes never map to file offsets.
 - Phase 2: Phase 1 gate retired (no thunk/IAT refs in imports.zig); replaced by Phase 2 gate (no thunk/IAT writes, no patch helpers in src/pe/).
+- [Phase 02]: Capstone 5.0.9 vendored as test-only oracle with verified SHA-256 hash
+- [Phase 02]: DT-01 through DT-13 decode table tests pass with Zydis/Capstone mnemonic alias table
+- [Phase 02]: Capstone excluded from product binary (nm check passes)
+- [Phase 02]: Batch decode integration tests (gamebios, thotd) deferred due to address mapping issues; DT-01 through DT-13 single-instruction oracle tests pass
+- [Phase 2]: Section-name table: 13 exact 8-byte matches from pcrecomp SUSPECT_SECTION_NAMES (.bind, stxt2, stxt371, .cms_t, .cms_d, UPX0, UPX1, .aspack, .adata, .vmp0, .vmp1, .themida, .petite)
+- [Phase 2]: Byte-signature hints: 10 entries kept (SafeDisc, Macrovision, secdrv, ~df39, CLCD, dplayerx.dll, SecuROM, CMS_t, UPX!, PECompact); 9 dropped (BoG_, stxt, .icd, AddD, .aspack, .adata, .petite, .vmp0, .themida)
+- [Phase 2]: Entropy threshold 7.2 on executable sections only, whole-section bytes, UNCALIBRATED (no packed samples on this machine); thotd BEGTEXT entropy 6.08
+- [Phase 2]: W+X warning with config [code] allow_writable_executable list; lifting refused unless section listed
+- [Phase 2]: disasm error messages: 'outside every section', 'in section X, which has no file bytes', 'undecodable at 0xVA, bytes XX XX, status 0xSTATUS'
 
 ### Pending Todos
 
@@ -79,6 +94,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-16T13:10:00.000Z
-Stopped at: Completed 02-02-PLAN.md (Phase 2 Plan 2)
-Resume file: .planning/phases/02-pe-parsing-and-instruction-decoding/02-03-PLAN.md
+Last session: 2026-12-16T10:16:24.188Z
+Stopped at: Completed 02-04-PLAN.md
+Resume file: None
