@@ -2,3 +2,6 @@ zig-out/
 .zig-cache/
 src/recomp/gen/
 game/
+
+# local analysis dumps
+/output
