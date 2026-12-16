@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const inspect = @import("inspect.zig");
+const disasm = @import("disasm.zig");
 
 /// Everything a subcommand needs from the process. Writers are owned by main.
 pub const Ctx = struct {
@@ -21,20 +22,27 @@ const Command = struct {
 
 const commands = [_]Command{
     .{ .name = "inspect", .handler = inspectHandler },
+    .{ .name = "disasm", .handler = disasmHandler },
     .{ .name = "analyze", .handler = null },
     .{ .name = "lift", .handler = null },
 };
 
-const usage_line = "usage: pe-recomp inspect <exe> | analyze <x> | lift <x> | --version\n";
+const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <x> | lift <x> | --version\n";
 
 fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
     return inspect.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
+}
+
+fn disasmHandler(ctx: Ctx, args: []const []const u8) u8 {
+    return disasm.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
 }
 
 test {
     _ = @import("pe/pe32.zig");
     _ = @import("pe/imports.zig");
     _ = @import("inspect.zig");
+    _ = @import("disasm.zig");
+    _ = @import("x86/decode.zig");
     _ = @import("config/toml.zig");
     _ = @import("config/config.zig");
 }
