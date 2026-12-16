@@ -48,10 +48,11 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
   3. User disassembles a function at a given address in 32-bit mode; x87 and SSE forms decode, and an undecodable opcode is reported with its address rather than skipped
   4. The decoded output over the decoded range matches the Capstone 5.0.9 test oracle (Capstone is a test-only dependency, never linked into the tool)
   5. `inspect --histogram` prints an instruction histogram for the game's code, showing the counts of x87 and SSE forms
-**Plans**: TBD
+**Plans**: 1/TBD
 **UI hint**: no
 
-Spike (first plan task): Zydis 4.1.1 + Zycore decoding of one real function in 32-bit mode.
+Spike (first plan task): **COMPLETE** - Zydis 4.1.1 + Zycore decoding of thotd entry point 0x0057abf2 (12 instructions, 61 bytes).
+Plan 1 (02-01-PLAN.md): Vendored Zydis/Zycore, disasm command, PE layout extensions, 13-input decode table.
 Decision recorded in this phase: self-modifying-code policy (unsupported unless listed and tested), detected in PE-02 checks.
 
 ### Phase 3: Function discovery and indirect sites
@@ -200,7 +201,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Toolkit skeleton and game input | 4/4 | Complete | 2026-12-15 |
-| 2. PE parsing and instruction decoding | 0/TBD | Not started | - |
+| 2. PE parsing and instruction decoding | 1/TBD | In progress | 2026-12-16 |
 | 3. Function discovery and indirect sites | 0/TBD | Not started | - |
 | 4. Integer, flag and control-flow lifting | 0/TBD | Not started | - |
 | 5. Per-function oracle | 0/TBD | Not started | - |
