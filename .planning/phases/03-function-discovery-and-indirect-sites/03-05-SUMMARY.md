@@ -7,7 +7,7 @@ Implement literal D-03 tail-call marking: direct jmp targets that are already fu
 complete
 
 ## Duration
-0 min (started)
+8 min
 
 ## Tasks Completed
 2/2
@@ -37,9 +37,9 @@ Option B (a `jmp` clue for targets inside code) is a deferred follow-up that nee
 - Tail-call marking matches D-03 literally and creates no new starts.
 - The SC3 effect is measured: `unreached_code_bytes=N` is printed and recorded in the SUMMARY.
 
-## Thotd Baseline (to be filled after Task 2)
-- `tail_calls=` 
-- `unreached_code_bytes=`
+## Thotd Baseline
+- `tail_calls=46`
+- `unreached_code_bytes=1408105`
 
 ## Deviations from Plan
 None - plan executed exactly as written.

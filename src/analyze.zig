@@ -241,6 +241,15 @@ fn analyzeBytes(
     out.print("unresolved={d}\n", .{unresolved_count}) catch {};
     out.print("indirect_pending={d}\n", .{analysis.indirect_pending}) catch {};
     
+    // Tail calls (D-03 literal): direct jmp to an existing function start
+    for (analysis.tail_calls) |tc| {
+        out.print("tail 0x{x:0>8} -> 0x{x:0>8}\n", .{ tc.from, tc.to }) catch {};
+    }
+    out.print("tail_calls={d}\n", .{analysis.tail_calls.len}) catch {};
+    
+    // Unreached code bytes (SC3 effect of D-03): code bytes no start reaches and not excluded
+    out.print("unreached_code_bytes={d}\n", .{analysis.unreached_code_bytes}) catch {};
+    
     out.print("undecodable={d}\n", .{analysis.undecodable}) catch {};
     out.print("reloc_skipped={d}\n", .{analysis.reloc_skipped}) catch {};
     if (!analysis.converged) {
