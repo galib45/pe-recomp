@@ -11,6 +11,9 @@
 //! data constants found by decoding, so the walk runs in passes until the map and the
 //! function starts stop changing (at most `max_exclusion_passes`). The thunk clue exists
 //! in `Clue` but has no producer yet.
+//!
+//! Plan 03-04 adds indirect site classification: table-form `jmp [table+idx*4]` is
+//! resolved with entry count; every other indirect call/jump is unresolved with a reason.
 
 const std = @import("std");
 const testing = std.testing;
@@ -67,6 +70,23 @@ pub const Rejection = struct {
 /// A jump table found from a relocation run (D-05). `va` is its first entry.
 pub const Table = struct { va: u32, entries: u32 };
 
+/// One indirect `call` or `jmp` (no relative target), resolved or not (D-09, D-10). `text`
+/// is the decoder's instruction text, owned by the Analysis. `table` is the table address of
+/// a table-form site, else null. `entries` is the entry count of a resolved table.
+pub const Site = struct {
+    va: u32,
+    text: []const u8,
+    table: ?u32,
+    entries: u32,
+    resolved: bool,
+    /// Why the site is unresolved. Empty when it is resolved.
+    reason: []const u8,
+};
+
+/// A block start waiting to be decoded. `owner` is the function whose decoded jump named
+/// it (D-09), or null for a config block. The owner's end grows to cover the block.
+const Block = struct { va: u32, owner: ?u32 };
+
 pub const Analysis = struct {
     /// Sorted by VA.
     functions: []Function,
@@ -79,7 +99,9 @@ pub const Analysis = struct {
     /// count is printed as `excluded_overlap`.
     ambiguous: []u32,
     undecodable: u32,
-    /// Indirect call and jump sites seen so far (all of them; plan 04 splits them).
+    /// Every indirect call and jump of the final pass, sorted by VA (D-10). Each text is owned.
+    sites: []Site,
+    /// Indirect call and jump sites: `sites.len`, which is resolved plus unresolved.
     indirect_pending: u32,
     /// Relocated words with no readable target: the site lies in no section, its
     /// section has no file bytes, or its file offset runs past the file. These are
@@ -103,11 +125,15 @@ pub const Analysis = struct {
         gpa.free(self.rejections);
         gpa.free(self.tables);
         gpa.free(self.ambiguous);
+        freeSites(gpa, self.sites);
     }
 };
 
 /// The bound on exclusion passes (T-03-07). Non-convergence is printed, not looped on.
 pub const max_exclusion_passes: u32 = 8;
+
+/// Minimum number of consecutive jmp rel32 slots to form a thunk table (D-04).
+pub const thunk_min_slots: usize = 16;
 
 pub const reason_call_outside = "call target outside .text";
 pub const reason_jump_outside = "jump target outside .text";
@@ -117,6 +143,12 @@ pub const reason_data_outside_text = "data pointer outside .text";
 pub const reason_data_outside_any = "data pointer outside any section";
 pub const reason_block_outside = "block start outside .text";
 pub const reason_ambiguous = "decode overlaps excluded bytes";
+pub const reason_table_outside = "table outside image";
+pub const reason_table_not_file = "table not file-backed";
+pub const reason_table_no_code = "table has no code entries";
+pub const reason_table_call = "table-form call not resolved (D-09)";
+pub const reason_unclassified = "unclassified indirect form";
+pub const reason_import_slot = "import slot (IAT)";
 
 /// Everything `discover` reads. Only `code`, `code_va`, `image_base` and `entry_va`
 /// are required; the rest default to empty, which disables that clue source.
@@ -139,6 +171,9 @@ pub const Inputs = struct {
     /// Config seeds, as VAs. Clue `seed`.
     seeds: []const u32 = &.{},
     skip_ranges: []const config.Range = &.{},
+    /// Import Address Table VA range (data directory 12). If start=0 and end=0, IAT is not present.
+    iat_va_start: u32 = 0,
+    iat_va_end: u32 = 0,
 };
 
 /// VA of a block start or a call target that is a function start, keyed by VA.
@@ -180,6 +215,97 @@ fn markRange(excluded: []bool, code_va: u32, start: u64, end: u64) void {
     @memset(excluded[@intCast(a - lo)..@intCast(b - lo)], true);
 }
 
+/// Scans for thunk runs (D-04): consecutive jmp rel32 slots (5 bytes each, E9 xx xx xx xx)
+/// where each slot's target lies in the code section. A run of thunk_min_slots or more
+/// yields a function start per slot with clue thunk. The scan reads slot bytes directly
+/// and does not depend on descent state. Returns the list of thunk start VAs to be queued.
+fn scanThunkRuns(
+    gpa: std.mem.Allocator,
+    code: []const u8,
+    code_va: u32,
+    excluded: []const bool,
+    records: *std.AutoHashMap(u32, Record),
+) ![]u32 {
+    var thunk_starts = std.ArrayList(u32).empty;
+    errdefer thunk_starts.deinit(gpa);
+    
+    var offset: usize = 0;
+    while (offset + 5 <= code.len) {
+        // Check if this offset starts a jmp rel32 slot
+        if (code[offset] != 0xE9) {
+            offset += 1;
+            continue;
+        }
+        // Slot must not start on an excluded byte
+        if (excluded[offset]) {
+            offset += 1;
+            continue;
+        }
+        // Check if the full 5 bytes are in code and not excluded
+        if (std.mem.indexOfScalar(bool, excluded[offset .. offset + 5], true) != null) {
+            offset += 1;
+            continue;
+        }
+        // Read rel32 target (4 bytes at offset+1)
+        const b0 = code[offset + 1];
+        const b1 = code[offset + 2];
+        const b2 = code[offset + 3];
+        const b3 = code[offset + 4];
+        const rel32_u32: u32 = @as(u32, @intCast(b0)) | (@as(u32, @intCast(b1)) << 8) | (@as(u32, @intCast(b2)) << 16) | (@as(u32, @intCast(b3)) << 24);
+        const slot_va = code_va +% @as(u32, @truncate(offset));
+        const after_len: u32 = slot_va +% 5;
+        const target_va: u32 = after_len +% rel32_u32;
+        // Target must be in code section
+        if (codeOffset(target_va, code_va, code.len) == null) {
+            offset += 1;
+            continue;
+        }
+        // Found a valid slot, now extend the run
+        var run_len: usize = 1;
+        var next_offset = offset + 5;
+        while (next_offset + 5 <= code.len) {
+            if (code[next_offset] != 0xE9) break;
+            if (excluded[next_offset]) break;
+            if (std.mem.indexOfScalar(bool, excluded[next_offset .. next_offset + 5], true) != null) break;
+            const nb0 = code[next_offset + 1];
+            const nb1 = code[next_offset + 2];
+            const nb2 = code[next_offset + 3];
+            const nb3 = code[next_offset + 4];
+            const next_rel32_u32: u32 = @as(u32, @intCast(nb0)) | (@as(u32, @intCast(nb1)) << 8) | (@as(u32, @intCast(nb2)) << 16) | (@as(u32, @intCast(nb3)) << 24);
+            const next_slot_va = code_va +% @as(u32, @truncate(next_offset));
+            const next_after_len: u32 = next_slot_va +% 5;
+            const next_target_va: u32 = next_after_len +% next_rel32_u32;
+            if (codeOffset(next_target_va, code_va, code.len) == null) break;
+            run_len += 1;
+            next_offset += 5;
+        }
+        // If run is long enough, add each slot as a function start with clue thunk
+        if (run_len >= thunk_min_slots) {
+            var i: usize = 0;
+            while (i < run_len) {
+                const slot_offset = offset + i * 5;
+                const thunk_va = code_va +% @as(u32, @truncate(slot_offset));
+                // Add with clue thunk; precedence rule handles thunk outranking call
+                // We update the record if thunk outranks the existing clue
+                const gop = try records.getOrPut(thunk_va);
+                if (gop.found_existing) {
+                    if (clueRank(.thunk) < clueRank(gop.value_ptr.clue)) {
+                        gop.value_ptr.clue = .thunk;
+                        gop.value_ptr.from = 0;
+                    }
+                } else {
+                    gop.value_ptr.* = .{ .clue = .thunk, .end = thunk_va, .from = 0 };
+                }
+                try thunk_starts.append(gpa, thunk_va);
+                i += 1;
+            }
+        }
+        // Continue scanning after the run
+        offset = next_offset;
+    }
+    return try thunk_starts.toOwnedSlice(gpa);
+}
+
 const Walker = struct {
     gpa: std.mem.Allocator,
     code: []const u8,
@@ -203,6 +329,11 @@ const Walker = struct {
     /// Block starts queued for the next pass. Nothing in plan 03-03 adds to it; plan 04
     /// queues table entries here.
     queued: std.ArrayList(u32),
+    /// Indirect sites collected in this pass.
+    sites: std.ArrayList(Site),
+    /// IAT VA range for import-slot detection.
+    iat_va_start: u32,
+    iat_va_end: u32,
     undecodable: u32 = 0,
     indirect_pending: u32 = 0,
     decoded: u32 = 0,
@@ -213,6 +344,8 @@ const Walker = struct {
         code_va: u32,
         excluded: []const bool,
         code_refs: *CodeRefs,
+        iat_va_start: u32,
+        iat_va_end: u32,
     ) !Walker {
         const covered = try gpa.alloc(bool, code.len);
         @memset(covered, false);
@@ -229,6 +362,9 @@ const Walker = struct {
             .ambiguous = std.AutoHashMap(u32, void).init(gpa),
             .data_consts = .empty,
             .queued = .empty,
+            .sites = .empty,
+            .iat_va_start = iat_va_start,
+            .iat_va_end = iat_va_end,
         };
     }
 
@@ -242,6 +378,7 @@ const Walker = struct {
         self.ambiguous.deinit();
         self.data_consts.deinit(self.gpa);
         self.queued.deinit(self.gpa);
+        freeSites(self.gpa, self.sites.items);
     }
 
     /// Offset of `va` inside the code range, or null when it lies outside it.
@@ -341,7 +478,7 @@ const Walker = struct {
                         try self.reject(t, va, reason_call_outside);
                     }
                 } else {
-                    self.indirect_pending += 1;
+                    try self.classifyIndirect(va, &d.insn);
                 }
             } else if (std.mem.eql(u8, cat, "UNCOND_BR")) {
                 if (target) |t| {
@@ -351,7 +488,7 @@ const Walker = struct {
                         try self.reject(t, va, reason_jump_outside);
                     }
                 } else {
-                    self.indirect_pending += 1;
+                    try self.classifyIndirect(va, &d.insn);
                 }
                 return;
             } else if (std.mem.eql(u8, cat, "COND_BR")) {
@@ -372,6 +509,78 @@ const Walker = struct {
 
     fn markAmbiguous(self: *Walker, va: u32) !void {
         try self.ambiguous.put(va, {});
+    }
+
+    /// Classify an indirect call or jump at `va` with instruction `insn`.
+    /// Creates a Site record and appends it to the pass's site list.
+    fn classifyIndirect(self: *Walker, va: u32, insn: *const decode.Insn) !void {
+        const text = decode.text(insn);
+        const text_owned = try self.gpa.alloc(u8, text.len);
+        @memcpy(text_owned, text);
+
+        // Check for table-form: jmp [table + idx*4]
+        // mnemonic is "jmp", operand 0 is memory, base=none, index!=none, scale=4, has_disp=1
+        const op_count = decode.operandCount(insn);
+        var site = Site{
+            .va = va,
+            .text = text_owned,
+            .table = null,
+            .entries = 0,
+            .resolved = false,
+            .reason = "",
+        };
+
+        if (op_count >= 1) {
+            if (decode.operand(insn, 0)) |op| {
+                const is_jmp = std.mem.eql(u8, decode.mnemonic(insn), "jmp");
+                const is_table_form = is_jmp and
+                    op.type == decode.operand_memory and
+                    op.mem_base == decode.register_none and
+                    op.mem_index != decode.register_none and
+                    op.mem_scale == 4 and
+                    op.mem_has_disp != 0;
+
+                if (is_table_form) {
+                    const table_va: u32 = @truncate(@as(u64, @bitCast(op.mem_disp)));
+                    site.table = table_va;
+
+                    // Check if table is in a section of the image
+                    // We need access to sections and image_base - for now we'll resolve this
+                    // in a later pass when we have the full context. For the walker, we just
+                    // record the table VA and mark it for later resolution.
+                    // The actual resolution happens after the walk pass, in runPass.
+                    // For now, mark as unresolved with a placeholder reason.
+                    site.reason = "table resolution deferred";
+                } else if (op.type == decode.operand_register) {
+                    site.reason = "register operand";
+                } else if (op.type == decode.operand_memory) {
+                    // Check if it's an absolute memory operand (base=none, index=none, has_disp)
+                    if (op.mem_base == decode.register_none and
+                        op.mem_index == decode.register_none and
+                        op.mem_has_disp != 0) {
+                        const addr: u32 = @truncate(@as(u64, @bitCast(op.mem_disp)));
+                        // Check if the address falls within the IAT range
+                        if (self.iat_va_start != 0 and self.iat_va_end != 0 and
+                            addr >= self.iat_va_start and addr < self.iat_va_end) {
+                            site.reason = reason_import_slot;
+                        } else {
+                            site.reason = "memory operand";
+                        }
+                    } else {
+                        site.reason = "memory operand";
+                    }
+                } else {
+                    site.reason = "unclassified indirect form";
+                }
+            } else {
+                site.reason = "unclassified indirect form";
+            }
+        } else {
+            site.reason = "unclassified indirect form";
+        }
+
+        try self.sites.append(self.gpa, site);
+        self.indirect_pending += 1;
     }
 
     /// D-08 rule c input: a non-branch instruction whose memory operand is an absolute
@@ -544,6 +753,7 @@ const Pass = struct {
     decoded: u32,
     excluded: []bool,
     data_consts: []DataConst,
+    sites: []Site,
 
     fn deinit(self: Pass, gpa: std.mem.Allocator) void {
         gpa.free(self.functions);
@@ -551,6 +761,7 @@ const Pass = struct {
         gpa.free(self.ambiguous);
         gpa.free(self.excluded);
         gpa.free(self.data_consts);
+        freeSites(gpa, self.sites);
     }
 
     /// True when the two passes have the same function starts and the same excluded map.
@@ -589,13 +800,19 @@ fn runPass(
         markRange(excluded, in.code_va, c.va, @as(u64, c.va) + @as(u64, c.len));
     }
 
-    var w = try Walker.init(gpa, in.code, in.code_va, excluded, code_refs);
+    var w = try Walker.init(gpa, in.code, in.code_va, excluded, code_refs, in.iat_va_start, in.iat_va_end);
     defer w.deinit();
     for (st.starts) |s| try w.addStart(s.va, s.clue, s.from);
     try w.drainPending();
     for (block_seeds) |va| try w.walkQueued(va);
     for (queue_in) |va| try w.walkQueued(va);
     try w.drainPending();
+    
+    // Thunk scan (D-04): scan for runs of jmp rel32 slots and add as thunk starts
+    const thunk_starts = try scanThunkRuns(gpa, in.code, in.code_va, excluded, &w.records);
+    defer gpa.free(thunk_starts);
+    try queue_out.appendSlice(gpa, thunk_starts);
+    
     try queue_out.appendSlice(gpa, w.queued.items);
 
     var functions: std.ArrayList(Function) = .empty;
@@ -624,6 +841,11 @@ fn runPass(
     const data_consts = try w.data_consts.toOwnedSlice(gpa);
     errdefer gpa.free(data_consts);
 
+    // Move sites from walker to pass
+    var sites = w.sites;
+    // Prevent deinit from freeing the sites
+    w.sites = std.ArrayList(Site).empty;
+
     return .{
         .functions = try functions.toOwnedSlice(gpa),
         .rejections = rejections,
@@ -633,6 +855,7 @@ fn runPass(
         .decoded = w.decoded,
         .excluded = excluded,
         .data_consts = data_consts,
+        .sites = try sites.toOwnedSlice(gpa),
     };
 }
 
@@ -643,6 +866,57 @@ fn lessFunction(_: void, a: Function, b: Function) bool {
 fn lessRejection(_: void, a: Rejection, b: Rejection) bool {
     if (a.from != b.from) return a.from < b.from;
     return a.va < b.va;
+}
+
+/// Free an array of Sites, including their owned text buffers.
+fn freeSites(gpa: std.mem.Allocator, sites: []Site) void {
+    for (sites) |s| {
+        if (s.text.len > 0) {
+            gpa.free(s.text);
+        }
+    }
+    gpa.free(sites);
+}
+
+/// Resolve table-form sites in the pass's site list using the static tables and inputs.
+/// This updates the Site records in place.
+fn resolveTableSites(
+    _: std.mem.Allocator,
+    in: Inputs,
+    _: *const Static,
+    pass_sites: []Site,
+) !void {
+    for (pass_sites) |*site| {
+        if (site.table) |table_va| {
+            // Check if table is in a section of the image
+            const table_rva = table_va -% in.image_base;
+            const sec_idx = pe32.sectionForRva(in.sections, table_rva);
+            if (sec_idx == null) {
+                site.resolved = false;
+                site.reason = reason_table_outside;
+                continue;
+            }
+            const sec = in.sections[sec_idx.?];
+            if (!pe32.hasFileBytes(sec)) {
+                site.resolved = false;
+                site.reason = reason_table_not_file;
+                continue;
+            }
+
+            // Read the table
+            const t = tables.readTable(in.file, in.sections, in.image_base, in.code_va, in.code.len, table_va);
+            if (t.entries == 0) {
+                site.resolved = false;
+                site.reason = reason_table_no_code;
+                // Table is still printed in the table list (from static), so zero-entry table is not hidden.
+                continue;
+            }
+
+            // Resolved: at least one code entry
+            site.resolved = true;
+            site.entries = t.entries;
+        }
+    }
 }
 
 /// Discover functions in the code described by `in`. The caller frees the result
@@ -670,6 +944,13 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
 
     var passes: u32 = 0;
     var converged = false;
+    // We need to collect table entries from resolved sites across passes
+    var table_entries_queue: std.ArrayList(u32) = .empty;
+    defer table_entries_queue.deinit(gpa);
+    // Track which table VAs have already had their entries queued, to avoid re-queueing every pass.
+    var processed_tables = std.AutoHashMap(u32, void).init(gpa);
+    defer processed_tables.deinit();
+
     while (passes < max_exclusion_passes) {
         passes += 1;
         // The queue this pass drains is the previous pass's output.
@@ -677,14 +958,43 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
         defer gpa.free(q_in);
         const prev_consts: []const DataConst = if (prev) |p| p.data_consts else &.{};
         const cur = try runPass(gpa, in, &st, &code_refs, prev_consts, block_seeds, q_in, &queue);
+        
+        // Resolve table-form sites in this pass
+        try resolveTableSites(gpa, in, &st, cur.sites);
+        
+        // Collect table entries from resolved sites and add to queue for next pass
+        // Only queue entries for tables that haven't been processed yet.
+        for (cur.sites) |site| {
+            if (site.resolved) {
+                if (site.table) |table_va| {
+                    if (!processed_tables.contains(table_va)) {
+                        try processed_tables.put(table_va, {});
+                        const table_rva = table_va -% in.image_base;
+                        for (0..site.entries) |i| {
+                            const entry_rva = table_rva + 4 * @as(u32, @intCast(i));
+                            const entry_va = in.image_base +% entry_rva;
+                            if (codeOffset(entry_va, in.code_va, in.code.len) != null) {
+                                try table_entries_queue.append(gpa, entry_va);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         const same = if (prev) |p| p.sameAs(cur) else false;
         if (prev) |p| p.deinit(gpa);
         prev = cur;
         // Convergence needs the same starts and map as the pass before, and no queued work.
-        if (same and queue.items.len == 0) {
+        // Also include table entries queue in convergence check.
+        if (same and queue.items.len == 0 and table_entries_queue.items.len == 0) {
             converged = true;
             break;
         }
+        
+        // Add table entries to the main queue for the next pass
+        try queue.appendSlice(gpa, table_entries_queue.items);
+        table_entries_queue.items.len = 0;
     }
 
     const last = prev.?;
@@ -705,13 +1015,20 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
 
     const tbl = try gpa.dupe(Table, st.tables);
 
+    // Merge sites from all passes? No, the plan says the Site list is rebuilt from scratch
+    // in each pass and resets per pass. The final pass's sites are what we return.
+    // But we need to sort them by VA for output.
+    const final_sites = last.sites;
+    std.mem.sort(Site, final_sites, {}, lessSite);
+
     return .{
         .functions = last.functions,
         .rejections = all_rej,
         .tables = tbl,
         .ambiguous = last.ambiguous,
         .undecodable = last.undecodable,
-        .indirect_pending = last.indirect_pending,
+        .sites = final_sites,
+        .indirect_pending = @as(u32, @intCast(final_sites.len)),
         .reloc_skipped = st.reloc_skipped,
         .skip_ranges = in.skip_ranges,
         .decoded = last.decoded,
@@ -720,6 +1037,10 @@ fn discoverSeeded(gpa: std.mem.Allocator, in: Inputs, block_seeds: []const u32) 
         .converged = converged,
         .unresolved_queued = if (converged) 0 else @as(u32, @intCast(queue.items.len)),
     };
+}
+
+fn lessSite(_: void, a: Site, b: Site) bool {
+    return a.va < b.va;
 }
 
 // Synthetic-code tests. Each code slice starts at VA 0x00401000 (image base
@@ -795,7 +1116,7 @@ test "discover (5): clue precedence is independent of the order clues are found"
     inline for ([_]bool{ true, false }) |entry_first| {
         var refs = CodeRefs.init(gpa);
         defer refs.deinit();
-        var w = try Walker.init(gpa, &code, 0x00401000, &excluded, &refs);
+        var w = try Walker.init(gpa, &code, 0x00401000, &excluded, &refs, 0, 0);
         defer w.deinit();
         if (entry_first) {
             try w.addStart(0x00401000, .entry, 0);
@@ -1082,7 +1403,7 @@ test "discover (C6): a block that starts on an excluded byte is ambiguous and no
 
 test "discover (D2): a data constant that no code reaches is excluded, not decoded" {
     const gpa = testing.allocator;
-    // 0: fld dword ptr [0x00401010] (6 bytes), 6: ret. 0x10: a float constant 1.0, unreached.
+    // 0: fld dword ptr [0x00401010] (6 bytes), 6: ret. 0x10: a float constant 1.0, unreached;
     var code: [0x14]u8 = undefined;
     @memset(&code, 0x90);
     @memcpy(code[0..6], &[_]u8{ 0xd9, 0x05, 0x10, 0x10, 0x40, 0x00 });
@@ -1100,7 +1421,7 @@ test "discover (D2): a data constant that no code reaches is excluded, not decod
 
 test "discover (D4): a data constant that a call also reaches stays code" {
     const gpa = testing.allocator;
-    // 0: call +0x0b (to 0x10), 5: fld dword ptr [0x00401010], 11: ret, 0x10: ret.
+    // 0: call +0x0b (to 0x10), 5: fld dword ptr [0x00401010], 11: ret, 0x10: ret;
     var code: [0x11]u8 = undefined;
     @memset(&code, 0x90);
     code[0] = 0xe8;
@@ -1121,7 +1442,7 @@ test "discover (D4): a data constant that a call also reaches stays code" {
 
 test "discover (D7): a queued block start is decoded before the fixpoint stops" {
     const gpa = testing.allocator;
-    // 0: ret (entry), 8: ret, reached only through the queue.
+    // 0: ret (entry), 8: ret, reached only through the queue;
     var code: [0x9]u8 = undefined;
     @memset(&code, 0x90);
     code[0] = 0xc3;

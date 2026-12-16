@@ -31,7 +31,7 @@ fn inCode(va: u32, code_va: u32, code_len: usize) bool {
 
 /// The dword stored at `rva`, read from the file bytes. Null when the word is not in
 /// the file (no section, no file bytes, or past the end of the file).
-fn wordAt(bytes: []const u8, sections: []const pe32.SectionInfo, rva: u32) ?u32 {
+pub fn wordAt(bytes: []const u8, sections: []const pe32.SectionInfo, rva: u32) ?u32 {
     const off = pe32.rvaToOffset(sections, rva) orelse return null;
     if (@as(u64, off) + 4 > bytes.len) return null;
     return std.mem.readInt(u32, bytes[off..][0..4], .little);

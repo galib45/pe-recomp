@@ -156,6 +156,25 @@ fn analyzeBytes(
     const code_va = layout.image_base +% sec.virtual_address;
     const entry_va = layout.image_base +% layout.entry_rva;
 
+    // IAT range (data directory 12) for import-slot detection.
+    // If directory 12 is not present, fall back to the .idata section range.
+    const iat_dir = pe32.directory(layout.dirs, 12);
+    var iat_va_start: u32 = 0;
+    var iat_va_end: u32 = 0;
+    if (iat_dir.rva != 0 and iat_dir.size != 0) {
+        iat_va_start = layout.image_base +% iat_dir.rva;
+        iat_va_end = layout.image_base +% iat_dir.rva + iat_dir.size;
+    } else {
+        // Fall back to .idata section if present
+        for (layout.sections) |s| {
+            if (std.mem.eql(u8, s.name, ".idata") and pe32.hasFileBytes(s)) {
+                iat_va_start = layout.image_base +% s.virtual_address;
+                iat_va_end = iat_va_start + pe32.effectiveSectionSize(s);
+                break;
+            }
+        }
+    }
+
     // Every HIGHLOW site, sorted. A malformed relocation block is a rejection, not a
     // silent skip: the relocation table is untrusted input.
     const sites = relocs.highlowSites(gpa, bytes, layout) catch |e| {
@@ -175,6 +194,8 @@ fn analyzeBytes(
         .entry_points = entry_points,
         .seeds = seeds,
         .skip_ranges = skip_ranges,
+        .iat_va_start = iat_va_start,
+        .iat_va_end = iat_va_end,
     }) catch |e| {
         if (e == error.EntryOutsideCode) {
             err.print("analyze: {s}: rejected: entry point is past the file bytes of section {s}\n", .{ path, sec.name }) catch {};
@@ -203,7 +224,23 @@ fn analyzeBytes(
         out.print("ambiguous 0x{x:0>8} reason={s}\n", .{ va, discover.reason_ambiguous }) catch {};
     }
     out.print("excluded_overlap={d}\n", .{analysis.ambiguous.len}) catch {};
+    
+    // Indirect sites: one combined list sorted by site VA (D-10)
+    var resolved_count: u32 = 0;
+    var unresolved_count: u32 = 0;
+    for (analysis.sites) |site| {
+        if (site.resolved) {
+            resolved_count += 1;
+            out.print("resolved 0x{x:0>8} table=0x{x:0>8} targets={d}\n", .{ site.va, site.table.?, site.entries }) catch {};
+        } else {
+            unresolved_count += 1;
+            out.print("unresolved 0x{x:0>8} insn=\"{s}\" reason={s}\n", .{ site.va, site.text, site.reason }) catch {};
+        }
+    }
+    out.print("resolved={d}\n", .{resolved_count}) catch {};
+    out.print("unresolved={d}\n", .{unresolved_count}) catch {};
     out.print("indirect_pending={d}\n", .{analysis.indirect_pending}) catch {};
+    
     out.print("undecodable={d}\n", .{analysis.undecodable}) catch {};
     out.print("reloc_skipped={d}\n", .{analysis.reloc_skipped}) catch {};
     if (!analysis.converged) {
