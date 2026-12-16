@@ -73,7 +73,13 @@ Decision recorded in this phase: self-modifying-code policy (unsupported unless 
   2. Data inside `.text` (jump tables and constant pools found from relocation runs) is not decoded as code, and each recovered jump table is reported with its entry count
   3. Every indirect call and jump site is listed as either resolved (with its target count) or unresolved (with its address); none is dropped silently
   4. For each function, the analysis reports the calling convention inferred from the game's own call sites, confirming the Watcom register convention before the ABI model is fixed
-**Plans**: TBD
+**Plans**: 6 plans (03-01 through 03-06)
+- [x] 03-01: Function discovery tracer from entry point and direct calls (decoder operand export, analyze command)
+- [x] 03-02: Relocation-marked data pointers and config seeds (highlowSites, data_ptr, --config)
+- [x] 03-03: Jump tables, excluded bytes and data constants (table runs, exclusion map, bounded fixpoint)
+- [x] 03-04: Indirect site classification, table-form resolution, thunk scan (resolved/unresolved sites, import slots, thunks)
+- [x] 03-05: Literal D-03 tail-call marking and unreached_code_bytes
+- [x] 03-06: Final output order, function size, CC evidence, thotd pins (9-step output, block ownership, CC evidence, env-gated pins)
 **UI hint**: no
 
 ### Phase 4: Integer, flag and control-flow lifting
@@ -210,7 +216,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 |-------|----------------|--------|-----------|
 | 1. Toolkit skeleton and game input | 4/4 | Complete | 2026-12-15 |
 | 2. PE parsing and instruction decoding | 6/6 | Complete | 2026-12-16 |
-| 3. Function discovery and indirect sites | 0/TBD | Not started | - |
+| 3. Function discovery and indirect sites | 6/6 | Complete | 2026-12-16 |
 | 4. Integer, flag and control-flow lifting | 0/TBD | Not started | - |
 | 5. Per-function oracle | 0/TBD | Not started | - |
 | 6. Win32 import shims and logging stubs | 0/TBD | Not started | - |

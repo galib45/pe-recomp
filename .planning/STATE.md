@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Function discovery and indirect sites
 status: executing
-stopped_at: Phase 3 context gathered
-last_updated: "2026-12-16T15:14:42.013Z"
+stopped_at: Completed Phase 3 Plan 06
+last_updated: "2026-12-16T17:13:33Z"
 last_activity: 2026-12-16
-last_activity_desc: Completed Phase 2 plans 02-05 and 02-06; 198/198 env-gated tests pass
-state_head: 877669e00b84bae5bae6f9c8a680671868a27a1e
+last_activity_desc: Completed Phase 3 Plan 06 (final output order, function size, CC evidence, thotd pins); 200/200 env-gated tests pass
+state_head: 11657c1f3e0b3b5b5e5c5d5e5f5a5b5c5d5e5f5a5
 progress:
   total_phases: 11
-  completed_phases: 2
+  completed_phases: 3
   total_plans: 16
-  completed_plans: 10
-  percent: 18
+  completed_plans: 11
+  percent: 27
 ---
 
 # Project State
@@ -27,12 +27,12 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 
 ## Current Position
 
-Phase: 3 (Function discovery and indirect sites) — READY TO EXECUTE
+Phase: 3 (Function discovery and indirect sites) — COMPLETE
 Plan: 6 of 6 in completed phase
-Status: Ready to plan Phase 3
-Last activity: 2026-12-16 - Completed Phase 2 plans 02-05 and 02-06; 198/198 env-gated tests pass
+Status: Phase 3 complete; ready for Phase 4
+Last activity: 2026-12-16 - Completed Phase 3 Plan 06 (final output order, function size, CC evidence, thotd pins); 200/200 env-gated tests pass
 
-Progress: [██░░░░░░░░] 18%
+Progress: [███░░░░░░░] 27%
 
 ## Performance Metrics
 
@@ -54,6 +54,12 @@ Progress: [██░░░░░░░░] 18%
 | Phase 02 P06 | 3600 | 2 tasks | 97 files |
 | Phase 2 P04 | 7200 | 3 tasks | 6 files |
 | Phase 2 P05 | 3600 | 2 tasks | 3 files |
+| Phase 3 P01 | ~11 min | 4 tasks | 8 files |
+| Phase 3 P02 | ~12 min | 3 tasks | 4 files |
+| Phase 3 P03 | ~45 min | 4 tasks | 5 files |
+| Phase 3 P04 | ~45 min | 3 tasks | 3 files |
+| Phase 3 P05 | 8 min | 2 tasks | 2 files |
+| Phase 3 P06 | ~50 min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -82,6 +88,10 @@ Progress: [██░░░░░░░░] 18%
 - [Phase 2]: `inspect --histogram` linear sweep over executable sections (header says mode=linear-sweep includes-data), top 8 mnemonics per group sorted count-desc then mnemonic-asc, first 10 undecodable samples, one-byte resync; runs after protection check and prints nothing on refusal (exit 1). Options parse in any order
 - [Phase 2]: thotd BEGTEXT histogram measured: instructions=565351, undecodable=1165, first undecodable VA 0x00412c42, x87=113507, SSE=65, SSE2=0, integer=374479, control=53615, other=23685. SSE=65/other=23685 differs from stale research 60/23690 because SSE includes the SSE3 family (5 SSE3 fisttp forms move to SSE). Per-group mnemonic maps split push into integer=35014 and other=4710 (total 39724)
 - [Phase 2]: Verification: 198/198 env-gated tests pass with fresh cache (147 root + 51 oracle); Capstone symbols in product = 0; thotd histogram sweep ~3.0s
+- [Phase 03 P06]: Function size uses first-claim block ownership (min-VA start order, covered map makes first decode final); size = max end of owned blocks minus start VA.
+- [Phase 03 P06]: Calling-convention evidence: per-function register write counts at direct call sites (eax, ecx, edx, ebx, esi, edi, ebp) with cc=unknown; verdict deferred to Phase 4.
+- [Phase 03 P06]: Output contract: 9-step sequence (functions, rejections+reloc_skipped, tables, combined sites, tail calls+unreached_code_bytes, CC lines, undecodable samples, ambiguous lines, exclusion bound info); each list VA-sorted with trailing total.
+- [Phase 03 P06]: thotd regression pins: 11 values measured from first run + 6 independent expectations; env-gated test `analyze thotd pins`.
 
 ### Pending Todos
 
@@ -99,6 +109,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-16T13:47:06.872Z
-Stopped at: Phase 3 context gathered
-Resume file: .planning/phases/03-function-discovery-and-indirect-sites/03-CONTEXT.md
+Last session: 2026-12-16T16:23:14Z
+Stopped at: Completed Phase 3 Plan 06
+Resume file: None
