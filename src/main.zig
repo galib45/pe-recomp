@@ -28,7 +28,7 @@ const commands = [_]Command{
     .{ .name = "lift", .handler = null },
 };
 
-const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> | lift <x> | --version\n";
+const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> [--config <file>] | lift <x> | --version\n";
 
 fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
     return inspect.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);

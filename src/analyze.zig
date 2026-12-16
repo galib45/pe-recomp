@@ -2,11 +2,14 @@ const std = @import("std");
 const testing = std.testing;
 const pe32 = @import("pe/pe32.zig");
 const protect = @import("pe/protect.zig");
+const relocs = @import("pe/relocs.zig");
+const config = @import("config/config.zig");
 const discover = @import("analyze/discover.zig");
 
-/// `analyze <exe>`: find the functions reachable from the entry point in the
-/// executable's code section and print them with the indirect-site and rejection
-/// counts. Input is opened read-only; nothing is written to it.
+/// `analyze <exe> [--config <file>]`: find the functions in the executable's code
+/// section, from the entry point, direct calls, relocation-marked data words and the
+/// config's seeds and entry points, and print them with the rejection, indirect-site
+/// and skipped-relocation counts. Input is opened read-only; nothing is written to it.
 /// Exit codes: 0 ok, 1 rejected or unreadable, 2 usage.
 pub fn runWith(
     io: std.Io,
@@ -15,21 +18,35 @@ pub fn runWith(
     err: *std.Io.Writer,
     args: []const []const u8,
 ) u8 {
-    // Usage errors are reported before any file is read.
+    // Path and options may appear in any order. Usage errors are reported before any file is read.
     var path_opt: ?[]const u8 = null;
-    for (args) |arg| {
-        if (std.mem.startsWith(u8, arg, "-")) {
-            err.print("analyze: unknown option '{s}'; usage: pe-recomp analyze <exe>\n", .{arg}) catch {};
+    var config_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--config")) {
+            if (config_path != null) {
+                err.print("analyze: --config given more than once; usage: pe-recomp analyze <exe> [--config <file>]\n", .{}) catch {};
+                return 2;
+            }
+            if (i + 1 >= args.len) {
+                err.print("analyze: --config needs a path; usage: pe-recomp analyze <exe> [--config <file>]\n", .{}) catch {};
+                return 2;
+            }
+            config_path = args[i + 1];
+            i += 1;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            err.print("analyze: unknown option '{s}'; usage: pe-recomp analyze <exe> [--config <file>]\n", .{arg}) catch {};
             return 2;
-        }
-        if (path_opt != null) {
-            err.print("analyze: too many arguments; usage: pe-recomp analyze <exe>\n", .{}) catch {};
+        } else if (path_opt != null) {
+            err.print("analyze: too many arguments; usage: pe-recomp analyze <exe> [--config <file>]\n", .{}) catch {};
             return 2;
+        } else {
+            path_opt = arg;
         }
-        path_opt = arg;
     }
     const path = path_opt orelse {
-        err.print("analyze: missing path; usage: pe-recomp analyze <exe>\n", .{}) catch {};
+        err.print("analyze: missing path; usage: pe-recomp analyze <exe> [--config <file>]\n", .{}) catch {};
         return 2;
     };
 
@@ -48,13 +65,15 @@ pub fn runWith(
     };
     defer gpa.free(bytes);
 
-    return analyzeBytes(gpa, path, bytes, out, err);
+    return analyzeBytes(io, gpa, path, config_path, bytes, out, err);
 }
 
 /// The analysis itself, on an image already in memory. `path` only labels messages.
 fn analyzeBytes(
+    io: std.Io,
     gpa: std.mem.Allocator,
     path: []const u8,
+    config_path: ?[]const u8,
     bytes: []const u8,
     out: *std.Io.Writer,
     err: *std.Io.Writer,
@@ -88,6 +107,29 @@ fn analyzeBytes(
         return 1;
     }
 
+    // The config is read only after the exe is identified and accepted. It is loaded
+    // before anything is printed, so a config error leaves stdout empty. It is data only.
+    var cfg_file: ?config.Config = null;
+    defer if (cfg_file) |*c| c.deinit();
+    if (config_path) |cp| {
+        var cdiag: config.ConfigError = .{};
+        cfg_file = config.load(io, gpa, cp, &cdiag) catch |e| {
+            switch (e) {
+                error.ConfigInvalid => err.print("{f}\n", .{cdiag}) catch {},
+                error.OutOfMemory => err.print("analyze: config: out of memory\n", .{}) catch {},
+            }
+            return 1;
+        };
+    }
+    var entry_points: []const u32 = &.{};
+    var seeds: []const u32 = &.{};
+    var skip_ranges: []const config.Range = &.{};
+    if (cfg_file) |*c| {
+        entry_points = c.entry_points;
+        seeds = c.seeds;
+        skip_ranges = c.skip_ranges;
+    }
+
     // The code section is the executable section that contains the entry point.
     const idx = pe32.sectionForRva(layout.sections, layout.entry_rva) orelse {
         err.print("analyze: {s}: rejected: entry point outside .text\n", .{path}) catch {};
@@ -114,7 +156,26 @@ fn analyzeBytes(
     const code_va = layout.image_base +% sec.virtual_address;
     const entry_va = layout.image_base +% layout.entry_rva;
 
-    var analysis = discover.discover(gpa, code, code_va, entry_va) catch |e| {
+    // Every HIGHLOW site, sorted. A malformed relocation block is a rejection, not a
+    // silent skip: the relocation table is untrusted input.
+    const sites = relocs.highlowSites(gpa, bytes, layout) catch |e| {
+        err.print("analyze: {s}: rejected: {s}\n", .{ path, relocs.reason(e) }) catch {};
+        return 1;
+    };
+    defer gpa.free(sites);
+
+    var analysis = discover.discover(gpa, .{
+        .code = code,
+        .code_va = code_va,
+        .image_base = layout.image_base,
+        .entry_va = entry_va,
+        .file = bytes,
+        .sections = layout.sections,
+        .highlow_sites = sites,
+        .entry_points = entry_points,
+        .seeds = seeds,
+        .skip_ranges = skip_ranges,
+    }) catch |e| {
         if (e == error.EntryOutsideCode) {
             err.print("analyze: {s}: rejected: entry point is past the file bytes of section {s}\n", .{ path, sec.name }) catch {};
             return 1;
@@ -136,6 +197,7 @@ fn analyzeBytes(
     out.print("rejected={d}\n", .{analysis.rejections.len}) catch {};
     out.print("indirect_pending={d}\n", .{analysis.indirect_pending}) catch {};
     out.print("undecodable={d}\n", .{analysis.undecodable}) catch {};
+    out.print("reloc_skipped={d}\n", .{analysis.reloc_skipped}) catch {};
     return 0;
 }
 
@@ -173,6 +235,32 @@ fn runOnImage(gpa: std.mem.Allocator, bytes: []const u8, out: *std.Io.Writer.All
     return runWith(io, gpa, &out.writer, &errw.writer, &args);
 }
 
+/// Write `bytes` as game.exe and `cfg_text` as cfg.toml in one temp dir, then run
+/// `analyze` with `--config`. `config_first` puts the option before the path.
+fn runOnImageWithConfig(
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    cfg_text: []const u8,
+    config_first: bool,
+    out: *std.Io.Writer.Allocating,
+    errw: *std.Io.Writer.Allocating,
+) !u8 {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cfg.toml", .data = cfg_text });
+    const exe = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg = try tmp.dir.realPathFileAlloc(io, "cfg.toml", gpa);
+    defer gpa.free(cfg);
+    const args = if (config_first)
+        [_][]const u8{ "--config", cfg, exe }
+    else
+        [_][]const u8{ exe, "--config", cfg };
+    return runWith(io, gpa, &out.writer, &errw.writer, &args);
+}
+
 test "analyze (1): entry calls a second function; each output line is present" {
     const gpa = testing.allocator;
     // 0: call +0x0b (to 0x401010), 5: ret, 6..15: nop padding, 16: ret.
@@ -198,6 +286,7 @@ test "analyze (1): entry calls a second function; each output line is present" {
     try testing.expect(std.mem.indexOf(u8, text, "rejected=0\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "indirect_pending=0\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "undecodable=0\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "reloc_skipped=0\n") != null);
     try testing.expectEqual(@as(usize, 0), errw.written().len);
 }
 
@@ -232,4 +321,74 @@ test "analyze (2): a missing path returns 2 and writes nothing to out" {
     try testing.expectEqual(@as(u8, 2), exit_code);
     try testing.expectEqual(@as(usize, 0), out.written().len);
     try testing.expect(std.mem.indexOf(u8, errw.written(), "missing path") != null);
+}
+
+test "analyze (4): a config seed inside .text is printed with clue seed" {
+    const gpa = testing.allocator;
+    // 0: ret (entry), 0x10: ret, reached only through the seed.
+    var code: [0x11]u8 = undefined;
+    @memset(&code, 0x90);
+    code[0] = 0xc3;
+    code[0x10] = 0xc3;
+    const bytes = try buildTextPe(gpa, &code);
+    defer gpa.free(bytes);
+
+    inline for ([_]bool{ false, true }) |config_first| {
+        var out = std.Io.Writer.Allocating.init(gpa);
+        defer out.deinit();
+        var errw = std.Io.Writer.Allocating.init(gpa);
+        defer errw.deinit();
+        const exit_code = try runOnImageWithConfig(gpa, bytes, "[seeds]\nfunctions = [0x00401010]\n", config_first, &out, &errw);
+        try testing.expectEqual(@as(u8, 0), exit_code);
+        const text = out.written();
+        try testing.expect(std.mem.indexOf(u8, text, "0x00401010 size=1 clue=seed\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "functions=2\n") != null);
+        try testing.expectEqual(@as(usize, 0), errw.written().len);
+    }
+}
+
+test "analyze (5): a config seed outside .text is printed as a rejection" {
+    const gpa = testing.allocator;
+    const code = [_]u8{0xc3};
+    const bytes = try buildTextPe(gpa, &code);
+    defer gpa.free(bytes);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const exit_code = try runOnImageWithConfig(gpa, bytes, "[seeds]\nfunctions = [0x00500000]\n", false, &out, &errw);
+    try testing.expectEqual(@as(u8, 0), exit_code);
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text, "rejected 0x00500000 from=0x00000000 reason=seed outside .text\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "rejected=1\n") != null);
+}
+
+test "analyze (6): an invalid config exits 1 and writes nothing to stdout" {
+    const gpa = testing.allocator;
+    const code = [_]u8{0xc3};
+    const bytes = try buildTextPe(gpa, &code);
+    defer gpa.free(bytes);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const exit_code = try runOnImageWithConfig(gpa, bytes, "[entry]\npionts = [0x00401000]\n", false, &out, &errw);
+    try testing.expectEqual(@as(u8, 1), exit_code);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "entry.pionts: unknown key") != null);
+}
+
+test "analyze (7): --config with no following path returns 2 before reading the file" {
+    const gpa = testing.allocator;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ "game.exe", "--config" };
+    const exit_code = runWith(testing.io, gpa, &out.writer, &errw.writer, &args);
+    try testing.expectEqual(@as(u8, 2), exit_code);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "--config needs a path") != null);
 }
