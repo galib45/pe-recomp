@@ -2,7 +2,7 @@
 
 ## Overview
 
-pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Windows game folder into a native Linux build. Milestone 1 walks the Linux path in vertical slices: input and build skeleton, PE parsing and decoding, function discovery, lifting to LLVM IR and running it, proof by a per-function oracle, Win32 shims, x87, pluggable calling conventions and SEH frames, a deterministic split build with a coverage report, and then `pert`, the reusable runtime library that game projects link (its POSIX backend serves Linux and later Android). The toolkit and `pert` stay game-neutral: compiler-specific conventions are configuration data, and features such as fullscreen toggles, mouse grab, light guns and settings persistence belong to each game project, which builds them on `pert`'s replaceable backends. Windows and Android targets, 64-bit input, and game-specific distribution and patches are out of scope for this roadmap.
+pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Windows game folder into a native Linux build. Milestone 1 walks the Linux path in vertical slices: input and build skeleton, PE parsing and decoding, function discovery, lifting to LLVM IR (integer, then x87), then an early whole-program integration with thotd-recomp's existing pcrecomp-style host so real use decides what the toolkit needs next, followed by proof by a per-function oracle, Win32 shims, pluggable calling conventions and SEH frames, a deterministic split build with a coverage report, and then `pert`, the reusable runtime library that game projects link (its POSIX backend serves Linux and later Android). The toolkit and `pert` stay game-neutral: compiler-specific conventions are configuration data, and features such as fullscreen toggles, mouse grab, light guns and settings persistence belong to each game project, which builds them on `pert`'s replaceable backends. Windows and Android targets, 64-bit input, and game-specific distribution and patches are out of scope for this roadmap.
 
 ## Phases
 
@@ -13,13 +13,14 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 - [x] **Phase 1: Toolkit skeleton and game input** - One command builds the toolkit and loads a user's extracted game folder and config
 - [x] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
 - [x] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
-- [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, with the image rebased at build time from its `.reloc` table
-- [ ] **Phase 5: Per-function oracle** - User checks any lifted function against the original code under Unicorn
-- [ ] **Phase 6: Win32 import shims and logging stubs** - Lifted code calls Win32 imports through generated shims; unimplemented imports are logged by name
-- [ ] **Phase 7: x87 floating-point lifting** - x87 instructions lift and follow a written precision policy
-- [ ] **Phase 8: Calling conventions and SEH frames** - Calling conventions are pluggable data; guest calls, host callbacks and SEH frames behave as the original expects
-- [ ] **Phase 9: Deterministic split build and coverage report** - One command builds a split, byte-identical, -O2 Linux executable with a coverage report
-- [ ] **Phase 10: pert runtime (POSIX backend)** - Game projects link `pert`: Win32 runtime core plus default, replaceable video, audio, input and config backends
+- [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, through an output ABI profile (first: pcrecomp's recomp32 host interface)
+- [ ] **Phase 5: x87 floating-point lifting** - x87 instructions lift and follow a written precision policy
+- [ ] **Phase 6: Whole-program lift into a pcrecomp-style host (thotd-recomp integration)** - thotd-recomp builds and runs on pe-recomp's output; generic fixes go into pe-recomp, game-specific ones stay outside
+- [ ] **Phase 7: Per-function oracle** - User checks any lifted function against the original code under Unicorn
+- [ ] **Phase 8: Win32 import shims and logging stubs** - Lifted code calls Win32 imports through generated shims; unimplemented imports are logged by name
+- [ ] **Phase 9: Calling conventions and SEH frames** - Calling conventions are pluggable data; guest calls, host callbacks and SEH frames behave as the original expects
+- [ ] **Phase 10: Deterministic split build and coverage report** - One command builds a split, byte-identical, -O2 Linux executable with a coverage report
+- [ ] **Phase 11: pert runtime (POSIX backend)** - Game projects link `pert`: Win32 runtime core plus default, replaceable video, audio, input and config backends
 
 ## Phase Details
 
@@ -91,13 +92,44 @@ Decision recorded in this phase: self-modifying-code policy (unsupported unless 
   2. The lifted `.ll` compiles with `zig cc -c -O2` and the resulting program prints the same result for a chosen leaf function as the original's known output
   3. The build rebases the image by applying each `.reloc` HIGHLOW fixup to the bytes and records the linked ImageBase in the manifest; the same leaf function gives the same output when lifted and run at the chosen base and at a second base (shifted-base test), so a missed fixup shows up as a diff
   4. A grep test over the lifted output finds no `nsw` or `nuw` flags on guest arithmetic, and the test passes in the repo's test run
+  5. The IR is emitted through an output ABI profile. The first profile is pcrecomp's recomp32 host interface (`void sub_XXXXXXXX(void)`, global registers `g_eax`..`g_ebp`, guest addresses as `va + g_mem_base`), used at the image's own base, so lifted functions link into an existing pcrecomp-style host such as thotd-recomp's
 **Plans**: TBD
 **UI hint**: no
 
 Spike (first plan task): `zig cc -c -O2` on real lifter output (not only a trivial `.ll`), with the final flags.
-Decisions recorded in this phase: guest memory placement (RT-01: build-time rebase from the `.reloc` table; fixed 0x00400000 mapping is opt-in); `zig cc` as the only codegen compiler; eager vs lazy flags, decided by measuring the first hot loop.
+Decisions recorded in this phase: guest memory placement (RT-01: build-time rebase from the `.reloc` table; fixed image-base mapping is opt-in and is what the recomp32 profile uses for thotd-recomp); `zig cc` as the only codegen compiler; eager vs lazy flags, decided by measuring the first hot loop.
 
-### Phase 5: Per-function oracle
+### Phase 5: x87 floating-point lifting
+**Goal**: x87 instructions lift to LLVM IR and produce results that follow a written precision policy.
+**Mode:** mvp
+**Depends on**: Phase 4
+**Requirements**: LIFT-02
+**Success Criteria** (what must be TRUE):
+  1. The x87 precision policy (64-bit doubles with stated drift, `long double`, or software 80-bit) is written in the repo before the first x87 function is lifted, and the lifted code follows it
+  2. Lifted x87 test functions honour the guest control word: `fldcw` rounding and truncation give the expected results
+  3. `fcom`-family compares set the FPU status bits so the following integer branches take the same path as the original
+  4. Out-of-range float-to-integer conversions yield the x86 integer-indefinite value (`0x80000000`), and the x87 test corpus gives its known outputs (the per-function oracle re-checks it in Phase 7)
+**Plans**: TBD
+**UI hint**: no
+
+Decision recorded in this phase: x87 precision policy (before the first x87 lift). The recomp32 profile keeps the host's x87 state (`g_st[8]` doubles, `g_fp_top`, `g_fpu_cw`), so its policy is 64-bit doubles. Use `-ffp-contract=off` for codegen.
+
+### Phase 6: Whole-program lift into a pcrecomp-style host (thotd-recomp integration)
+**Goal**: pe-recomp lifts a whole game executable and the game project builds and runs it in place of its old lifter's output, so real use drives what goes into the toolkit next.
+**Mode:** mvp
+**Depends on**: Phase 5
+**Requirements**: INT-01
+**Success Criteria** (what must be TRUE):
+  1. One command lifts every function `analyze` finds to `.ll` units under the recomp32 profile, with a `recomp_dispatch_table` (`{va, sub_XXXXXXXX}`) and `recomp_entry_va`, and unknown instructions lifted as a logged trap rather than skipped
+  2. thotd-recomp builds against these units in place of `src/recomp/gen` with no change to its host code beyond the build wiring, and the game reaches its title screen on Linux
+  3. Every difference from the old Python-lifted build found while getting there is recorded as either a pe-recomp change (generic: needs only the PE, the x86 code or Win32 semantics) or a thotd-recomp change (game-specific), and the generic ones are made in pe-recomp
+  4. Indirect calls and jumps that miss the dispatch table at run time are logged with their target VA, so missed functions (for example the unresolved jump tables or raw `E8`/`E9` targets left out by Phase 3) show up as data, not guesses
+**Plans**: TBD
+**UI hint**: no
+
+Game-specific pieces stay in thotd-recomp: the CD-check patch, Watcom setjmp/longjmp handling, the renderer-writer redirects and its SDL host. Comparison baseline: the existing thotd-recomp build (frame dumps, `--calltrace`).
+
+### Phase 7: Per-function oracle
 **Goal**: A user can check any lifted function against the original code on random and edge-case inputs and see pass or fail.
 **Mode:** mvp
 **Depends on**: Phase 4
@@ -110,7 +142,7 @@ Decisions recorded in this phase: guest memory placement (RT-01: build-time reba
 **Plans**: TBD
 **UI hint**: no
 
-### Phase 6: Win32 import shims and logging stubs
+### Phase 8: Win32 import shims and logging stubs
 **Goal**: The lifted program calls Win32 imports through generated shims, and an unimplemented import is stubbed and logged by name.
 **Mode:** mvp
 **Depends on**: Phase 4
@@ -123,25 +155,10 @@ Decisions recorded in this phase: guest memory placement (RT-01: build-time reba
 **Plans**: TBD
 **UI hint**: no
 
-### Phase 7: x87 floating-point lifting
-**Goal**: x87 instructions lift to LLVM IR and produce results that follow a written precision policy.
-**Mode:** mvp
-**Depends on**: Phase 4
-**Requirements**: LIFT-02
-**Success Criteria** (what must be TRUE):
-  1. The x87 precision policy (64-bit doubles with stated drift, `long double`, or software 80-bit) is written in the repo before the first x87 function is lifted, and the lifted code follows it
-  2. Lifted x87 test functions honour the guest control word: `fldcw` rounding and truncation give the expected results
-  3. `fcom`-family compares set the FPU status bits so the following integer branches take the same path as the original
-  4. Out-of-range float-to-integer conversions yield the x86 integer-indefinite value (`0x80000000`), and the per-function oracle passes on the x87 test corpus
-**Plans**: TBD
-**UI hint**: no
-
-Decision recorded in this phase: x87 precision policy (before the first x87 lift). Use `-ffp-contract=off` for codegen.
-
-### Phase 8: Calling conventions and SEH frames
+### Phase 9: Calling conventions and SEH frames
 **Goal**: The lifter follows whichever calling convention each function uses, chosen from configuration or analysis evidence rather than hard-coded, and guest calls, host callbacks and SEH frames behave as the original expects.
 **Mode:** mvp
-**Depends on**: Phase 6
+**Depends on**: Phase 8
 **Requirements**: LIFT-03
 **Success Criteria** (what must be TRUE):
   1. A calling convention is a data description (argument registers, return registers, callee-saved registers, stack cleanup); the toolkit ships cdecl, stdcall, fastcall, thiscall and Watcom register (`__watcall`), and a game project adds or selects one per game or per function in its config without changing the toolkit
@@ -152,10 +169,10 @@ Decision recorded in this phase: x87 precision policy (before the first x87 lift
 **Plans**: TBD
 **UI hint**: no
 
-### Phase 9: Deterministic split build and coverage report
+### Phase 10: Deterministic split build and coverage report
 **Goal**: One command turns the game folder into a split, byte-identical, optimised Linux executable and a coverage report.
 **Mode:** mvp
-**Depends on**: Phase 5, Phase 6, Phase 7, Phase 8
+**Depends on**: Phase 6, Phase 7, Phase 8, Phase 9
 **Requirements**: BLD-01, BLD-02, BLD-04, VER-02
 **Success Criteria** (what must be TRUE):
   1. The lifted output is split into many `.ll` units, compiled in parallel, and linked into a Linux executable built at `-O2` by default; the executable runs to its first import
@@ -165,10 +182,10 @@ Decision recorded in this phase: x87 precision policy (before the first x87 lift
 **Plans**: TBD
 **UI hint**: no
 
-### Phase 10: pert runtime (POSIX backend)
+### Phase 11: pert runtime (POSIX backend)
 **Goal**: A game project links `pert` (pe-recomp runtime) and gets a working Win32 runtime with default video, audio, input and config backends, any of which it can replace with its own.
 **Mode:** mvp
-**Depends on**: Phase 6
+**Depends on**: Phase 8
 **Requirements**: RT-03, RT-04, RT-05, RT-06
 **Success Criteria** (what must be TRUE):
   1. `pert` is built as a C library by `zig cc` in two parts: a platform-neutral core (guest memory, dispatch, TEB, import-stub logging, backend interfaces) and `pert-posix`, which implements the Win32 imports on POSIX; neither part contains game-specific code
@@ -190,15 +207,16 @@ Decision recorded in this phase: SDL 3.4.22 for the default backends. Only backe
 | Zig `.ll` spike | Phase 4, first plan task | First real lifter output must compile with the pinned toolchain |
 | Zydis 32-bit spike | Phase 2, first plan task | Decoder is needed before any analysis |
 | Self-modifying-code policy | Phase 2 | Detection belongs with PE checks |
-| Calling conventions | Phase 3 (evidence from call sites), Phase 8 (pluggable model; conventions are config data) | Not every game is Watcom-built; the convention is a per-game choice, not toolkit code |
+| Calling conventions | Phase 3 (evidence from call sites), Phase 9 (pluggable model; conventions are config data) | Not every game is Watcom-built; the convention is a per-game choice, not toolkit code |
 | Lazy vs eager flags | Phase 4 (measured on first hot loop) | Trade-off needs real output |
-| x87 precision policy | Phase 7, before the first x87 lift | Affects only x87 code; integer lifting does not depend on it |
-| Runtime library | Phase 10 (`pert`: core plus `pert-posix`; SDL3 default backends, replaceable by game projects) | Game projects link a shared runtime; game-specific host features stay in the game project |
+| Output ABI profile | Phase 4 (first profile: pcrecomp recomp32, so thotd-recomp can consume pe-recomp in Phase 6) | Integrate with a real game early; the profile is generic, the game's host is not |
+| x87 precision policy | Phase 5, before the first x87 lift | Affects only x87 code; integer lifting does not depend on it |
+| Runtime library | Phase 11 (`pert`: core plus `pert-posix`; SDL3 default backends, replaceable by game projects) | Game projects link a shared runtime; game-specific host features stay in the game project |
 
 ## Progress
 
 **Execution Order:**
-Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10
+Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
@@ -206,9 +224,10 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | 2. PE parsing and instruction decoding | 6/6 | Complete | 2026-12-16 |
 | 3. Function discovery and indirect sites | 6/6 | Complete | 2026-12-16 |
 | 4. Integer, flag and control-flow lifting | 0/TBD | Not started | - |
-| 5. Per-function oracle | 0/TBD | Not started | - |
-| 6. Win32 import shims and logging stubs | 0/TBD | Not started | - |
-| 7. x87 floating-point lifting | 0/TBD | Not started | - |
-| 8. Calling conventions and SEH frames | 0/TBD | Not started | - |
-| 9. Deterministic split build and coverage report | 0/TBD | Not started | - |
-| 10. pert runtime (POSIX backend) | 0/TBD | Not started | - |
+| 5. x87 floating-point lifting | 0/TBD | Not started | - |
+| 6. Whole-program lift into a pcrecomp-style host (thotd-recomp integration) | 0/TBD | Not started | - |
+| 7. Per-function oracle | 0/TBD | Not started | - |
+| 8. Win32 import shims and logging stubs | 0/TBD | Not started | - |
+| 9. Calling conventions and SEH frames | 0/TBD | Not started | - |
+| 10. Deterministic split build and coverage report | 0/TBD | Not started | - |
+| 11. pert runtime (POSIX backend) | 0/TBD | Not started | - |

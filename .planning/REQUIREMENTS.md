@@ -31,6 +31,7 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 ### Runtime
 
+- [ ] **INT-01**: A game project built on pcrecomp's recomp32 host interface (first: thotd-recomp) builds and runs on pe-recomp's whole-program output in place of its old lifter's output; differences are sorted into generic toolkit changes and game-specific changes
 - [ ] **RT-01**: The lifter rebases each game image at build time: every `.reloc` HIGHLOW (and, for 64-bit later, DIR64) fixup is applied to the image bytes, and the lifted code is emitted for the chosen base (default image base 0x10000000, configurable per game; the whole guest range must be reservable at startup, otherwise the tool stops and names the range). The linked ImageBase is recorded in the build manifest. Fixed mapping at 0x00400000 stays an opt-in mode
 - [ ] **RT-02**: Win32 import shims are generated from the import table; an unimplemented import is stubbed and logged by name
 - [ ] **RT-03**: `pert` runtime library (core plus `pert-posix`) with a default video backend: the guest's DirectDraw-style framebuffer is shown scaled in a window (SDL3)
@@ -104,20 +105,21 @@ Which phases cover which requirements. Updated during roadmap creation.
 | ANL-01 | Phase 3 | Pending |
 | ANL-02 | Phase 3 | Pending |
 | LIFT-01 | Phase 4 | Pending |
-| LIFT-02 | Phase 7 | Pending |
-| LIFT-03 | Phase 8 | Pending |
+| LIFT-02 | Phase 5 | Pending |
+| LIFT-03 | Phase 9 | Pending |
 | RT-01 | Phase 4 | Pending |
-| RT-02 | Phase 6 | Pending |
-| RT-03 | Phase 10 | Pending |
-| RT-04 | Phase 10 | Pending |
-| RT-05 | Phase 10 | Pending |
-| RT-06 | Phase 10 | Pending |
-| BLD-01 | Phase 9 | Pending |
-| BLD-02 | Phase 9 | Pending |
+| INT-01 | Phase 6 | Pending |
+| RT-02 | Phase 8 | Pending |
+| RT-03 | Phase 11 | Pending |
+| RT-04 | Phase 11 | Pending |
+| RT-05 | Phase 11 | Pending |
+| RT-06 | Phase 11 | Pending |
+| BLD-01 | Phase 10 | Pending |
+| BLD-02 | Phase 10 | Pending |
 | BLD-03 | Phase 1 | Complete |
-| BLD-04 | Phase 9 | Pending |
-| VER-01 | Phase 5 | Pending |
-| VER-02 | Phase 9 | Pending |
+| BLD-04 | Phase 10 | Pending |
+| VER-01 | Phase 7 | Pending |
+| VER-02 | Phase 10 | Pending |
 
 **Coverage:**
 - v1 requirements: 22 total

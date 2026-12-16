@@ -9,11 +9,11 @@ last_activity: 2026-12-17
 last_activity_desc: Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
 state_head: 11657c1f3e0b3b5b5e5c5d5e5f5a5b5c5d5e5f5a5
 progress:
-  total_phases: 10
+  total_phases: 11
   completed_phases: 3
   total_plans: 16
   completed_plans: 11
-  percent: 30
+  percent: 27
 ---
 
 # Project State
@@ -32,7 +32,7 @@ Plan: 0 of N in Phase 4
 Status: Phase 3 complete; ready for Phase 4
 Last activity: 2026-12-17 - Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
 
-Progress: [███░░░░░░░] 30%
+Progress: [███░░░░░░░] 27%
 
 ## Performance Metrics
 
@@ -92,6 +92,8 @@ Progress: [███░░░░░░░] 30%
 - [Phase 03 P06]: Calling-convention evidence: per-function register write counts at direct call sites (eax, ecx, edx, ebx, esi, edi, ebp) with cc=unknown; verdict deferred to Phase 4.
 - [Phase 03 P06]: Output contract: 9-step sequence (functions, rejections+reloc_skipped, tables, combined sites, tail calls+unreached_code_bytes, CC lines, undecodable samples, ambiguous lines, exclusion bound info); each list VA-sorted with trailing total.
 - Roadmap (2026-12-17): pe-recomp is a game-neutral toolkit plus runtime. Phase 8 is now pluggable calling conventions (conventions are config data; Watcom is one built-in). Phase 10 is `pert` (pe-recomp runtime: core plus `pert-posix` for Linux and later Android) with default SDL3 video, audio, input and config backends that game projects can replace. The old Phase 11 (audio and settings) was removed; fullscreen, mouse grab, light guns and XDG settings belong to game projects.
+- Roadmap (2026-12-17, reorder): integrate early with thotd-recomp. Order is now 4 integer lifting (with an output ABI profile; first profile = pcrecomp recomp32 host interface) → 5 x87 → 6 whole-program lift into thotd-recomp's host → 7 oracle → 8 shims → 9 calling conventions/SEH → 10 split build → 11 pert. Rule for changes found in integration: needs only PE/x86/Win32 semantics → pe-recomp; a choice for one game → the game project.
+- [Phase 03 follow-up]: gap vs pcrecomp's 10,839 explained (labels counted as functions, unrelocated byte-scan junk, raw E8/E9 targets); unreached_code_bytes fixed to count every covered byte (thotd 1,011,883).
 - [Phase 03 P06]: thotd regression pins: 11 values measured from first run + 6 independent expectations; env-gated test `analyze thotd pins`.
 
 ### Pending Todos
