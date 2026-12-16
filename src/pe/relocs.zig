@@ -50,6 +50,14 @@ pub const RelocError = error{
     OutOfMemory,
 };
 
+/// The one-line rejection reason for a relocation error.
+pub fn reason(err: RelocError) []const u8 {
+    return switch (err) {
+        error.BlockInvalid => "relocation block is invalid",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
 /// Count relocations in the base relocation directory (data directory index 5).
 /// Walks blocks: each block has 4-byte page RVA, 4-byte block size, then (BlockSize-8)/2 u16 entries.
 /// Type is top 4 bits, offset is low 12 bits. Type 0 (ABSOLUTE) is skipped.
