@@ -4,10 +4,14 @@
 #include <Zydis/Mnemonic.h>
 #include <Zydis/Register.h>
 #include <Zydis/MetaInfo.h>
+#include <Zydis/Utils.h>
 #include <string.h>
 
-/* Verify the struct is exactly 196 bytes. */
-static_assert(sizeof(struct pe_insn) == 196, "pe_insn must be 196 bytes");
+/* Operand array must hold every operand Zydis can report. */
+static_assert(PE_MAX_OPERANDS == ZYDIS_MAX_OPERAND_COUNT, "operand array size");
+
+/* Verify the struct size. The Zig mirror in src/x86/decode.zig tests the same number. */
+static_assert(sizeof(struct pe_insn) == 848, "pe_insn must be 848 bytes");
 
 /* Lazily-initialized decoder and formatter. Not thread-safe. */
 static ZydisDecoder g_decoder;
@@ -68,6 +72,50 @@ int pe_decode_one(const uint8_t *buf, size_t len, uint32_t va, pe_insn *out) {
 
     /* Fill visible operand count. */
     out->operand_count_visible = ins.operand_count_visible;
+
+    /* Export every operand as scalars. Only the fields matching the operand type are
+       read from the Zydis union; the rest stay zero. */
+    uint32_t n = ins.operand_count;
+    if (n > PE_MAX_OPERANDS) n = PE_MAX_OPERANDS;
+    out->operand_count = n;
+    for (uint32_t i = 0; i < n; i++) {
+        const ZydisDecodedOperand *src = &ops[i];
+        pe_operand *dst = &out->ops[i];
+        dst->type = (uint32_t)src->type;
+        dst->size_bits = (uint32_t)src->size;
+        dst->actions = (uint32_t)src->actions;
+        dst->gpr_index = 0xFF;
+        switch (src->type) {
+        case ZYDIS_OPERAND_TYPE_REGISTER:
+            dst->reg = (uint32_t)src->reg.value;
+            if (src->reg.value >= ZYDIS_REGISTER_EAX && src->reg.value <= ZYDIS_REGISTER_EDI) {
+                dst->gpr_index = (uint32_t)(src->reg.value - ZYDIS_REGISTER_EAX);
+            }
+            break;
+        case ZYDIS_OPERAND_TYPE_MEMORY:
+            dst->mem_base = (uint32_t)src->mem.base;
+            dst->mem_index = (uint32_t)src->mem.index;
+            dst->mem_scale = (uint32_t)src->mem.scale;
+            dst->mem_has_disp = (uint32_t)src->mem.disp.has_displacement;
+            dst->mem_disp = (int64_t)src->mem.disp.value;
+            break;
+        case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+            dst->imm = (uint64_t)src->imm.value.u;
+            dst->imm_is_relative = (uint32_t)src->imm.is_relative;
+            break;
+        default:
+            break;
+        }
+    }
+
+    /* Absolute branch target for a relative immediate in the first operand (jmp, jcc, call). */
+    if (ins.operand_count > 0 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {
+        ZyanU64 target = 0;
+        if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &ops[0], va, &target))) {
+            out->has_branch_target = 1;
+            out->branch_target = (uint32_t)target;
+        }
+    }
 
     /* Format the instruction text. */
     ZydisFormatterFormatInstruction(&g_formatter, &ins, ops, ins.operand_count,
