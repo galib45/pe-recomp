@@ -125,6 +125,8 @@ pub const DataDirectory = struct {
 pub const Layout = struct {
     sections: []SectionInfo,
     dirs: []DataDirectory,
+    image_base: u32,
+    entry_rva: u32,
 
     pub fn deinit(self: Layout, gpa: std.mem.Allocator) void {
         gpa.free(self.sections);
@@ -183,6 +185,11 @@ pub fn readLayout(gpa: std.mem.Allocator, bytes: []const u8, info: Info) LayoutE
     // Optional header starts after the PE signature (4) and COFF header (20).
     const opt: u64 = pe_off + 24;
 
+    // Read AddressOfEntryPoint (optional header offset 16) and ImageBase (optional header offset 28).
+    if (opt + 32 > len) return error.TruncatedHeader;
+    const entry_rva = readU32(bytes, @intCast(opt + 16));
+    const image_base = readU32(bytes, @intCast(opt + 28));
+
     // NumberOfRvaAndSizes is at optional offset 92; the directory array starts at 96.
     if (opt + 96 > len) return error.TruncatedHeader;
     const declared: usize = readU32(bytes, @intCast(opt + 92));
@@ -217,7 +224,7 @@ pub fn readLayout(gpa: std.mem.Allocator, bytes: []const u8, info: Info) LayoutE
             .pointer_to_raw_data = raw_ptr,
         };
     }
-    return .{ .sections = sections, .dirs = dirs };
+    return .{ .sections = sections, .dirs = dirs, .image_base = image_base, .entry_rva = entry_rva };
 }
 
 fn trimName(raw: []const u8) []const u8 {
@@ -240,6 +247,10 @@ pub const Spec = struct {
     dirs: []const DataDirectory = &.{},
     /// Minimum file length; the image is zero-padded up to it. 0 means header only.
     file_len: usize = 0,
+    /// ImageBase at optional header offset 28. Defaults to 0x00400000.
+    image_base: u32 = 0x00400000,
+    /// AddressOfEntryPoint at optional header offset 16. Defaults to 0.
+    entry_rva: u32 = 0,
 };
 
 /// Build a PE32 image in memory from `spec`. Test use only; the caller frees the result.
@@ -256,6 +267,10 @@ pub fn build(gpa: std.mem.Allocator, spec: Spec) ![]u8 {
     std.mem.writeInt(u16, b[134..136], @intCast(spec.sections.len), .little);
     std.mem.writeInt(u16, b[148..150], 0xe0, .little);
     std.mem.writeInt(u16, b[152..154], magic_pe32, .little);
+    // AddressOfEntryPoint at optional header offset 16 (file offset 144).
+    std.mem.writeInt(u32, b[144..148], spec.entry_rva, .little);
+    // ImageBase at optional header offset 28 (file offset 156).
+    std.mem.writeInt(u32, b[156..160], spec.image_base, .little);
     std.mem.writeInt(u32, b[244..248], @intCast(spec.dirs.len), .little);
     for (spec.dirs, 0..) |d, i| {
         std.mem.writeInt(u32, b[248 + 8 * i ..][0..4], d.rva, .little);
