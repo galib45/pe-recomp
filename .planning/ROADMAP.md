@@ -11,7 +11,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 - Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
 
 - [x] **Phase 1: Toolkit skeleton and game input** - One command builds the toolkit and loads a user's extracted game folder and config
-- [ ] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
+- [x] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
 - [ ] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
 - [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, with the image rebased at build time from its `.reloc` table
 - [ ] **Phase 5: Per-function oracle** - User checks any lifted function against the original code under Unicorn
@@ -48,18 +48,19 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
   3. User disassembles a function at a given address in 32-bit mode; x87 and SSE forms decode, and an undecodable opcode is reported with its address rather than skipped
   4. The decoded output over the decoded range matches the Capstone 5.0.9 test oracle (Capstone is a test-only dependency, never linked into the tool)
   5. `inspect --histogram` prints an instruction histogram for the game's code, showing the counts of x87 and SSE forms
-**Plans**: 1/TBD
+**Plans**: 6 plans
 - [x] 02-01-PLAN.md
 - [x] 02-02-PLAN.md
 - [x] 02-03-PLAN.md
 - [x] 02-04-PLAN.md
-- [ ] 02-05-PLAN.md
+- [x] 02-05-PLAN.md
 - [x] 02-06-PLAN.md
 
 **UI hint**: no
 
 Spike (first plan task): **COMPLETE** - Zydis 4.1.1 + Zycore decoding of thotd entry point 0x0057abf2 (12 instructions, 61 bytes).
 Plan 1 (02-01-PLAN.md): Vendored Zydis/Zycore, disasm command, PE layout extensions, 13-input decode table.
+Plan 5 (02-05-PLAN.md): `inspect --histogram` linear sweep over executable sections (labelled includes-data), group counts and top mnemonics, one-byte resync on undecodable bytes. thotd BEGTEXT measured: instructions=565351, undecodable=1165, x87=113507, SSE=65, SSE2=0, integer=374479, control=53615, other=23685. SSE counts the SSE3/SSSE3/SSE4 family per Open Question 4 (65 vs stale research 60/23690; 5 SSE3 fisttp forms move from other to SSE). Open Question 4 resolved in code: SSE2MMX in SSE2, MMX in other.
 Decision recorded in this phase: self-modifying-code policy (unsupported unless listed and tested), detected in PE-02 checks.
 
 ### Phase 3: Function discovery and indirect sites
@@ -208,7 +209,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Toolkit skeleton and game input | 4/4 | Complete | 2026-12-15 |
-| 2. PE parsing and instruction decoding | 5/6 | In Progress |  |
+| 2. PE parsing and instruction decoding | 6/6 | Complete | 2026-12-16 |
 | 3. Function discovery and indirect sites | 0/TBD | Not started | - |
 | 4. Integer, flag and control-flow lifting | 0/TBD | Not started | - |
 | 5. Per-function oracle | 0/TBD | Not started | - |

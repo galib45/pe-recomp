@@ -45,6 +45,7 @@ test {
     _ = @import("inspect.zig");
     _ = @import("disasm.zig");
     _ = @import("x86/decode.zig");
+    _ = @import("x86/histogram.zig");
     _ = @import("config/toml.zig");
     _ = @import("config/config.zig");
 }

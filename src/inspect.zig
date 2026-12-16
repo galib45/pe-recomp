@@ -4,6 +4,7 @@ const imports = @import("pe/imports.zig");
 const relocs = @import("pe/relocs.zig");
 const config = @import("config/config.zig");
 const protect = @import("pe/protect.zig");
+const histogram = @import("x86/histogram.zig");
 const testing = std.testing;
 
 /// `inspect <path>`: identify the executable and print what was found.
@@ -15,31 +16,40 @@ pub fn runWith(
     err: *std.Io.Writer,
     args: []const []const u8,
 ) u8 {
-    if (args.len == 0) {
-        err.print("inspect: missing path; usage: pe-recomp inspect <exe> [--config <file>]\n", .{}) catch {};
-        return 2;
-    }
-    const path = args[0];
-
-    // Options come after the path. Usage errors are reported before any file is read.
+    // Path and options may appear in any order. Usage errors are reported before any file is read.
+    var path_opt: ?[]const u8 = null;
     var explicit_config: ?[]const u8 = null;
-    var i: usize = 1;
+    var want_histogram = false;
+    var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (!std.mem.eql(u8, args[i], "--config")) {
-            err.print("inspect: unknown argument '{s}'; usage: pe-recomp inspect <exe> [--config <file>]\n", .{args[i]}) catch {};
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--config")) {
+            if (explicit_config != null) {
+                err.print("inspect: --config given more than once; usage: pe-recomp inspect <exe> [--config <file>] [--histogram]\n", .{}) catch {};
+                return 2;
+            }
+            if (i + 1 >= args.len) {
+                err.print("inspect: --config needs a path; usage: pe-recomp inspect <exe> [--config <file>] [--histogram]\n", .{}) catch {};
+                return 2;
+            }
+            explicit_config = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--histogram")) {
+            want_histogram = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            err.print("inspect: unknown argument '{s}'; usage: pe-recomp inspect <exe> [--config <file>] [--histogram]\n", .{arg}) catch {};
+            return 2;
+        } else if (path_opt == null) {
+            path_opt = arg;
+        } else {
+            err.print("inspect: unknown argument '{s}'; usage: pe-recomp inspect <exe> [--config <file>] [--histogram]\n", .{arg}) catch {};
             return 2;
         }
-        if (explicit_config != null) {
-            err.print("inspect: --config given more than once; usage: pe-recomp inspect <exe> [--config <file>]\n", .{}) catch {};
-            return 2;
-        }
-        if (i + 1 >= args.len) {
-            err.print("inspect: --config needs a path; usage: pe-recomp inspect <exe> [--config <file>]\n", .{}) catch {};
-            return 2;
-        }
-        explicit_config = args[i + 1];
-        i += 1;
     }
+    const path = path_opt orelse {
+        err.print("inspect: missing path; usage: pe-recomp inspect <exe> [--config <file>] [--histogram]\n", .{}) catch {};
+        return 2;
+    };
 
     // A directory is not an executable: reject it before trying to read it as one.
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |e| {
@@ -152,6 +162,40 @@ pub fn runWith(
         return 1;
     };
 
+    // Histogram sweeps run after the protection check, only when not refused.
+    // Sweep all executable sections into memory first, then print afterwards.
+    var histograms: std.ArrayList(HistogramSection) = .empty;
+    defer {
+        for (histograms.items) |*h| h.result.deinit(gpa);
+        histograms.deinit(gpa);
+    }
+    if (want_histogram and protect_result.?.verdict.refusal == null) {
+        for (layout.sections) |s| {
+            if (!pe32.isExecutable(s.characteristics)) continue;
+            const has_file = pe32.hasFileBytes(s);
+            const sec_offset: usize = if (has_file) @as(usize, @intCast(s.pointer_to_raw_data)) else 0;
+            const data: []const u8 = if (has_file and sec_offset < bytes.len)
+                bytes[sec_offset .. sec_offset + @min(@as(usize, @intCast(s.size_of_raw_data)), bytes.len - sec_offset)]
+            else
+                &.{};
+            const sec_va = layout.image_base +% s.virtual_address;
+            var result = histogram.sweep(gpa, data, sec_va) catch |e| {
+                err.print("inspect: {s}: histogram failed: {s}\n", .{ path, @errorName(e) }) catch {};
+                return 1;
+            };
+            histograms.append(gpa, .{
+                .name = s.name,
+                .va = sec_va,
+                .length = data.len,
+                .result = result,
+            }) catch |e| {
+                result.deinit(gpa);
+                err.print("inspect: {s}: histogram failed: {s}\n", .{ path, @errorName(e) }) catch {};
+                return 1;
+            };
+        }
+    }
+
     // Print protection line
     if (protect_result.?.verdict.refusal) |refusal| {
         out.print("protection: refused: {s} ({s} {s})\n", .{
@@ -173,6 +217,9 @@ pub fn runWith(
         out.print("warning: section {s} is writable and executable; lifting refused (allow with [code] allow_writable_executable)\n", .{wx.section_name}) catch {};
     }
 
+    // Print histogram lines for each swept executable section.
+    for (histograms.items) |*h| printHistogram(out, h);
+
     const folder = std.fs.path.dirname(path) orelse ".";
     const exe_name = std.fs.path.basename(path);
     _ = listFolder(io, gpa, out, folder, exe_name) catch |e| {
@@ -192,6 +239,40 @@ pub fn runWith(
 }
 
 const default_config_name = "pe-recomp.toml";
+
+const HistogramSection = struct {
+    name: []const u8,
+    va: u32,
+    length: usize,
+    result: histogram.Result,
+};
+
+/// Print one section's histogram: labelled linear-sweep header, group counts in
+/// fixed order, top mnemonics per group, then the first undecodable addresses.
+fn printHistogram(out: *std.Io.Writer, h: *const HistogramSection) void {
+    const end_va: u32 = h.va +% @as(u32, @intCast(h.length));
+    out.print(
+        "histogram section={s} range=0x{x:0>8}-0x{x:0>8} mode=linear-sweep includes-data instructions={d} undecodable={d}\n",
+        .{ h.name, h.va, end_va, h.result.instructions, h.result.undecodable },
+    ) catch {};
+    for (histogram.groups) |g| {
+        out.print("group={s} count={d}\n", .{ histogram.groupName(g), h.result.countOf(g) }) catch {};
+    }
+    for (histogram.groups) |g| {
+        for (h.result.topOf(g)) |top| {
+            out.print("top group={s} mnemonic={s} count={d}\n", .{
+                histogram.groupName(g), top.mnemonic, top.count,
+            }) catch {};
+        }
+    }
+    for (h.result.samples()) |sample| {
+        out.print("undecodable_at=0x{x:0>8} bytes=", .{sample.va}) catch {};
+        for (sample.bytes[0..sample.len]) |b| {
+            out.print("{x:0>2}", .{b}) catch {};
+        }
+        out.print(" status=0x{x:0>8}\n", .{sample.status}) catch {};
+    }
+}
 
 /// The config to read: `--config <file>` as given (not checked here; a missing file is a load error),
 /// else `pe-recomp.toml` beside the executable if it exists, else null. Returns an owned copy.
@@ -1398,4 +1479,264 @@ test "thotd prints relocation total and BEGTEXT highlow (env-gated)" {
     const text = out.written();
     try testing.expect(std.mem.indexOf(u8, text, "relocations total=50632") != null);
     try testing.expect(std.mem.indexOf(u8, text, "reloc_section name=BEGTEXT highlow=28902") != null);
+}
+
+// ==== Phase 2 Plan 05: instruction histogram ====
+
+fn runHistogramOnBytes(
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    out: *std.Io.Writer.Allocating,
+    errw: *std.Io.Writer.Allocating,
+    flag_before_path: bool,
+) !u8 {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "game.exe", .data = bytes });
+    const path = try tmp.dir.realPathFileAlloc(io, "game.exe", gpa);
+    defer gpa.free(path);
+    if (flag_before_path) {
+        const args = [_][]const u8{ "--histogram", path };
+        return runWith(io, gpa, &out.writer, &errw.writer, &args);
+    }
+    const args = [_][]const u8{ path, "--histogram" };
+    return runWith(io, gpa, &out.writer, &errw.writer, &args);
+}
+
+fn buildSingleTextPe(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{.{
+            .name = ".text",
+            .virtual_size = @intCast(code.len),
+            .virtual_address = 0x1000,
+            .size_of_raw_data = @intCast(code.len),
+            .pointer_to_raw_data = 0x400,
+            .characteristics = 0x60000020,
+        }},
+        .file_len = 0x400 + code.len,
+        .image_base = 0x00400000,
+        .entry_rva = 0x1000,
+    });
+    @memcpy(bytes[0x400 .. 0x400 + code.len], code);
+    return bytes;
+}
+
+fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOf(u8, haystack[pos..], needle)) |idx| {
+        count += 1;
+        pos += idx + needle.len;
+    }
+    return count;
+}
+
+fn findValueAfter(text: []const u8, prefix: []const u8) ?u64 {
+    const idx = std.mem.indexOf(u8, text, prefix) orelse return null;
+    const start = idx + prefix.len;
+    var end = start;
+    while (end < text.len and text[end] >= '0' and text[end] <= '9') : (end += 1) {}
+    if (end == start) return null;
+    return std.fmt.parseInt(u64, text[start..end], 10) catch null;
+}
+
+fn expectHistogramValue(text: []const u8, prefix: []const u8, expected: u64) !void {
+    const actual = findValueAfter(text, prefix);
+    if (actual) |v| {
+        if (v != expected) {
+            std.debug.print("histogram {s}: expected {d}, measured {d}\n", .{ prefix, expected, v });
+        }
+        try testing.expectEqual(expected, v);
+    } else {
+        std.debug.print("histogram {s}: expected {d}, measured <missing>\n", .{ prefix, expected });
+        try testing.expect(false);
+    }
+}
+
+test "inspect --histogram on a refused file prints no histogram and exits 1" {
+    const gpa = testing.allocator;
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{.{
+            .name = "UPX0",
+            .virtual_size = 0x400,
+            .virtual_address = 0x1000,
+            .size_of_raw_data = 0x400,
+            .pointer_to_raw_data = 0x400,
+            .characteristics = 0x60000020,
+        }},
+        .file_len = 0x800,
+        .image_base = 0x00400000,
+        .entry_rva = 0x1000,
+    });
+    defer gpa.free(bytes);
+    bytes[0x400] = 0x90;
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const code = try runHistogramOnBytes(gpa, bytes, &out, &errw, true);
+    try testing.expectEqual(@as(u8, 1), code);
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text, "protection: refused: UPX (section_name UPX0)") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "histogram") == null);
+}
+
+test "inspect --histogram labels linear sweep and prints groups, tops and undecodable lines" {
+    const gpa = testing.allocator;
+    // fld st0 (2), addps (3), call rel32 (5), invalid 0f 04, lone 04.
+    const code = [_]u8{
+        0xd9, 0xc0,
+        0x0f, 0x58, 0xc1,
+        0xe8, 0x10, 0x00, 0x00, 0x00,
+        0x0f, 0x04,
+    };
+    const bytes = try buildSingleTextPe(gpa, &code);
+    defer gpa.free(bytes);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const exit_code = try runHistogramOnBytes(gpa, bytes, &out, &errw, true);
+    try testing.expectEqual(@as(u8, 0), exit_code);
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text,
+        "histogram section=.text range=0x00401000-0x0040100c mode=linear-sweep includes-data instructions=3 undecodable=2\n",
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, text, "mode=linear-sweep includes-data") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "group=x87 count=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "group=SSE count=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "group=SSE2 count=0\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "group=integer count=0\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "group=control count=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "group=other count=0\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=x87 mnemonic=fld count=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=SSE mnemonic=addps count=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=control mnemonic=call count=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text,
+        "undecodable_at=0x0040100a bytes=0f04 status=0x80200001\n",
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, text,
+        "undecodable_at=0x0040100b bytes=04 status=0x80200000\n",
+    ) != null);
+}
+
+test "inspect --histogram prints top 8 and at most 10 undecodable lines" {
+    const gpa = testing.allocator;
+    const code = [_]u8{
+        0x01, 0xd8, // add
+        0x90, // nop
+        0x40, // inc
+        0x48, // dec
+        0x21, 0xd8, // and
+        0x09, 0xd8, // or
+        0x29, 0xd8, // sub
+        0x31, 0xd8, // xor
+        0x85, 0xc0, // test
+        0x50, // push
+    };
+    const bad: [12]u8 = @splat(0xff);
+    var all: [code.len + bad.len]u8 = undefined;
+    @memcpy(all[0..code.len], &code);
+    @memcpy(all[code.len..], &bad);
+    const bytes = try buildSingleTextPe(gpa, &all);
+    defer gpa.free(bytes);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const exit_code = try runHistogramOnBytes(gpa, bytes, &out, &errw, true);
+    try testing.expectEqual(@as(u8, 0), exit_code);
+    const text = out.written();
+    try testing.expectEqual(@as(usize, 8), countOccurrences(text, "top group=integer "));
+    try testing.expectEqual(@as(usize, 10), countOccurrences(text, "undecodable_at="));
+}
+
+test "inspect --histogram prints one header per executable section (flag after path)" {
+    const gpa = testing.allocator;
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{
+            .{ .name = ".text", .virtual_size = 1, .virtual_address = 0x1000, .size_of_raw_data = 1, .pointer_to_raw_data = 0x400, .characteristics = 0x60000020 },
+            .{ .name = ".data", .virtual_size = 1, .virtual_address = 0x2000, .size_of_raw_data = 1, .pointer_to_raw_data = 0x500, .characteristics = 0xC0000040 },
+            .{ .name = "BEGTEXT", .virtual_size = 2, .virtual_address = 0x3000, .size_of_raw_data = 2, .pointer_to_raw_data = 0x600, .characteristics = 0x60000020 },
+        },
+        .file_len = 0x800,
+        .image_base = 0x00400000,
+        .entry_rva = 0x1000,
+    });
+    defer gpa.free(bytes);
+    bytes[0x400] = 0x90; // nop
+    bytes[0x500] = 0xd9;
+    bytes[0x600] = 0xd9;
+    bytes[0x601] = 0xc0; // fld st0
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const exit_code = try runHistogramOnBytes(gpa, bytes, &out, &errw, false);
+    try testing.expectEqual(@as(u8, 0), exit_code);
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text,
+        "histogram section=.text range=0x00401000-0x00401001 mode=linear-sweep includes-data instructions=1 undecodable=0\n",
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, text,
+        "histogram section=BEGTEXT range=0x00403000-0x00403002 mode=linear-sweep includes-data instructions=1 undecodable=0\n",
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, text, "histogram section=.data") == null);
+    try testing.expectEqual(@as(usize, 2), countOccurrences(text, "histogram section="));
+}
+
+test "thotd inspect --histogram reports measured sweep counts (env-gated)" {
+    const gpa = testing.allocator;
+    const game_path_ptr = std.c.getenv("PE_RECOMP_GAME") orelse return error.SkipZigTest;
+    const game_path = std.mem.span(game_path_ptr);
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const io = testing.io;
+    const args = [_][]const u8{ "--histogram", game_path };
+    const exit_code = runWith(io, gpa, &out.writer, &errw.writer, &args);
+    try testing.expectEqual(@as(u8, 0), exit_code);
+    const text = out.written();
+
+    try testing.expect(std.mem.indexOf(u8, text,
+        "histogram section=BEGTEXT range=0x00410000-0x00597000 mode=linear-sweep includes-data",
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, text, "mode=linear-sweep includes-data") != null);
+    try expectHistogramValue(text, "instructions=", 565351);
+    try expectHistogramValue(text, "undecodable=", 1165);
+    try expectHistogramValue(text, "group=x87 count=", 113507);
+    // SSE includes the SSE3/SSSE3/SSE4 family per Open Question 4. In thotd
+    // this moves 5 SSE3 fisttp forms from other into SSE (research measured
+    // 60/23690 with SSE and SSE2 only; measured here is 65/23685).
+    try expectHistogramValue(text, "group=SSE count=", 65);
+    try expectHistogramValue(text, "group=SSE2 count=", 0);
+    try expectHistogramValue(text, "group=integer count=", 374479);
+    try expectHistogramValue(text, "group=control count=", 53615);
+    try expectHistogramValue(text, "group=other count=", 23685);
+    try testing.expect(std.mem.indexOf(u8, text, "undecodable_at=0x00412c42 ") != null);
+
+    try testing.expect(std.mem.indexOf(u8, text, "top group=integer mnemonic=add count=132244\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=integer mnemonic=mov count=103416\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=SSE mnemonic=unpcklps count=55\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=SSE mnemonic=fisttp count=5\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=x87 mnemonic=fld count=27374\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=x87 mnemonic=fmul count=22887\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=x87 mnemonic=fxch count=20564\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=x87 mnemonic=fstp count=15340\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=control mnemonic=call count=19481\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=control mnemonic=ret count=10801\n") != null);
+    // Research's overall push count is 39724; group-local counts are 35014
+    // (I86/PPRO) and 4710 in other because Zydis gives some push forms other ISA sets.
+    try testing.expect(std.mem.indexOf(u8, text, "top group=integer mnemonic=push count=35014\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=other mnemonic=push count=4710\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=integer mnemonic=pop count=27384\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=integer mnemonic=sub count=11276\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "top group=integer mnemonic=cmp count=9677\n") != null);
 }

@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 2
-current_phase_name: PE parsing and instruction decoding
+current_phase: 3
+current_phase_name: Function discovery and indirect sites
 status: executing
-stopped_at: Completed 02-04-PLAN.md
-last_updated: "2026-12-16T10:16:24.245Z"
+stopped_at: Completed Phase 2 (6/6 plans)
+last_updated: "2026-12-16T16:30:00.000Z"
 last_activity: 2026-12-16
-last_activity_desc: "Executed 02-02-PLAN.md: zero-fill rule, relocations, imports with ordinals"
-state_head: 77109d869abac2a255628b6dfc2229c2259b3df1
+last_activity_desc: "Completed Phase 2 plans 02-05 and 02-06; 198/198 env-gated tests pass"
+state_head: f28bd57
 progress:
   total_phases: 11
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 10
-  completed_plans: 9
-  percent: 9
+  completed_plans: 10
+  percent: 18
 ---
 
 # Project State
@@ -23,36 +23,37 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working native Linux binary, with the lifter proven correct per function and each build's gaps reported.
-**Current focus:** Phase 2 - PE parsing and instruction decoding
+**Current focus:** Phase 3 - Function discovery and indirect sites (Phase 2 complete)
 
 ## Current Position
 
-Phase: 2 of 11 (PE parsing and instruction decoding)
-Plan: 4 of 6 in current phase
-Status: Ready to plan next
-Last activity: 2026-12-16 - Executed 02-02-PLAN.md: zero-fill rule, relocations, imports with ordinals
+Phase: 2 of 11 (PE parsing and instruction decoding) — complete
+Plan: 6 of 6 in completed phase
+Status: Ready to plan Phase 3
+Last activity: 2026-12-16 - Completed Phase 2 plans 02-05 and 02-06; 198/198 env-gated tests pass
 
-Progress: [█░░░░░░░░░] 9%
+Progress: [██░░░░░░░░] 18%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 5
+- Total plans completed: 10
 - Average duration: ~45 minutes
-- Total execution time: ~3.75 hours
+- Total execution time: ~7.5 hours
 
 **By Phase:**
 
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
 | 1 | 4 | ~3 hours | ~45 min |
-| 2 | 1 | ~45 min | ~45 min |
+| 2 | 6 | ~4.5 hours | ~45 min |
 **Per-Plan Metrics:**
 
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
 | Phase 02 P06 | 3600 | 2 tasks | 97 files |
 | Phase 2 P04 | 7200 | 3 tasks | 6 files |
+| Phase 2 P05 | 3600 | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -71,12 +72,16 @@ Progress: [█░░░░░░░░░] 9%
 - [Phase 02]: Capstone 5.0.9 vendored as test-only oracle with verified SHA-256 hash
 - [Phase 02]: DT-01 through DT-13 decode table tests pass with Zydis/Capstone mnemonic alias table
 - [Phase 02]: Capstone excluded from product binary (nm check passes)
-- [Phase 02]: Batch decode integration tests (gamebios, thotd) deferred due to address mapping issues; DT-01 through DT-13 single-instruction oracle tests pass
+- [Phase 02]: Batch decode oracle tests (gamebios, thotd) pass with named-divergence handling; DT-01 through DT-13 single-instruction oracle tests pass
 - [Phase 2]: Section-name table: 13 exact 8-byte matches from pcrecomp SUSPECT_SECTION_NAMES (.bind, stxt2, stxt371, .cms_t, .cms_d, UPX0, UPX1, .aspack, .adata, .vmp0, .vmp1, .themida, .petite)
 - [Phase 2]: Byte-signature hints: 10 entries kept (SafeDisc, Macrovision, secdrv, ~df39, CLCD, dplayerx.dll, SecuROM, CMS_t, UPX!, PECompact); 9 dropped (BoG_, stxt, .icd, AddD, .aspack, .adata, .petite, .vmp0, .themida)
 - [Phase 2]: Entropy threshold 7.2 on executable sections only, whole-section bytes, UNCALIBRATED (no packed samples on this machine); thotd BEGTEXT entropy 6.08
 - [Phase 2]: W+X warning with config [code] allow_writable_executable list; lifting refused unless section listed
 - [Phase 2]: disasm error messages: 'outside every section', 'in section X, which has no file bytes', 'undecodable at 0xVA, bytes XX XX, status 0xSTATUS'
+- [Phase 2]: Histogram classifier order by ISA/category names: X87 -> x87; CALL/RET/UNCOND_BR/COND_BR/INTERRUPT/SYSCALL/SYSRET -> control; SSE/SSE3/SSSE3/SSE4* -> SSE; SSE2/SSE2MMX -> SSE2; I86/PPRO -> integer; else other. Resolves Open Question 4: SSE2MMX in SSE2, MMX in other
+- [Phase 2]: `inspect --histogram` linear sweep over executable sections (header says mode=linear-sweep includes-data), top 8 mnemonics per group sorted count-desc then mnemonic-asc, first 10 undecodable samples, one-byte resync; runs after protection check and prints nothing on refusal (exit 1). Options parse in any order
+- [Phase 2]: thotd BEGTEXT histogram measured: instructions=565351, undecodable=1165, first undecodable VA 0x00412c42, x87=113507, SSE=65, SSE2=0, integer=374479, control=53615, other=23685. SSE=65/other=23685 differs from stale research 60/23690 because SSE includes the SSE3 family (5 SSE3 fisttp forms move to SSE). Per-group mnemonic maps split push into integer=35014 and other=4710 (total 39724)
+- [Phase 2]: Verification: 198/198 env-gated tests pass with fresh cache (147 root + 51 oracle); Capstone symbols in product = 0; thotd histogram sweep ~3.0s
 
 ### Pending Todos
 
@@ -94,6 +99,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-16T10:16:24.188Z
-Stopped at: Completed 02-04-PLAN.md
+Last session: 2026-12-16T16:30:00.000Z
+Stopped at: Completed Phase 2 (6/6 plans)
 Resume file: None
