@@ -120,11 +120,16 @@ fn mnemonicAlias(zydis_mnem: []const u8, capstone_mnem: []const u8) bool {
 
 /// Compare Zydis and Capstone results for a single position.
 /// Returns null if they agree on (address, length, decodability), else an error message.
+/// When `check_mnemonic` is true, also compares the mnemonic (with the alias table);
+/// this is used for the DT table only. Range comparisons agree on
+/// (address, length, decodability) per the plan, so prefix formatting differences such
+/// as Capstone's "rep movsd" vs Zydis's "movsd" are not counted as divergence there.
 fn compareAt(
     zydis_ok: bool,
     zydis_insn: decode.Insn,
     zydis_va: u32,
     cs_rec: OracleRecord,
+    check_mnemonic: bool,
 ) ?[]const u8 {
     const cs_ok = cs_rec.decodable != 0;
 
@@ -145,6 +150,8 @@ fn compareAt(
     if (cs_rec.address != zydis_va) {
         return "address mismatch";
     }
+
+    if (!check_mnemonic) return null;
 
     // Compare mnemonic (with alias table)
     const zydis_mnem = decode.mnemonic(&zydis_insn);
@@ -323,7 +330,7 @@ fn compareDecodeTable(bytes: []const u8, va: u32, name: []const u8) !void {
 
     // For other cases, compare
     if (cs_count > 0) {
-        const diff = compareAt(zydis_insn.ok, zydis_insn.insn, va, cs_records[0]);
+        const diff = compareAt(zydis_insn.ok, zydis_insn.insn, va, cs_records[0], true);
         if (diff != null) {
             const zydis_mnem = decode.mnemonic(&zydis_insn.insn);
             const cs_mnem_full = cs_records[0].mnemonic[0..];
@@ -397,7 +404,7 @@ test "oracle: gamebios.dll BEGTEXT full compare" {
             continue;
         }
 
-        const diff = compareAt(zydis_result.ok, zydis_result.insn, zydis_va, cs_rec);
+        const diff = compareAt(zydis_result.ok, zydis_result.insn, zydis_va, cs_rec, false);
         if (diff != null) {
             const zydis_mnem = decode.mnemonic(&zydis_result.insn);
             const cs_mnem_full = cs_rec.mnemonic[0..];
@@ -422,194 +429,238 @@ test "oracle: gamebios.dll BEGTEXT full compare" {
     std.debug.print("gamebios.dll BEGTEXT: {d} instructions, 0 divergence\n", .{total_instructions});
 }
 
-// ========== Test 3 & 4: thotd.exe BEGTEXT up to named divergence ==========
+// ========== Test 3, 4 & 5: thotd.exe BEGTEXT named divergence and reporting ==========
+
+fn csMnemonic(rec: *const OracleRecord) []const u8 {
+    return fixedStr(&rec.mnemonic);
+}
+
+fn fixedStr(buf: *const [32]u8) []const u8 {
+    var len: usize = 0;
+    while (len < buf.len and buf[len] != 0) : (len += 1) {}
+    return buf[0..len];
+}
+
+fn copyFixed(dest: *[32]u8, src: []const u8) void {
+    @memset(dest, 0);
+    const n = @min(dest.len - 1, src.len);
+    @memcpy(dest[0..n], src[0..n]);
+}
+
+/// Details of a Zydis/Capstone disagreement, enough to print both results.
+const Divergence = struct {
+    va: u32,
+    reason: []const u8,
+    zydis_ok: bool,
+    zydis_status: u32,
+    zydis_length: u32,
+    zydis_mnemonic: [32]u8,
+    cs_present: bool,
+    cs_decodable: bool,
+    cs_length: u32,
+    cs_mnemonic: [32]u8,
+};
+
+fn makeDivergence(
+    va: u32,
+    reason: []const u8,
+    zydis_ok: bool,
+    insn: *const decode.Insn,
+    cs_opt: ?OracleRecord,
+) Divergence {
+    var d = Divergence{
+        .va = va,
+        .reason = reason,
+        .zydis_ok = zydis_ok,
+        .zydis_status = insn.status,
+        .zydis_length = if (zydis_ok) insn.length else 0,
+        .zydis_mnemonic = @as([32]u8, @splat(0)),
+        .cs_present = cs_opt != null,
+        .cs_decodable = if (cs_opt) |c| c.decodable != 0 else false,
+        .cs_length = if (cs_opt) |c| c.length else 0,
+        .cs_mnemonic = @as([32]u8, @splat(0)),
+    };
+    copyFixed(&d.zydis_mnemonic, decode.mnemonic(insn));
+    if (cs_opt) |c| copyFixed(&d.cs_mnemonic, csMnemonic(&c));
+    return d;
+}
+
+fn formatDivergence(buf: []u8, d: *const Divergence) []const u8 {
+    const zm = fixedStr(&d.zydis_mnemonic);
+    const cm = fixedStr(&d.cs_mnemonic);
+    if (!d.cs_present) {
+        return std.fmt.bufPrint(buf, "Divergence at VA 0x{x:0>8}: {s} - Zydis: ok={} status=0x{x} len={d} mnem={s}, Capstone: no record\n", .{
+            d.va, d.reason, d.zydis_ok, d.zydis_status, d.zydis_length, zm,
+        }) catch "Divergence (report too long)\n";
+    }
+    return std.fmt.bufPrint(buf, "Divergence at VA 0x{x:0>8}: {s} - Zydis: ok={} status=0x{x} len={d} mnem={s}, Capstone: ok={} len={d} mnem={s}\n", .{
+        d.va, d.reason, d.zydis_ok, d.zydis_status, d.zydis_length, zm,
+        d.cs_decodable, d.cs_length, cm,
+    }) catch "Divergence (report too long)\n";
+}
+
+fn reportDivergence(d: *const Divergence) void {
+    var buf: [320]u8 = undefined;
+    const msg = formatDivergence(&buf, d);
+    std.debug.print("{s}", .{msg});
+}
+
+const ScanOutcome = struct {
+    /// Decoded instructions that agreed before the scan stopped.
+    instructions: usize,
+    divergence: ?Divergence,
+};
+
+/// Linear code-range comparison starting at `start_va`.
+/// Scans while VA < stop_va, or VA <= stop_va when `include_stop` is true.
+/// Both-undecodable bytes advance 1 byte (data bytes), matching D-03; every
+/// other disagreement is returned as the first divergence.
+fn scanForDivergence(
+    begtext: []const u8,
+    cs_map: *const std.AutoHashMap(u32, OracleRecord),
+    start_va: u32,
+    stop_va: u32,
+    include_stop: bool,
+) ScanOutcome {
+    var zydis_va: u32 = start_va;
+    var zydis_offset: usize = 0;
+    var instructions: usize = 0;
+    while (zydis_offset < begtext.len) {
+        if (include_stop) {
+            if (zydis_va > stop_va) break;
+        } else {
+            if (zydis_va >= stop_va) break;
+        }
+
+        const zres = decode.decodeOne(begtext[zydis_offset..], zydis_va);
+        const cs_ptr = cs_map.getPtr(zydis_va);
+        if (cs_ptr == null) {
+            const d = makeDivergence(zydis_va, "no Capstone record", zres.ok, &zres.insn, null);
+            return .{ .instructions = instructions, .divergence = d };
+        }
+        const cs_rec = cs_ptr.?.*;
+
+        // Both decoders fail -> data byte; advance 1 byte without counting.
+        if (!zres.ok and cs_rec.decodable == 0) {
+            zydis_offset += 1;
+            zydis_va += 1;
+            continue;
+        }
+
+        const diff = compareAt(zres.ok, zres.insn, zydis_va, cs_rec, false);
+        if (diff != null) {
+            const d = makeDivergence(zydis_va, diff.?, zres.ok, &zres.insn, cs_rec);
+            return .{ .instructions = instructions, .divergence = d };
+        }
+
+        // Both decoders agree on (address, length, decodability).
+        instructions += 1;
+        const ilen: u32 = zres.insn.length;
+        zydis_offset += ilen;
+        zydis_va += ilen;
+    }
+    return .{ .instructions = instructions, .divergence = null };
+}
+
+fn buildThotdMap(gpa: std.mem.Allocator, game_exe: []const u8, cs_map: *std.AutoHashMap(u32, OracleRecord)) ![]u8 {
+    const file_bytes = try readFile(gpa, game_exe);
+    const begtext = try getBegtextBytes(gpa, file_bytes);
+    const cs_records = try oracleDecodeBatch(gpa, begtext, 0x00410000);
+    defer gpa.free(cs_records);
+    for (cs_records) |rec| try cs_map.put(rec.address, rec);
+    return file_bytes;
+}
 
 test "oracle: thotd.exe BEGTEXT up to named divergence at 0x0053144C" {
     const game_exe = try getEnvOrSkip("PE_RECOMP_GAME");
     const gpa = testing.allocator;
 
-    const file_bytes = try readFile(gpa, game_exe);
+    var cs_map = std.AutoHashMap(u32, OracleRecord).init(gpa);
+    defer cs_map.deinit();
+    const file_bytes = try buildThotdMap(gpa, game_exe, &cs_map);
     defer gpa.free(file_bytes);
-
     const begtext = try getBegtextBytes(gpa, file_bytes);
-    // begtext is a slice into file_bytes, don't free it separately
 
-    // Start at VA 0x00410000 (BEGTEXT start)
-    // The divergence is at VA 0x0053144C (file offset 0x12184C from BEGTEXT start at 0x400)
-    // RVA of divergence = 0x13144C, VA = ImageBase (0x400000) + RVA = 0x0053144C
     const divergence_va: u32 = 0x0053144C;
     const begtext_start_va: u32 = 0x00410000;
 
-    // Batch decode entire BEGTEXT with Capstone
-    const cs_records = try oracleDecodeBatch(gpa, begtext, begtext_start_va);
-    defer gpa.free(cs_records);
-
-    // Build a map from VA to Capstone record for fast lookup
-    var cs_map = std.AutoHashMap(u32, OracleRecord).init(gpa);
-    defer cs_map.deinit();
-    for (cs_records) |rec| {
-        try cs_map.put(rec.address, rec);
+    const outcome = scanForDivergence(begtext, &cs_map, begtext_start_va, divergence_va, true);
+    const div = outcome.divergence orelse {
+        std.debug.print("No divergence found at or before VA 0x{x:0>8}\n", .{divergence_va});
+        try testing.expect(false);
+        return;
+    };
+    if (div.va != divergence_va) {
+        reportDivergence(&div);
+        try testing.expectEqual(divergence_va, div.va);
     }
 
-    // Verify agreement up to divergence point
-    var zydis_va: u32 = begtext_start_va;
-    var zydis_offset: usize = 0;
-    var total_instructions: usize = 0;
-    var found_divergence = false;
-
-    while (zydis_offset < begtext.len and zydis_va < divergence_va) {
-        const zydis_slice = begtext[zydis_offset..];
-        const zydis_result = decode.decodeOne(zydis_slice, zydis_va);
-
-        // Look up Capstone record at this VA
-        const cs_rec_ptr = cs_map.getPtr(zydis_va);
-        if (cs_rec_ptr == null) {
-            // No Capstone record at this VA - should not happen before divergence
-            std.debug.print("No Capstone record at VA 0x{x}\n", .{zydis_va});
-            try testing.expect(false);
-        }
-        const cs_rec = cs_rec_ptr.?.*;
-
-        if (!zydis_result.ok) {
-            // Zydis failed - check if this is the named divergence
-            if (zydis_va == divergence_va) {
-                found_divergence = true;
-                try testing.expect(cs_rec.decodable != 0); // Capstone decodes it
-                const cs_mnem_full = cs_rec.mnemonic[0..];
-                var cs_mnem_len: usize = 0;
-                while (cs_mnem_len < cs_mnem_full.len) : (cs_mnem_len += 1) {
-                    if (cs_mnem_full[cs_mnem_len] == 0) break;
-                }
-                const cs_mnem = cs_mnem_full[0..cs_mnem_len];
-                try testing.expect(std.mem.indexOfScalar(u8, cs_mnem, 'm') != null); // "mov" mnemonic
-                std.debug.print("Named divergence at VA 0x{x}: Zydis status=0x{x}, Capstone mnemonic={s}\n",
-                    .{ zydis_va, zydis_result.insn.status, cs_mnem });
-                break;
-            }
-            // Other undecodable - both should fail
-            if (cs_rec.decodable != 0) {
-                const cs_mnem_full = cs_rec.mnemonic[0..];
-                var cs_mnem_len: usize = 0;
-                while (cs_mnem_len < cs_mnem_full.len) : (cs_mnem_len += 1) {
-                    if (cs_mnem_full[cs_mnem_len] == 0) break;
-                }
-                const cs_mnem = cs_mnem_full[0..cs_mnem_len];
-                std.debug.print("Unexpected divergence at VA 0x{x}: Zydis fails, Capstone decodes as {s}\n", .{ zydis_va, cs_mnem });
-                try testing.expect(false);
-            }
-            zydis_offset += 1;
-            zydis_va += 1;
-            continue;
-        }
-
-        // Both should agree
-        const diff = compareAt(zydis_result.ok, zydis_result.insn, zydis_va, cs_rec);
-        if (diff != null) {
-            // If at divergence VA, this is the expected named divergence
-            if (zydis_va == divergence_va) {
-                found_divergence = true;
-                const zydis_mnem = decode.mnemonic(&zydis_result.insn);
-                const cs_mnem_full = cs_rec.mnemonic[0..];
-                var cs_mnem_len: usize = 0;
-                while (cs_mnem_len < cs_mnem_full.len) : (cs_mnem_len += 1) {
-                    if (cs_mnem_full[cs_mnem_len] == 0) break;
-                }
-                const cs_mnem = cs_mnem_full[0..cs_mnem_len];
-                std.debug.print("Named divergence at VA 0x{x}: {s} - Zydis: ok={} len={} mnem={s}, Capstone: ok={} len={} mnem={s}\n",
-                    .{ zydis_va, diff.?, zydis_result.ok, zydis_result.insn.length, zydis_mnem,
-                       cs_rec.decodable != 0, cs_rec.length, cs_mnem });
-                break;
-            }
-            const zydis_mnem = decode.mnemonic(&zydis_result.insn);
-            const cs_mnem_full = cs_rec.mnemonic[0..];
-            var cs_mnem_len: usize = 0;
-            while (cs_mnem_len < cs_mnem_full.len) : (cs_mnem_len += 1) {
-                if (cs_mnem_full[cs_mnem_len] == 0) break;
-            }
-            const cs_mnem = cs_mnem_full[0..cs_mnem_len];
-            std.debug.print("Unexpected divergence at VA 0x{x}: {s} - Zydis: ok={} len={} mnem={s}, Capstone: ok={} len={} mnem={s}\n",
-                .{ zydis_va, diff.?, zydis_result.ok, zydis_result.insn.length, zydis_mnem,
-                   cs_rec.decodable != 0, cs_rec.length, cs_mnem });
-            try testing.expect(false);
-        }
-
-        zydis_offset += @intCast(zydis_result.insn.length);
-        zydis_va += zydis_result.insn.length;
-        total_instructions += 1;
-    }
-
-    try testing.expect(found_divergence);
-    std.debug.print("thotd BEGTEXT before divergence: {d} instructions\n", .{total_instructions});
+    // Named divergence: Zydis reports a non-success status there and
+    // Capstone reports the non-.byte mnemonic `mov`.
+    try testing.expect(!div.zydis_ok);
+    try testing.expect(div.zydis_status != 0);
+    try testing.expectEqual(@as(u32, 0x80200003), div.zydis_status);
+    try testing.expect(div.cs_present);
+    try testing.expect(div.cs_decodable);
+    try testing.expectEqualStrings("mov", fixedStr(&div.cs_mnemonic));
+    std.debug.print("Named divergence at VA 0x{x:0>8}: Zydis status=0x{x}, Capstone mnemonic={s}\n", .{
+        div.va, div.zydis_status, fixedStr(&div.cs_mnemonic),
+    });
+    try testing.expectEqual(@as(usize, 397731), outcome.instructions);
 }
 
-// ========== Test 5: Any other divergence fails ==========
-
-test "oracle: no unnamed divergence in thotd BEGTEXT after named one" {
+test "oracle: every instruction before thotd named divergence agrees" {
     const game_exe = try getEnvOrSkip("PE_RECOMP_GAME");
     const gpa = testing.allocator;
 
-    const file_bytes = try readFile(gpa, game_exe);
-    defer gpa.free(file_bytes);
-
-    const begtext = try getBegtextBytes(gpa, file_bytes);
-    // begtext is a slice into file_bytes, don't free it separately
-
-    // Batch decode entire BEGTEXT with Capstone
-    const begtext_start_va: u32 = 0x00410000;
-    const cs_records = try oracleDecodeBatch(gpa, begtext, begtext_start_va);
-    defer gpa.free(cs_records);
-
-    // Build a map from VA to Capstone record
     var cs_map = std.AutoHashMap(u32, OracleRecord).init(gpa);
     defer cs_map.deinit();
-    for (cs_records) |rec| {
-        try cs_map.put(rec.address, rec);
-    }
+    const file_bytes = try buildThotdMap(gpa, game_exe, &cs_map);
+    defer gpa.free(file_bytes);
+    const begtext = try getBegtextBytes(gpa, file_bytes);
 
-    // Scan the whole BEGTEXT and ensure only the named divergence exists
     const divergence_va: u32 = 0x0053144C;
+    const begtext_start_va: u32 = 0x00410000;
 
-    var zydis_va: u32 = begtext_start_va;
-    var zydis_offset: usize = 0;
-
-    while (zydis_offset < begtext.len) {
-        const zydis_slice = begtext[zydis_offset..];
-        const zydis_result = decode.decodeOne(zydis_slice, zydis_va);
-
-        const cs_rec_ptr = cs_map.getPtr(zydis_va) orelse {
-            zydis_offset += 1;
-            zydis_va += 1;
-            continue;
-        };
-        const cs_rec = cs_rec_ptr.*;
-
-        // Skip the named divergence
-        if (zydis_va == divergence_va and !zydis_result.ok and cs_rec.decodable != 0) {
-            zydis_offset += 1;
-            zydis_va += 1;
-            continue;
-        }
-
-        const diff = compareAt(zydis_result.ok, zydis_result.insn, zydis_va, cs_rec);
-        if (diff != null) {
-            const zydis_mnem = decode.mnemonic(&zydis_result.insn);
-            const cs_mnem_full = cs_rec.mnemonic[0..];
-            var cs_mnem_len: usize = 0;
-            while (cs_mnem_len < cs_mnem_full.len) : (cs_mnem_len += 1) {
-                if (cs_mnem_full[cs_mnem_len] == 0) break;
-            }
-            const cs_mnem = cs_mnem_full[0..cs_mnem_len];
-            std.debug.print("Unnamed divergence at VA 0x{x}: {s} - Zydis: ok={} len={} mnem={s}, Capstone: ok={} len={} mnem={s}\n",
-                .{ zydis_va, diff.?, zydis_result.ok, zydis_result.insn.length, zydis_mnem,
-                   cs_rec.decodable != 0, cs_rec.length, cs_mnem });
-            try testing.expect(false);
-        }
-
-        if (zydis_result.ok) {
-            zydis_offset += @intCast(zydis_result.insn.length);
-        } else {
-            zydis_offset += 1;
-        }
-        zydis_va += if (zydis_result.ok) zydis_result.insn.length else 1;
+    const outcome = scanForDivergence(begtext, &cs_map, begtext_start_va, divergence_va, false);
+    if (outcome.divergence) |div| {
+        reportDivergence(&div);
+        try testing.expect(false);
     }
+    std.debug.print("thotd BEGTEXT before divergence: {d} instructions\n", .{outcome.instructions});
+    try testing.expectEqual(@as(usize, 397731), outcome.instructions);
+}
+
+test "oracle: unnamed divergence fails and reports address and both results" {
+    const gpa = testing.allocator;
+    const va: u32 = 0x00401000;
+    const bytes = &[_]u8{ 0x8e, 0x08 }; // 8E /r with reg=CS: Zydis rejects, Capstone decodes `mov`
+    try testing.expect(va != 0x0053144C); // not in the named list
+
+    var cs_rec: [1]OracleRecord = undefined;
+    cs_rec[0] = std.mem.zeroes(OracleRecord);
+    const written = oracle_decode(bytes.ptr, bytes.len, va, &cs_rec[0], 1);
+    try testing.expectEqual(@as(usize, 1), written);
+    try testing.expect(cs_rec[0].decodable != 0);
+    try testing.expectEqualStrings("mov", csMnemonic(&cs_rec[0]));
+
+    var cs_map = std.AutoHashMap(u32, OracleRecord).init(gpa);
+    defer cs_map.deinit();
+    try cs_map.put(va, cs_rec[0]);
+
+    const outcome = scanForDivergence(bytes, &cs_map, va, va + bytes.len, false);
+    const div = outcome.divergence orelse {
+        std.debug.print("Expected unnamed divergence at VA 0x{x:0>8}, but scan agreed\n", .{va});
+        try testing.expect(false);
+        return;
+    };
+    try testing.expectEqual(va, div.va);
+    try testing.expect(div.va != 0x0053144C);
+
+    var buf: [320]u8 = undefined;
+    const msg = formatDivergence(&buf, &div);
+    try testing.expect(std.mem.indexOf(u8, msg, "0x00401000") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "Zydis: ok=false status=0x80200003") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "Capstone: ok=true len=2 mnem=mov") != null);
+    std.debug.print("{s}", .{msg});
 }

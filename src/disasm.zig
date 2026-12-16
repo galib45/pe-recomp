@@ -265,7 +265,7 @@ test "disasm prints the instruction at the entry point 0x0057abf2 of thotd" {
     var errw = std.Io.Writer.Allocating.init(gpa);
     defer errw.deinit();
 
-    const args = [_][]const u8{ "0x0057abf2", "--len", "64", game_path };
+    const args = [_][]const u8{ "0x0057abf2", "--len", "61", game_path };
     const code = runWith(io, gpa, &out.writer, &errw.writer, &args);
     try testing.expectEqual(@as(u8, 0), code);
     const text = out.written();

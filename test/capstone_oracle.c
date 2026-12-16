@@ -67,12 +67,14 @@ size_t oracle_decode(const uint8_t *buf, size_t len, uint32_t va, OracleRecord *
 
 /// Batch decode a buffer using Capstone with SKIPDATA enabled.
 /// Decodes the entire buffer and fills the output array with all instructions.
+/// When cap is 0, counts the records without writing any and returns the total
+/// (caller passes an array of size >= the returned count on the second pass).
 /// @param buf      Input buffer
 /// @param len      Buffer length
 /// @param va       Virtual address of the first byte
 /// @param out      Output array (must have capacity >= cap)
 /// @param cap      Maximum number of records to write
-/// @return         Number of records written (may be less than cap if end of buffer reached)
+/// @return         Number of records written (or total count when cap == 0)
 size_t oracle_decode_batch(const uint8_t *buf, size_t len, uint32_t va, OracleRecord *out, size_t cap) {
     csh handle;
     cs_insn *insn = NULL;
@@ -87,6 +89,12 @@ size_t oracle_decode_batch(const uint8_t *buf, size_t len, uint32_t va, OracleRe
     cs_option(handle, CS_OPT_SKIPDATA, CS_OPT_ON);
 
     count = cs_disasm(handle, buf, len, (uint64_t)va, 0, &insn);
+
+    if (cap == 0) {
+        cs_free(insn, count);
+        cs_close(&handle);
+        return count;
+    }
 
     for (size_t i = 0; i < count && written < cap; i++) {
         const cs_insn *ci = &insn[i];
