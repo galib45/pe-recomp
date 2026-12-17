@@ -2,9 +2,9 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 04-04-PLAN.md
+stopped_at: Completed 04-05-PLAN.md
 last_updated: "2026-12-17T13:36:33.000Z"
 last_activity: 2026-12-17
 last_activity_desc: Completed 04-04 — shared analysis inputs, per-function CFG, jcc/jmp/ret/ret imm16/loop family, tail calls; 73-case native-oracle corpus matches on 19272 vectors
@@ -13,7 +13,7 @@ progress:
   total_phases: 11
   completed_phases: 3
   total_plans: 26
-  completed_plans: 20
+  completed_plans: 21
   percent: 77
 ---
 
@@ -29,9 +29,9 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 9
-Status: Ready to execute (plan 04-05)
+Status: Ready to execute (plan 04-06)
 Last activity: 2026-12-17 - Completed 04-04: per-function CFG, jcc/jmp/ret/ret imm16, loop family, tail calls, 73-case corpus
 
 Progress: [████████░░] 77%
@@ -65,6 +65,7 @@ Progress: [████████░░] 77%
 | Phase 4 P01 | unknown | 2 tasks | 7 files |
 | Phase 4 P03 | unknown | 3 tasks | 8 files |
 | Phase 4 P04 | unknown | 3 tasks | 10 files |
+| Phase 4 P05 | unknown | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -129,5 +130,5 @@ None yet.
 ## Session Continuity
 
 Last session: 2026-12-17T13:36:33.000Z
-Stopped at: Completed 04-04-PLAN.md
+Stopped at: Completed 04-05-PLAN.md
 Resume file: None
