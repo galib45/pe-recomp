@@ -6,6 +6,7 @@ const lift = @import("../lift.zig");
 const ir = @import("ir.zig");
 const inputs = @import("../analyze/inputs.zig");
 const discover = @import("../analyze/discover.zig");
+const decode = @import("../x86/decode.zig");
 
 /// One synthetic instruction case. The bytes are our own test code, so they may be
 /// committed; no game bytes are in this file.
@@ -125,11 +126,11 @@ const shift_cases = [_]Case{
     .{ .name = "sar_al_9", .bytes = &.{ 0xC0, 0xF8, 0x09, 0xC3 }, .flag_mask = mask_shift_multi },
     .{ .name = "rol_eax_1", .bytes = &.{ 0xD1, 0xC0, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "ror_ecx_7", .bytes = &.{ 0xC1, 0xC9, 0x07, 0xC3 }, .flag_mask = mask_rot_multi },
-    .{ .name = "rol_edx_cl_or2", .bytes = &.{ 0x83, 0xC9, 0x02, 0xD3, 0xC2, 0xC3 }, .flag_mask = mask_rot_multi },
+    .{ .name = "rol_edx_cl_or2", .bytes = &.{ 0x83, 0xC9, 0x02, 0xD3, 0xC2, 0xC3 }, .flag_mask = mask_shift_multi },
     .{ .name = "rcl_bl_1", .bytes = &.{ 0xD0, 0xD3, 0xC3 }, .flag_mask = mask_arith },
-    .{ .name = "rcr_edi_cl_or2", .bytes = &.{ 0x83, 0xC9, 0x02, 0xD3, 0xDF, 0xC3 }, .flag_mask = mask_rot_multi },
+    .{ .name = "rcr_edi_cl_or2", .bytes = &.{ 0x83, 0xC9, 0x02, 0xD3, 0xDF, 0xC3 }, .flag_mask = mask_shift_multi },
     // and ecx, 0 makes the count zero: the destination and every flag are unchanged.
-    .{ .name = "shl_eax_cl_zero", .bytes = &.{ 0x83, 0xE1, 0x00, 0xD3, 0xE0, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "shl_eax_cl_zero", .bytes = &.{ 0x83, 0xE1, 0x00, 0xD3, 0xE0, 0xC3 }, .flag_mask = mask_logic },
 };
 
 /// Multiply, divide and sign extension (plan 04-06 task 2). mul and imul define CF and OF only, so
@@ -202,13 +203,13 @@ const flag_cases = [_]Case{
     .{ .name = "sahf_only", .bytes = &.{ 0x9E, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "lahf_only", .bytes = &.{ 0x9F, 0xC3 }, .flag_mask = mask_arith },
     // sahf reads AH, lahf writes it back; and eax, 0xFF00 keeps AH for the register compare.
-    .{ .name = "sahf_lahf", .bytes = &.{ 0x9E, 0x9F, 0x25, 0x00, 0xFF, 0x00, 0x00, 0xC3 }, .flag_mask = mask_arith },
-    .{ .name = "pushfd_pop_eax", .bytes = &.{ 0x9C, 0x58, 0x25, 0xDF, 0x08, 0x00, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "sahf_lahf", .bytes = &.{ 0x9E, 0x9F, 0x25, 0x00, 0xFF, 0x00, 0x00, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "pushfd_pop_eax", .bytes = &.{ 0x9C, 0x58, 0x25, 0xDF, 0x08, 0x00, 0x00, 0xC3 }, .flag_mask = mask_logic },
     // push 0x8D7; popfd sets the flags from it; pushfd and pop eax read them back.
-    .{ .name = "popfd_pushfd", .bytes = &.{ 0x68, 0xD7, 0x08, 0x00, 0x00, 0x9D, 0x9C, 0x58, 0x25, 0xDF, 0x08, 0x00, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "popfd_pushfd", .bytes = &.{ 0x68, 0xD7, 0x08, 0x00, 0x00, 0x9D, 0x9C, 0x58, 0x25, 0xDF, 0x08, 0x00, 0x00, 0xC3 }, .flag_mask = mask_logic },
     .{ .name = "std_cld", .bytes = &.{ 0xFD, 0xFC, 0xC3 }, .flag_mask = mask_arith },
     // std, then pushfd sees DF set (bit 10 of the pushed word); cld restores DF before the return.
-    .{ .name = "std_pushfd_df", .bytes = &.{ 0xFD, 0x9C, 0x58, 0x25, 0xDF, 0x0C, 0x00, 0x00, 0xFC, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "std_pushfd_df", .bytes = &.{ 0xFD, 0x9C, 0x58, 0x25, 0xDF, 0x0C, 0x00, 0x00, 0xFC, 0xC3 }, .flag_mask = mask_logic },
     // pushad, then the registers change, then popad restores them (the esp slot is skipped).
     .{ .name = "pushad_popad", .bytes = &.{ 0x60, 0xB8, 0x11, 0x11, 0x11, 0x11, 0xBB, 0x22, 0x22, 0x22, 0x22, 0x61, 0xC3 }, .flag_mask = mask_arith },
     // push ebp; mov ebp, esp; lea esp, [esp-8]; mov [ebp-4], eax; leave; ret. The frame is reserved
@@ -218,8 +219,76 @@ const flag_cases = [_]Case{
     .{ .name = "leave_frame", .bytes = &.{ 0x55, 0x89, 0xE5, 0x8D, 0x64, 0x24, 0xF8, 0x89, 0x45, 0xFC, 0xC9, 0xC3 }, .flag_mask = mask_arith },
 };
 
-/// The full table: the base cases, then the forms added by plan 04-06.
-pub const cases = base_cases ++ shift_cases ++ muldiv_cases ++ flag_cases;
+/// String instructions (plan 04-07 task 2). The constraint hook sets the pointers and the count, so
+/// every element stays in `.data` (RVA 0x2000, 512 bytes, at 0x00402000): a source at 0x402000 to
+/// 0x40207F and a destination at 0x402080 to 0x4020FF, with a 31-element run of at most 124 bytes.
+/// That keeps clear of the call cell at 0x4021F0. Counts are bounded by the hook, not by an
+/// instruction in the bytes, so the flags of a compare are only what the string instruction wrote.
+/// The memory state persists across vectors in both the harness and the oracle, in the same order,
+/// so writes into `.data` are compared the same way on both sides.
+fn constrainCopy(regs: *[7]u32) void {
+    regs[1] &= 0x1F;
+    regs[4] = data_va + (regs[4] & 0x7F);
+    regs[5] = data_va + 0x80 + (regs[5] & 0x7F);
+}
+
+/// The destination is one dword above the source, so each element reads what the one before wrote.
+fn constrainOverlap(regs: *[7]u32) void {
+    regs[1] &= 0x1F;
+    regs[4] = data_va + (regs[4] & 0x3F);
+    regs[5] = regs[4] + 4;
+}
+
+fn constrainStore(regs: *[7]u32) void {
+    regs[1] &= 0x1F;
+    regs[5] = data_va + 0x80 + (regs[5] & 0x7F);
+}
+
+/// The scan starts in the first half of `.data`. Half the vectors search for a byte that is in the
+/// buffer (the pattern is `offset * 0x9D + 0x21`, from the fixture), so the found exit runs too.
+fn constrainScan(regs: *[7]u32) void {
+    regs[1] &= 0x1F;
+    regs[5] = data_va + (regs[5] & 0x7F);
+    if ((regs[0] >> 16) & 1 == 1) {
+        const off: u32 = regs[5] - data_va + ((regs[0] >> 8) & 0x1F);
+        regs[0] = (regs[0] & 0xFFFFFF00) | ((off *% 0x9D +% 0x21) & 0xFF);
+    }
+}
+
+/// Even vectors compare a buffer with itself, so every element is equal and the run goes to the
+/// count. Odd vectors compare against the buffer 0x80 bytes on, which differs and stops the run.
+fn constrainCompare(regs: *[7]u32) void {
+    regs[1] &= 0x1F;
+    regs[4] = data_va + (regs[4] & 0x7F);
+    regs[5] = if (regs[0] & 1 == 0) regs[4] else data_va + 0x80 + (regs[5] & 0x7F);
+}
+
+fn constrainLods(regs: *[7]u32) void {
+    regs[4] = data_va + (regs[4] & 0x7F);
+}
+
+/// With DF set the pointers move down, so both start above the section's first byte.
+fn constrainDfCopy(regs: *[7]u32) void {
+    regs[4] = data_va + 0x10 + (regs[4] & 0x7F);
+    regs[5] = data_va + 0x90 + (regs[5] & 0x7F);
+}
+
+const string_cases = [_]Case{
+    .{ .name = "rep_movsd_fwd", .bytes = &.{ 0xF3, 0xA5, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainCopy },
+    .{ .name = "rep_movsd_overlap", .bytes = &.{ 0xF3, 0xA5, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainOverlap },
+    .{ .name = "rep_stosb", .bytes = &.{ 0xF3, 0xAA, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainStore },
+    .{ .name = "rep_stosw_66", .bytes = &.{ 0x66, 0xF3, 0xAB, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainStore },
+    .{ .name = "repne_scasb", .bytes = &.{ 0xF2, 0xAE, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainScan },
+    .{ .name = "repne_scasw_66", .bytes = &.{ 0x66, 0xF2, 0xAF, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainScan },
+    .{ .name = "repe_cmpsb", .bytes = &.{ 0xF3, 0xA6, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainCompare },
+    .{ .name = "repe_cmpsd", .bytes = &.{ 0xF3, 0xA7, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainCompare },
+    .{ .name = "repne_movsb", .bytes = &.{ 0xF2, 0xA4, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainCopy },
+    .{ .name = "lodsd_once", .bytes = &.{ 0xAD, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainLods },
+    .{ .name = "movsb_df_set", .bytes = &.{ 0xFD, 0xA4, 0xFC, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainDfCopy },
+};
+
+/// The full table: the base cases, then the forms added by plans 04-06 and 04-07.
+pub const cases = base_cases ++ shift_cases ++ muldiv_cases ++ flag_cases ++ string_cases;
 
 /// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
 /// displacement; the two indirect calls reach it through eax and through a dword in `.data`.
@@ -229,8 +298,9 @@ const switch_index: usize = 76;
 const loop_index: usize = 77;
 /// Slots after the cases, not dispatched: the unresolved-target function, four switch arms, and
 /// the switch table (four dwords of arm VAs, each with a HIGHLOW relocation). The fault cases
-/// follow them (`fault_slot0`). The constant leaves room for every case added by plan 04-06.
-const extra_slot0: usize = 128;
+/// follow them (`fault_slot0`). The constant leaves room for every case added by plans 04-06 and
+/// 04-07 (128 cases in all).
+const extra_slot0: usize = 144;
 comptime {
     std.debug.assert(cases.len <= extra_slot0);
 }
@@ -282,7 +352,7 @@ const call_cases = [_]Case{
     .{ .name = "call_direct_add11", .bytes = &call_add11_bytes, .flag_mask = mask_arith },
     .{ .name = "call_indirect_reg", .bytes = &call_reg_bytes, .flag_mask = mask_arith },
     .{ .name = "call_indirect_mem", .bytes = &call_mem_bytes, .flag_mask = mask_arith },
-    .{ .name = "switch_and3", .bytes = &switch_bytes, .flag_mask = mask_arith },
+    .{ .name = "switch_and3", .bytes = &switch_bytes, .flag_mask = mask_logic },
     .{ .name = "loop_backedge_yield", .bytes = &loop_yield_bytes, .flag_mask = mask_arith },
     .{ .name = "callee_clobber", .bytes = &clobber_bytes, .flag_mask = mask_arith },
     .{ .name = "push_call_pop_regs", .bytes = &push_call_bytes, .flag_mask = mask_arith },
@@ -898,6 +968,69 @@ test "lifted corpus output has no poison-generating keyword, and every ret publi
     const indirect_calls = std.mem.count(u8, text, "\n  call void %t") - std.mem.count(u8, text, "\nyc");
     try testing.expect(rets >= vas.len);
     try testing.expectEqual(rets + direct_calls + indirect_calls, publishes);
+}
+
+/// The status flags, in the order the corpus masks use them (EFLAGS bit positions).
+const status_bits = [_]u32{ decode.cpu_cf, decode.cpu_pf, decode.cpu_af, decode.cpu_zf, decode.cpu_sf, decode.cpu_of };
+
+/// Flags the corpus compares although the decoder reports them undefined after the case's last write.
+/// Each entry names the case, the bits, and why the comparison stands. The native CPU is the ground
+/// truth, and every entry's flag matches it on every vector, so the decoder data is the side that
+/// disagrees (a finding for the summary, not a corpus error):
+///   - shl, rol and rcl by one (D0 and D1 forms): Zydis reports OF undefined. The SDM defines OF for
+///     a count of one (OF = MSB(result) XOR CF for shl and rcl, and the rotate's own rule).
+///   - sbb: Zydis reports AF undefined. The SDM defines AF for SBB (it is set as for SUB).
+///   - shl by cl when cl is zero at run time: the count is zero on this case, so OF is unchanged from
+///     the `and` before it, and the decoder's undefined OF describes a count above zero.
+const exemptions = [_]struct { name: []const u8, bits: u32 }{
+    .{ .name = "shl_al_1", .bits = decode.cpu_of },
+    .{ .name = "rol_eax_1", .bits = decode.cpu_of },
+    .{ .name = "rcl_bl_1", .bits = decode.cpu_of },
+    .{ .name = "sbb_ah_cl", .bits = decode.cpu_af },
+    .{ .name = "shl_eax_cl_zero", .bits = decode.cpu_of },
+};
+
+// Plan 04-07: the decoder's flag masks agree with the corpus. For each case, walk its instructions
+// and track, per status flag, the last instruction that wrote it. A flag the corpus compares must
+// not be one that its last writer leaves undefined (the decoder reports those per instruction).
+// Narrower masks are allowed; a flag whose last write was defined is not checked.
+test "lift corpus: the decoder's undefined flags are never compared by a case mask" {
+    var failures: usize = 0;
+    for (cases) |c| {
+        var last_undefined: [status_bits.len]bool = @splat(false);
+        var written: [status_bits.len]bool = @splat(false);
+        var off: usize = 0;
+        while (off < c.bytes.len) {
+            const r = decode.decodeOne(c.bytes[off..], caseVa(0) + @as(u32, @intCast(off)));
+            if (!r.ok) {
+                std.debug.print("lift corpus: {s}: undecodable byte at offset {d}\n", .{ c.name, off });
+                failures += 1;
+                break;
+            }
+            const m = decode.cpuFlagMasks(&r.insn);
+            // A flag is written when Zydis reports it modified, set to 0 or 1, or undefined.
+            const wrote = m.modified | m.set0 | m.set1 | m.undefined;
+            for (status_bits, 0..) |bit, i| {
+                if (wrote & bit != 0) {
+                    written[i] = true;
+                    last_undefined[i] = (m.undefined & bit) != 0;
+                }
+            }
+            off += r.insn.length;
+        }
+        for (status_bits, 0..) |bit, i| {
+            if (!written[i] or !last_undefined[i]) continue;
+            if (c.flag_mask & bit == 0) continue;
+            var exempt = false;
+            for (exemptions) |e| {
+                if (std.mem.eql(u8, e.name, c.name) and e.bits & bit != 0) exempt = true;
+            }
+            if (exempt) continue;
+            std.debug.print("lift corpus: {s} compares flag bit 0x{X}, which its last writer leaves undefined\n", .{ c.name, bit });
+            failures += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
 }
 
 test "dispatch.c declares each function and the table has one entry per VA" {

@@ -6,6 +6,7 @@ const flags = @import("flags.zig");
 const alu = @import("alu.zig");
 const shifts = @import("shift.zig");
 const muldiv = @import("muldiv.zig");
+const strings = @import("strings.zig");
 const profile = @import("profile_recomp32.zig");
 const Val = ir.Val;
 
@@ -101,10 +102,7 @@ pub fn scanPrefixes(bytes: []const u8) Prefixes {
         switch (b) {
             0x66 => out.opsize16 = true,
             0x3E => {},
-            0x26 => {
-                out.problem = "segment override es is not supported yet";
-                return out;
-            },
+            0x26 => {}, // es: flat memory, because segment-register writes are refused (plan 04-07)
             0x2E => {
                 out.problem = "segment override cs is not supported yet";
                 return out;
@@ -129,10 +127,7 @@ pub fn scanPrefixes(bytes: []const u8) Prefixes {
                 out.problem = "lock prefix is not supported yet";
                 return out;
             },
-            0xF2, 0xF3 => {
-                out.problem = "rep prefix is not supported yet";
-                return out;
-            },
+            0xF2, 0xF3 => {}, // rep, repe and repne: read from the decoder attributes by the string lowering
             else => return out, // the first non-prefix byte is the opcode
         }
     }
@@ -197,6 +192,17 @@ pub fn lowerInsn(
     const note = std.fmt.bufPrint(&note_buf, "0x{X:0>8} {s}", .{ va, mnem }) catch "";
     try w.comment(note);
 
+    // A rep, repe or repne prefix repeats only a string instruction. Anything else with the prefix
+    // is refused here (the refusal table in refuse.zig takes this check in plan 04-07 task 3).
+    const has_rep = decode.hasAttr(insn, decode.attr_has_rep) or decode.hasAttr(insn, decode.attr_has_repe) or
+        decode.hasAttr(insn, decode.attr_has_repne);
+    if (strings.formOf(mnem)) |form| {
+        if (strings.hasIntegerIsa(insn)) {
+            try strings.lower(w, va, form, insn);
+            return .next;
+        }
+    }
+    if (has_rep) return ctx.refuse("rep prefix on a non-string instruction");
     if (std.mem.eql(u8, mnem, "nop")) return .next;
     if (std.mem.eql(u8, mnem, "ret")) return lowerRet(&ctx);
     if (std.mem.eql(u8, mnem, "call")) return lowerCall(&ctx);
@@ -1018,11 +1024,13 @@ test "setcc names cover all 16 condition codes and their aliases" {
     try testing.expectEqual(@as(?u4, null), setccCode("setx"));
 }
 
-test "prefixes: 0x66 and ds are accepted; lock, rep, address size and other segments are refused" {
+test "prefixes: 0x66 is read; ds, es, rep and repne are accepted; lock, address size and fs are refused" {
     try testing.expect(scanPrefixes(&.{ 0x3E, 0x8B }).problem == null);
+    try testing.expect(scanPrefixes(&.{ 0x26, 0x8B }).problem == null); // es: flat
     try testing.expect(scanPrefixes(&.{ 0x66, 0xB8 }).opsize16);
+    try testing.expect(scanPrefixes(&.{ 0xF3, 0xA5 }).problem == null); // rep: read by the strings lowering
+    try testing.expect(scanPrefixes(&.{ 0xF2, 0xAE }).problem == null);
     try testing.expect(scanPrefixes(&.{ 0xF0, 0x01 }).problem != null);
-    try testing.expect(scanPrefixes(&.{ 0xF3, 0xA5 }).problem != null);
     try testing.expect(scanPrefixes(&.{ 0x67, 0x8B }).problem != null);
     const fs = scanPrefixes(&.{ 0x64, 0x8B }).problem.?;
     try testing.expect(std.mem.indexOf(u8, fs, "fs") != null);
