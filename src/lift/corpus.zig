@@ -50,7 +50,43 @@ pub const cases = [_]Case{
     .{ .name = "test_ecx_edx", .bytes = &.{ 0x85, 0xD1, 0xC3 }, .flag_mask = mask_logic },
     .{ .name = "not_ecx", .bytes = &.{ 0xF7, 0xD1, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "add_eax_neg1", .bytes = &.{ 0x83, 0xC0, 0xFF, 0xC3 }, .flag_mask = mask_arith },
+    // Moves, including the high-byte registers and 16-bit writes that merge into the register.
+    .{ .name = "mov_al_imm8", .bytes = &.{ 0xB0, 0x5A, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "mov_ah_imm8", .bytes = &.{ 0xB4, 0x7E, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "mov_bh_cl", .bytes = &.{ 0x88, 0xCF, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "mov_ch_dl", .bytes = &.{ 0x88, 0xD5, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "mov_ax_imm16", .bytes = &.{ 0x66, 0xB8, 0x34, 0x12, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "mov_cx_dx", .bytes = &.{ 0x66, 0x89, 0xD1, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "mov_edx_imm32", .bytes = &.{ 0xBA, 0xEF, 0xBE, 0xAD, 0xDE, 0xC3 }, .flag_mask = mask_arith },
+    // Zero and sign extension from memory at the data section (data_va is the first byte at 0x402010).
+    .{ .name = "movzx_eax_byte_mem", .bytes = &.{ 0x0F, 0xB6, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "movsx_ecx_byte_mem", .bytes = &.{ 0x0F, 0xBE, 0x0D, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "movsx_eax_word_mem", .bytes = &.{ 0x0F, 0xBF, 0x05, 0x12, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "movzx_ecx_word_mem", .bytes = &.{ 0x0F, 0xB7, 0x0D, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    // lea: base + index*4 - 16, no memory access and no flags.
+    .{ .name = "lea_three_part", .bytes = &.{ 0x8D, 0x44, 0x91, 0xF0, 0xC3 }, .flag_mask = mask_arith },
+    // xchg in the short eax form, the general register form, and with memory.
+    .{ .name = "xchg_eax_ecx", .bytes = &.{ 0x91, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "xchg_ebx_edx", .bytes = &.{ 0x87, 0xDA, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "xchg_mem_edx", .bytes = &.{ 0x87, 0x15, 0x10, 0x20, 0x40, 0x00, 0x8B, 0x0D, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    // Stack: register, sign-extended immediates, a memory source, and a round trip through memory.
+    .{ .name = "push_pop_reg", .bytes = &.{ 0x51, 0x58, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "push_imm8_ff", .bytes = &.{ 0x6A, 0xFF, 0x5A, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "push_imm32", .bytes = &.{ 0x68, 0x78, 0x56, 0x34, 0x12, 0x5B, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "push_mem_pop_esi", .bytes = &.{ 0xFF, 0x35, 0x10, 0x20, 0x40, 0x00, 0x5E, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "pop_mem_roundtrip", .bytes = &.{ 0x51, 0x8F, 0x05, 0x10, 0x20, 0x40, 0x00, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    // setcc for an equal, an above and a less-than condition (each result is 0 or 1).
+    .{ .name = "sete_al", .bytes = &.{ 0x0F, 0x94, 0xC0, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "seta_cl", .bytes = &.{ 0x0F, 0x97, 0xC1, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "setl_dl", .bytes = &.{ 0x0F, 0x9C, 0xC2, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "nop_ret", .bytes = &.{ 0x90, 0xC3 }, .flag_mask = mask_arith },
 };
+
+/// Writable `.data` section that the memory cases read and write: RVA 0x2000, so its linked VA
+/// is 0x00402000. The case bytes above name addresses 0x00402010 and 0x00402012 directly.
+pub const data_va: u32 = 0x00402000;
+const data_rva: u32 = 0x2000;
+const data_size: u32 = 0x200;
 
 /// Linked image base of the fixture. The recomp32 profile uses the linked base (OD-1).
 pub const image_base: u32 = 0x00400000;
@@ -68,19 +104,32 @@ pub fn caseVa(index: usize) u32 {
     return image_base + text_rva + @as(u32, @intCast(index)) * case_stride;
 }
 
-/// PE32 fixture holding every case: `.text` at RVA 0x1000, file offset 0x400.
+/// PE32 fixture holding every case: `.text` at RVA 0x1000, file offset 0x400, then a writable
+/// `.data` section at RVA 0x2000 (`data_va`). The data bytes are our own deterministic pattern.
 pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
+    comptime std.debug.assert(data_va == image_base + data_rva);
     const text_size: u32 = std.mem.alignForward(u32, case_stride * @as(u32, @intCast(cases.len)), 0x200);
+    const data_off: usize = 0x400 + @as(usize, text_size);
     const bytes = try pe32.build(gpa, .{
-        .sections = &.{.{
-            .name = ".text",
-            .virtual_size = text_size,
-            .virtual_address = text_rva,
-            .size_of_raw_data = text_size,
-            .pointer_to_raw_data = 0x400,
-            .characteristics = 0x60000020,
-        }},
-        .file_len = 0x400 + text_size,
+        .sections = &.{
+            .{
+                .name = ".text",
+                .virtual_size = text_size,
+                .virtual_address = text_rva,
+                .size_of_raw_data = text_size,
+                .pointer_to_raw_data = 0x400,
+                .characteristics = 0x60000020,
+            },
+            .{
+                .name = ".data",
+                .virtual_size = data_size,
+                .virtual_address = data_rva,
+                .size_of_raw_data = data_size,
+                .pointer_to_raw_data = @intCast(data_off),
+                .characteristics = 0xC0000040,
+            },
+        },
+        .file_len = data_off + @as(usize, data_size),
         .image_base = image_base,
         .entry_rva = text_rva,
     });
@@ -89,6 +138,7 @@ pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
         const at = 0x400 + i * case_stride;
         @memcpy(bytes[at .. at + c.bytes.len], c.bytes);
     }
+    for (bytes[data_off..][0..@as(usize, data_size)], 0..) |*b, i| b.* = @truncate(i *% 0x9D +% 0x21);
     return bytes;
 }
 
@@ -301,6 +351,11 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
             );
             return error.OutputMismatch;
         }
+        const ci = index / vectors_per_case;
+        if (isStackCase(cases[ci].name) and !espBalanced(la)) {
+            std.debug.print("lift corpus: esp not balanced in case {s} vector {d}: {s}\n", .{ cases[ci].name, index % vectors_per_case, la });
+            return error.StackUnbalanced;
+        }
         index += 1;
     }
     const expected = vectors_per_case * cases.len;
@@ -309,6 +364,21 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
         return error.WrongLineCount;
     }
     std.debug.print("lift corpus: {d} cases, {d} vectors, harness and native oracle agree\n", .{ cases.len, index });
+}
+
+/// Cases that push and pop their own stack slot, so esp must end where it started.
+fn isStackCase(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, "push") != null or std.mem.indexOf(u8, name, "pop") != null;
+}
+
+/// True when the result line's esp_delta (the eighth field) is 0.
+fn espBalanced(line: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    var field: usize = 0;
+    while (it.next()) |tok| : (field += 1) {
+        if (field == 7) return std.mem.eql(u8, tok, "0");
+    }
+    return false;
 }
 
 fn isIdentByte(c: u8) bool {
