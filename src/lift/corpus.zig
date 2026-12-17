@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const pe32 = @import("../pe/pe32.zig");
+const relocs = @import("../pe/relocs.zig");
+const rebase = @import("../pe/rebase.zig");
 const lift = @import("../lift.zig");
 const ir = @import("ir.zig");
 const inputs = @import("../analyze/inputs.zig");
@@ -438,7 +440,7 @@ pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
     // lets analysis see the table (Phase 3 D-05 reads jump tables from relocation runs).
     var dirs: [6]pe32.DataDirectory = undefined;
     @memset(&dirs, .{ .rva = 0, .size = 0 });
-    dirs[5] = .{ .rva = reloc_rva, .size = 8 + 2 * @as(u32, switch_arms) };
+    dirs[5] = .{ .rva = reloc_rva, .size = reloc_block_size };
     const bytes = try pe32.build(gpa, .{
         .sections = &.{
             .{
@@ -459,7 +461,7 @@ pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
             },
             .{
                 .name = ".reloc",
-                .virtual_size = 8 + 2 * @as(u32, switch_arms),
+                .virtual_size = reloc_block_size,
                 .virtual_address = reloc_rva,
                 .size_of_raw_data = 0x200,
                 .pointer_to_raw_data = @intCast(reloc_off),
@@ -496,15 +498,63 @@ pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
         std.mem.writeInt(u32, bytes[slotOff(extra_slot0 + 2) + 4 * i ..][0..4], arms_va + 4 * @as(u32, @intCast(i)), .little);
     }
 
-    // The relocation block: page RVA, block size, then one HIGHLOW entry per table dword.
+    // The relocation block: page RVA, block size, then one HIGHLOW entry per site (the absolute
+    // operands in the code, the unresolved slot's immediate, then the table dwords), and a zero
+    // ABSOLUTE entry when the count is odd so the block is a multiple of four bytes.
     std.mem.writeInt(u32, bytes[reloc_off..][0..4], text_rva, .little);
-    std.mem.writeInt(u32, bytes[reloc_off + 4 ..][0..4], 8 + 2 * @as(u32, switch_arms), .little);
+    std.mem.writeInt(u32, bytes[reloc_off + 4 ..][0..4], reloc_block_size, .little);
+    @memset(bytes[reloc_off + 8 ..][0 .. reloc_block_size - 8], 0);
+    var k: usize = 0;
+    for (abs_operand_fields) |f| {
+        putSite(bytes[reloc_off..], k, text_rva + case_stride * @as(u32, @intCast(caseIndexOf(f.name))) + f.off);
+        k += 1;
+    }
+    putSite(bytes[reloc_off..], k, text_rva + case_stride * @as(u32, extra_slot0) + 1);
+    k += 1;
     for (0..switch_arms) |i| {
-        const off: u32 = table_va - image_base - text_rva + 4 * @as(u32, @intCast(i));
-        std.mem.writeInt(u16, bytes[reloc_off + 8 + 2 * i ..][0..2], @as(u16, @intCast(0x3000 | off)), .little);
+        putSite(bytes[reloc_off..], k, table_va - image_base + 4 * @as(u32, @intCast(i)));
+        k += 1;
     }
     return bytes;
 }
+
+/// One HIGHLOW entry at index `k` of the relocation block that starts at `block`: type 3 in the high
+/// four bits and the offset within the page (the page is `text_rva`) in the low twelve.
+fn putSite(block: []u8, k: usize, rva: u32) void {
+    std.mem.writeInt(u16, block[8 + 2 * k ..][0..2], @as(u16, @intCast(0x3000 | (rva - text_rva))), .little);
+}
+
+/// Index of the case named `name` in `cases`. The name must exist: a missing name is a bug here.
+fn caseIndexOf(name: []const u8) usize {
+    for (cases, 0..) |c, i| {
+        if (std.mem.eql(u8, c.name, name)) return i;
+    }
+    @panic("corpus: no case with that name");
+}
+
+/// Fields in the case code that hold an absolute address: the case's name, and the offset of the
+/// 4-byte field inside the case. Each one is a HIGHLOW site, as a linker would emit it, so a rebase
+/// moves it with the image (RT-01). The disp32 of a `.data` operand is an address; so is a `mov`
+/// immediate that names code or data.
+const abs_operand_fields = [_]struct { name: []const u8, off: u32 }{
+    .{ .name = "movzx_eax_byte_mem", .off = 3 },
+    .{ .name = "movsx_ecx_byte_mem", .off = 3 },
+    .{ .name = "movsx_eax_word_mem", .off = 3 },
+    .{ .name = "movzx_ecx_word_mem", .off = 3 },
+    .{ .name = "xchg_mem_edx", .off = 2 },
+    .{ .name = "xchg_mem_edx", .off = 8 },
+    .{ .name = "push_mem_pop_esi", .off = 2 },
+    .{ .name = "pop_mem_roundtrip", .off = 3 },
+    .{ .name = "pop_mem_roundtrip", .off = 9 },
+    .{ .name = "call_indirect_reg", .off = 1 },
+    .{ .name = "call_indirect_mem", .off = 2 },
+    .{ .name = "switch_and3", .off = 6 },
+};
+
+/// HIGHLOW entries: the absolute fields, the unresolved slot's immediate, and the switch table dwords.
+const reloc_entries: usize = abs_operand_fields.len + 1 + switch_arms;
+/// The block size: the 8-byte header and two bytes an entry, padded to a multiple of four.
+const reloc_block_size: u32 = std.mem.alignForward(u32, @intCast(8 + 2 * reloc_entries), 4);
 
 /// File offset of the case slot `k` in `.text` (the slots start at the section's file offset).
 fn slotOff(k: usize) usize {
@@ -1125,6 +1175,8 @@ pub const Ran = struct {
     out: []u8,
     /// True when the process exited with status 0 (a fault or a signal is false).
     exited_ok: bool,
+    /// The signal that ended the process, or null when it exited on its own.
+    signal: ?std.posix.SIG,
 
     pub fn deinit(self: Ran, gpa: std.mem.Allocator) void {
         gpa.free(self.out);
@@ -1152,7 +1204,7 @@ pub fn runTool(
     const argv = [_][]const u8{ bin, image_path };
     const term = try runWithFiles(io, dir, &argv, vec_name, out_name, err_name);
     const out = try dir.readFileAlloc(io, out_name, gpa, .unlimited);
-    return .{ .out = out, .exited_ok = exitedOk(term) };
+    return .{ .out = out, .exited_ok = exitedOk(term), .signal = endingSignal(term) };
 }
 
 /// Number of lines in `text` that end with a newline.
@@ -1222,6 +1274,182 @@ pub fn liftModuleText(gpa: std.mem.Allocator, bytes: []const u8, layout: pe32.La
         return error.LiftRefused;
     }
     return gpa.dupe(u8, w.text());
+}
+
+/// The case the shifted-base test lifts: it reads a data byte through an absolute disp32, which is a
+/// HIGHLOW site. A rebase that misses the site reads the wrong address (the negative control).
+const shift_case_name = "movzx_eax_byte_mem";
+
+/// Index, in ascending order, of the HIGHLOW site at `rva` in `bytes` (the order `rebaseOpts` uses).
+fn siteIndexOf(gpa: std.mem.Allocator, bytes: []const u8, layout: pe32.Layout, rva: u32) !usize {
+    const sites = try relocs.highlowSites(gpa, bytes, layout);
+    defer gpa.free(sites);
+    for (sites, 0..) |s, i| {
+        if (s == rva) return i;
+    }
+    return error.NoSuchSite;
+}
+
+/// "0x" and eight lower-case hex digits, the manifest's form.
+fn hexLower(gpa: std.mem.Allocator, v: u32) ![]u8 {
+    return std.fmt.allocPrint(gpa, "0x{x:0>8}", .{v});
+}
+
+test "lift corpus: a case reading through an absolute address matches the native oracle at shifted bases" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+
+    const ci = caseIndexOf(shift_case_name);
+    const mask = cases[ci].flag_mask;
+    const linked_va = caseVa(ci);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/fixture.exe", .data = image });
+    const fixture_path = try joinPath(gpa, root, "in/fixture.exe");
+    defer gpa.free(fixture_path);
+    // The case is not the entry, so the analysis needs its seed. The config seeds it at the linked base.
+    const linked_hex = try hexLower(gpa, linked_va);
+    defer gpa.free(linked_hex);
+    const cfg_text = try std.fmt.allocPrint(gpa, "[seeds]\nfunctions = [{s}]\n", .{linked_hex});
+    defer gpa.free(cfg_text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "lift.toml", .data = cfg_text });
+    const cfg_path = try joinPath(gpa, root, "lift.toml");
+    defer gpa.free(cfg_path);
+
+    const oracle = try buildOracle(gpa, io, root);
+    defer gpa.free(oracle);
+
+    // The native reference: the original fixture at its linked base.
+    const vec_linked = try vectorText(gpa, linked_va, mask, null);
+    defer gpa.free(vec_linked);
+    const native_linked = try runTool(gpa, io, tmp.dir, oracle, fixture_path, vec_linked, "native_linked");
+    defer native_linked.deinit(gpa);
+    if (!native_linked.exited_ok) return error.NativeFailed;
+
+    const bases = [_]u32{ 0x10000000, 0x20000000 };
+    for (bases) |base| {
+        const tag = try std.fmt.allocPrint(gpa, "b{x}", .{base});
+        defer gpa.free(tag);
+        const delta = base -% image_base;
+        const va = linked_va +% delta;
+        const out_name = try std.fmt.allocPrint(gpa, "out_{s}", .{tag});
+        defer gpa.free(out_name);
+        const out_dir = try joinPath(gpa, root, out_name);
+        defer gpa.free(out_dir);
+
+        // 1. The CLI lift at this base: image.exe (rebased), the module and the manifest.
+        const base_hex = try hexLower(gpa, base);
+        defer gpa.free(base_hex);
+        const va_hex = try hexLower(gpa, linked_va);
+        defer gpa.free(va_hex);
+        const args = [_][]const u8{ fixture_path, "--function", va_hex, "--base", base_hex, "--config", cfg_path, "--out", out_dir };
+        var out_buf = std.Io.Writer.Allocating.init(gpa);
+        defer out_buf.deinit();
+        var err_buf = std.Io.Writer.Allocating.init(gpa);
+        defer err_buf.deinit();
+        const rc = lift.runWith(io, gpa, &out_buf.writer, &err_buf.writer, &args);
+        if (rc != 0) {
+            std.debug.print("lift corpus: shifted {s} lift exited {d}: {s}", .{ tag, rc, err_buf.written() });
+            return error.LiftRefused;
+        }
+
+        // 2. The manifest records both bases and the delta.
+        const man_path = try std.fmt.allocPrint(gpa, "{s}/manifest.txt", .{out_name});
+        defer gpa.free(man_path);
+        const man = try tmp.dir.readFileAlloc(io, man_path, gpa, .unlimited);
+        defer gpa.free(man);
+        const want_linked = try std.fmt.allocPrint(gpa, "linked_image_base=0x{x:0>8}\n", .{base});
+        defer gpa.free(want_linked);
+        const want_delta = try std.fmt.allocPrint(gpa, "delta=0x{x:0>8}\n", .{delta});
+        defer gpa.free(want_delta);
+        try testing.expect(std.mem.indexOf(u8, man, "original_image_base=0x00400000\n") != null);
+        try testing.expect(std.mem.indexOf(u8, man, want_linked) != null);
+        try testing.expect(std.mem.indexOf(u8, man, want_delta) != null);
+
+        // 3. The lifted module against the native oracle, both on the rebased image at this base.
+        const ll_path = try std.fmt.allocPrint(gpa, "{s}/sub_{X:0>8}.ll", .{ out_dir, va });
+        defer gpa.free(ll_path);
+        const harness = try buildHarness(gpa, io, tmp.dir, root, ll_path, &.{va}, tag);
+        defer gpa.free(harness);
+        const image_b = try joinPath(gpa, out_dir, "image.exe");
+        defer gpa.free(image_b);
+        const vec_b = try vectorText(gpa, va, mask, null);
+        defer gpa.free(vec_b);
+        const lifted_tag = try std.fmt.allocPrint(gpa, "lifted_{s}", .{tag});
+        defer gpa.free(lifted_tag);
+        const native_tag = try std.fmt.allocPrint(gpa, "native_{s}", .{tag});
+        defer gpa.free(native_tag);
+        var lifted = try runTool(gpa, io, tmp.dir, harness, image_b, vec_b, lifted_tag);
+        defer lifted.deinit(gpa);
+        var native = try runTool(gpa, io, tmp.dir, oracle, image_b, vec_b, native_tag);
+        defer native.deinit(gpa);
+        const label = try std.fmt.allocPrint(gpa, "shifted {s}", .{tag});
+        defer gpa.free(label);
+        try requireAgree(label, lifted, native);
+
+        // 4. The rebase does not change the native result: the rebased run equals the linked run.
+        if (firstDiff(native.out, native_linked.out)) |d| {
+            std.debug.print("lift corpus: rebase to {s} changed the native result at line {d}\n", .{ tag, d.line });
+            return error.RebaseChangedResult;
+        }
+
+        // 5. Negative control: skip the HIGHLOW site of the absolute operand, lift and run that image.
+        // The lifted read goes to the unrebased address, which the harness does not map. The run must
+        // differ from the native result (a crash counts as a difference); if it matches, the test is
+        // not able to fail and it fails.
+        const site_rva = linked_va - image_base + 3;
+        const site_index = try siteIndexOf(gpa, image, layout, site_rva);
+        const skipped = try rebase.rebaseOpts(gpa, image, layout, base, .{ .skip_site = site_index });
+        defer skipped.deinit(gpa);
+        var skip_info_diag: pe32.Diag = .{};
+        const skip_info = try pe32.identify(skipped.bytes, &skip_info_diag);
+        const skip_layout = try pe32.readLayout(gpa, skipped.bytes, skip_info);
+        defer skip_layout.deinit(gpa);
+        const skip_ll = try liftModuleText(gpa, skipped.bytes, skip_layout, va);
+        defer gpa.free(skip_ll);
+        const skip_tag = try std.fmt.allocPrint(gpa, "skip_{s}", .{tag});
+        defer gpa.free(skip_tag);
+        const skip_ll_name = try std.fmt.allocPrint(gpa, "{s}.ll", .{skip_tag});
+        defer gpa.free(skip_ll_name);
+        try tmp.dir.writeFile(io, .{ .sub_path = skip_ll_name, .data = skip_ll });
+        const skip_ll_path = try joinPath(gpa, root, skip_ll_name);
+        defer gpa.free(skip_ll_path);
+        const skip_harness = try buildHarness(gpa, io, tmp.dir, root, skip_ll_path, &.{va}, skip_tag);
+        defer gpa.free(skip_harness);
+        const skip_image_name = try std.fmt.allocPrint(gpa, "{s}.exe", .{skip_tag});
+        defer gpa.free(skip_image_name);
+        try tmp.dir.writeFile(io, .{ .sub_path = skip_image_name, .data = skipped.bytes });
+        const skip_image = try joinPath(gpa, root, skip_image_name);
+        defer gpa.free(skip_image);
+        const skip_run = try runTool(gpa, io, tmp.dir, skip_harness, skip_image, vec_b, skip_tag);
+        defer skip_run.deinit(gpa);
+        if (skip_run.signal) |sig| {
+            // The unrebased read address is not mapped, so the harness faults. Any other signal is a bug.
+            if (sig != .SEGV) {
+                std.debug.print("lift corpus: negative control {s}: the skipped run ended by {t}, not SEGV\n", .{ tag, sig });
+                return error.NegativeControlWrongSignal;
+            }
+            std.debug.print("lift corpus: negative control {s}: skipped site at RVA 0x{X:0>8}: the lifted run faults (SEGV), a difference from the native result\n", .{ tag, site_rva });
+        } else if (!skip_run.exited_ok) {
+            std.debug.print("lift corpus: negative control {s}: skipped site at RVA 0x{X:0>8}: the lifted run exits nonzero, a difference\n", .{ tag, site_rva });
+        } else if (firstDiff(skip_run.out, native.out)) |d| {
+            std.debug.print("lift corpus: negative control {s}: skipped site at RVA 0x{X:0>8} differs at vector {d}\n  skipped: {s}\n  native:  {s}\n", .{ tag, site_rva, d.line - 1, d.a, d.b });
+        } else {
+            std.debug.print("lift corpus: negative control {s}: skipped site at RVA 0x{X:0>8} did NOT change the result\n", .{ tag, site_rva });
+            return error.NegativeControlPassed;
+        }
+        std.debug.print("lift corpus: shifted base {s}: lifted matches the native oracle on the rebased image, {d} vectors; the rebased native result equals the linked result\n", .{ tag, vectors_per_case });
+    }
 }
 
 /// The signal that ended the process, or null when it exited on its own.
