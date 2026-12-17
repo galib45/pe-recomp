@@ -549,7 +549,7 @@ pub fn writeDispatch(w: *std.Io.Writer, vas: []const u32) !void {
     try w.print("const unsigned recomp_dispatch_count = {d};\n", .{vas.len});
 }
 
-fn exitedOk(term: std.process.Child.Term) bool {
+pub fn exitedOk(term: std.process.Child.Term) bool {
     return switch (term) {
         .exited => |code| code == 0,
         else => false,
@@ -592,7 +592,7 @@ fn runWithFiles(
     return child.wait(io);
 }
 
-fn joinPath(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8) ![]u8 {
+pub fn joinPath(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8) ![]u8 {
     return std.fs.path.join(gpa, &.{ dir_path, name });
 }
 
@@ -1058,6 +1058,170 @@ test "vector generator writes 264 lines of ten hex fields with the edge vectors 
     try testing.expectEqual(vectors_per_case, lines);
     try testing.expect(std.mem.startsWith(u8, out.written(), "401000 0 202 0 0 0 0 0 0 0\n"));
     try testing.expect(std.mem.indexOf(u8, out.written(), "401000 0 202 ffffffff 0 0 0 0 0 0\n") != null);
+}
+
+// ---- Shared runners: a lifted function against the native oracle (corpus and game tests) ----
+
+/// The harness binary for one lifted module: the dispatch table for `vas`, the module at `ll_path`,
+/// and the harness source. `tag` keeps the file names apart when two are built in one directory.
+/// `dir_path` is the real path of `dir`. Returns the binary's path, owned by the caller.
+pub fn buildHarness(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    dir_path: []const u8,
+    ll_path: []const u8,
+    vas: []const u32,
+    tag: []const u8,
+) ![]u8 {
+    const disp_name = try std.fmt.allocPrint(gpa, "dispatch_{s}.c", .{tag});
+    defer gpa.free(disp_name);
+    const obj_name = try std.fmt.allocPrint(gpa, "module_{s}.o", .{tag});
+    defer gpa.free(obj_name);
+    const bin_name = try std.fmt.allocPrint(gpa, "harness_{s}", .{tag});
+    defer gpa.free(bin_name);
+
+    var disp = std.Io.Writer.Allocating.init(gpa);
+    defer disp.deinit();
+    try writeDispatch(&disp.writer, vas);
+    try dir.writeFile(io, .{ .sub_path = disp_name, .data = disp.written() });
+
+    const disp_path = try joinPath(gpa, dir_path, disp_name);
+    defer gpa.free(disp_path);
+    const obj_path = try joinPath(gpa, dir_path, obj_name);
+    defer gpa.free(obj_path);
+    const bin_path = try joinPath(gpa, dir_path, bin_name);
+    errdefer gpa.free(bin_path);
+
+    const cc_module = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll_path, "-o", obj_path };
+    try runChecked(gpa, io, &cc_module);
+    const cc_harness = [_][]const u8{
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/harness.c", disp_path, obj_path, "-o", bin_path,
+    };
+    try runChecked(gpa, io, &cc_harness);
+    return bin_path;
+}
+
+/// The native i386 oracle, built into `dir_path`. Returns its path, owned by the caller.
+pub fn buildOracle(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u8 {
+    const bin = try joinPath(gpa, dir_path, "oracle32");
+    errdefer gpa.free(bin);
+    const argv = [_][]const u8{ "zig", "cc", "-target", "x86-linux-musl", "-static", "-O1", "test/lift/oracle32.c", "-o", bin };
+    try runChecked(gpa, io, &argv);
+    return bin;
+}
+
+/// The vector lines for one function (see `writeVectors`). The caller frees the slice.
+pub fn vectorText(gpa: std.mem.Allocator, va: u32, flag_mask: u32, constrain: ?*const fn (*[7]u32) void) ![]u8 {
+    var a = std.Io.Writer.Allocating.init(gpa);
+    defer a.deinit();
+    try writeVectors(&a.writer, va, flag_mask, constrain);
+    return gpa.dupe(u8, a.written());
+}
+
+/// One run of a harness or the oracle over a vector file.
+pub const Ran = struct {
+    /// The stdout lines. Owned by the caller.
+    out: []u8,
+    /// True when the process exited with status 0 (a fault or a signal is false).
+    exited_ok: bool,
+
+    pub fn deinit(self: Ran, gpa: std.mem.Allocator) void {
+        gpa.free(self.out);
+    }
+};
+
+/// Run `bin` (the harness or the oracle) on the image file `image_path`, with `vectors` on stdin.
+/// The vector text, stdout and stderr are files named by `tag` in `dir`.
+pub fn runTool(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    bin: []const u8,
+    image_path: []const u8,
+    vectors: []const u8,
+    tag: []const u8,
+) !Ran {
+    const vec_name = try std.fmt.allocPrint(gpa, "vec_{s}.txt", .{tag});
+    defer gpa.free(vec_name);
+    const out_name = try std.fmt.allocPrint(gpa, "out_{s}.txt", .{tag});
+    defer gpa.free(out_name);
+    const err_name = try std.fmt.allocPrint(gpa, "err_{s}.txt", .{tag});
+    defer gpa.free(err_name);
+    try dir.writeFile(io, .{ .sub_path = vec_name, .data = vectors });
+    const argv = [_][]const u8{ bin, image_path };
+    const term = try runWithFiles(io, dir, &argv, vec_name, out_name, err_name);
+    const out = try dir.readFileAlloc(io, out_name, gpa, .unlimited);
+    return .{ .out = out, .exited_ok = exitedOk(term) };
+}
+
+/// Number of lines in `text` that end with a newline.
+pub fn lineCount(text: []const u8) usize {
+    return std.mem.count(u8, text, "\n");
+}
+
+/// The first line where `a` and `b` differ, with its 1-based number, or null when they are equal.
+pub const Diff = struct { line: usize, a: []const u8, b: []const u8 };
+
+pub fn firstDiff(a: []const u8, b: []const u8) ?Diff {
+    var ia = std.mem.splitScalar(u8, a, '\n');
+    var ib = std.mem.splitScalar(u8, b, '\n');
+    var n: usize = 0;
+    while (true) {
+        const la = ia.next();
+        const lb = ib.next();
+        if (la == null and lb == null) return null;
+        n += 1;
+        const xa = la orelse "";
+        const xb = lb orelse "";
+        if (!std.mem.eql(u8, xa, xb)) return .{ .line = n, .a = xa, .b = xb };
+    }
+}
+
+/// Require that the lifted run and the native run both exit 0 and agree on every vector, one line
+/// per vector. On a difference, print the first differing line and fail.
+pub fn requireAgree(label: []const u8, lifted: Ran, native: Ran) !void {
+    if (!lifted.exited_ok) {
+        std.debug.print("{s}: the lifted harness did not exit 0\n", .{label});
+        return error.LiftedFailed;
+    }
+    if (!native.exited_ok) {
+        std.debug.print("{s}: the native oracle did not exit 0\n", .{label});
+        return error.NativeFailed;
+    }
+    if (lineCount(native.out) != vectors_per_case) {
+        std.debug.print("{s}: expected {d} result lines, got {d}\n", .{ label, vectors_per_case, lineCount(native.out) });
+        return error.WrongLineCount;
+    }
+    if (firstDiff(lifted.out, native.out)) |d| {
+        std.debug.print("{s}: MISMATCH at vector {d}\n  lifted: {s}\n  native: {s}\n", .{ label, d.line - 1, d.a, d.b });
+        return error.Diverged;
+    }
+}
+
+/// The lifted module for the function at `va` (in the coordinates of `bytes`), seeded at `va`: the
+/// analysis and emission `lift` runs with no config. The caller frees the slice.
+pub fn liftModuleText(gpa: std.mem.Allocator, bytes: []const u8, layout: pe32.Layout, va: u32) ![]u8 {
+    const seeds = [_]u32{va};
+    var built = try inputs.fromLayout(gpa, bytes, layout, .{ .seeds = &seeds });
+    defer built.deinit(gpa);
+    var analysis = try discover.discover(gpa, built.inputs);
+    defer analysis.deinit(gpa);
+    var starts: std.ArrayList(u32) = .empty;
+    defer starts.deinit(gpa);
+    for (analysis.functions) |f| try starts.append(gpa, f.va);
+    const switches = try lift.switchesFrom(gpa, analysis.sites);
+    defer gpa.free(switches);
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    const vas = [_]u32{va};
+    if (!lift.emitModule(gpa, &w, bytes, layout, &vas, starts.items, switches, &lift_err.writer)) {
+        std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+    return gpa.dupe(u8, w.text());
 }
 
 /// The signal that ended the process, or null when it exited on its own.

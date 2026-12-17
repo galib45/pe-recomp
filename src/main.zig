@@ -62,6 +62,7 @@ test {
     _ = @import("lift/cfg.zig");
     _ = @import("lift/emit.zig");
     _ = @import("lift/corpus.zig");
+    _ = @import("lift/game_test.zig");
     _ = @import("pe/pe32.zig");
     _ = @import("pe/imports.zig");
     _ = @import("pe/relocs.zig");
