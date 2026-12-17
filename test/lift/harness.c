@@ -127,6 +127,24 @@ recomp_func_t recomp_lookup(uint32_t va) {
     return NULL;
 }
 
+/* The resolve chain's other names (recomp_types.h:1314-1322, recomp_resolve at 1334-1349). There are
+ * no manual overrides here. recomp_is_import claims the shim range 0x7F000000..0x7FFFFFFF (the range
+ * host_lite.c gives import shims), and the import lookup returns the shim, which writes eax. */
+static int is_import_va(uint32_t va) { return va >= 0x7F000000u && va <= 0x7FFFFFFFu; }
+static int import_claim(uint32_t va) { return is_import_va(va); }
+/* The shim returns the way a 0-argument stdcall ret does: it pops the dummy return address the lifted
+ * caller pushed (RECOMP_ICALL's PUSH32), so esp is back where the caller left it. */
+static void import_stub(void) {
+    g_eax = 0x11223344u;
+    g_esp += 4;
+}
+recomp_func_t recomp_lookup_manual(uint32_t va) {
+    (void)va;
+    return NULL;
+}
+recomp_func_t recomp_lookup_import(uint32_t va) { return is_import_va(va) ? import_stub : NULL; }
+int (*recomp_is_import)(uint32_t) = import_claim;
+
 /* The back-edge counter and yield hook a lifted loop names (recomp_types.h). The hook counts the
  * yields; the runner reads the count from stderr (`yields=`). */
 uint32_t g_backedges;

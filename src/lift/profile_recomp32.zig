@@ -36,6 +36,9 @@ pub const yield_every: u32 = 0x10000;
 ///   @g_backedges (i32)                        recomp_types.h back-edge counter (RECOMP_BACKEDGE)
 ///   @recomp_yield_hook (ptr)                  recomp_types.h yield hook (RECOMP_YIELD_EVERY = 0x10000)
 ///   declare ptr @recomp_lookup(i32)           recomp_types.h: `recomp_func_t recomp_lookup(uint32_t va);`
+///   declare ptr @recomp_lookup_manual(i32)    recomp_types.h:1314 `recomp_func_t recomp_lookup_manual(uint32_t va);`
+///   declare ptr @recomp_lookup_import(i32)    recomp_types.h:1315 `recomp_func_t recomp_lookup_import(uint32_t va);`
+///   @recomp_is_import (ptr)                   recomp_types.h:1322 `RECOMP_WEAK int (*recomp_is_import)(uint32_t va)`
 /// Interop additions, not in recomp_types.h (Phase 4 plan 05): `pe_recomp_unresolved` is needed
 /// because the header's RECOMP_ICALL prints `ICALL: unresolved` and carries on, while recomp32
 /// lowering must stop. The host defines it; Phase 6 confirms the name or picks the host's own.
@@ -53,7 +56,10 @@ pub fn emitPrelude(w: *ir.Writer) !void {
     try w.line("@g_cur_func = external global i32", .{});
     try w.line("@g_backedges = external global i32", .{});
     try w.line("@recomp_yield_hook = external global ptr", .{});
+    try w.line("@recomp_is_import = external global ptr", .{});
+    try w.line("declare ptr @recomp_lookup_manual(i32)", .{});
     try w.line("declare ptr @recomp_lookup(i32)", .{});
+    try w.line("declare ptr @recomp_lookup_import(i32)", .{});
     try w.line("declare void @pe_recomp_unresolved(i32)", .{});
     try w.line("declare void @llvm.trap()", .{});
     try w.line("", .{});
@@ -177,31 +183,78 @@ pub fn emitCall(w: *ir.Writer, own_va: u32, callee_va: u32) !void {
     try emitReturnState(w, own_va);
 }
 
-/// Resolve `target` through `recomp_lookup`. A null answer branches to the unresolved report, and
-/// the code after it continues in label `go<N>`. Returns the temporary that holds the pointer.
-fn emitLookup(w: *ir.Writer, target: ir.Val) !u32 {
-    const fn_t = w.tmp();
-    try w.line("  %t{d} = call ptr @recomp_lookup(i32 {f})", .{ fn_t, target });
-    const nul = w.tmp();
-    try w.line("  %t{d} = icmp eq ptr %t{d}, null", .{ nul, fn_t });
+/// The blocks `emitResolve` leaves for its caller: `unres<unres>` is the miss block, which the caller
+/// writes first, and `go<go>` holds the answer `fn_t` (a pointer the caller calls or jumps to).
+const Resolved = struct { fn_t: u32, unres: u32, go: u32 };
+
+/// Resolve `target` in the order of recomp_resolve (recomp_types.h:1334-1349): the import check first
+/// (`recomp_is_import`, then `recomp_lookup_import` on a true answer), then `recomp_lookup_manual`,
+/// then the dispatch table `recomp_lookup`, then `recomp_lookup_import` as the fallback. A null final
+/// answer branches to the miss block; every other answer joins in `rhit<N>` and branches to `go<N>`.
+/// Each block that branches to the join is labelled, so the phi can name it.
+fn emitResolve(w: *ir.Writer, target: ir.Val) !Resolved {
+    const hook = w.tmp();
+    const has = w.tmp();
+    const b_test = w.tmp();
+    const b_imp = w.tmp();
+    const b_man = w.tmp();
+    const b_dis = w.tmp();
+    const b_fb = w.tmp();
+    const b_hit = w.tmp();
     const unres = w.tmp();
     const go = w.tmp();
+    try w.line("  %t{d} = load ptr, ptr @recomp_is_import, align 8", .{hook});
+    try w.line("  %t{d} = icmp ne ptr %t{d}, null", .{ has, hook });
+    try w.line("  br i1 %t{d}, label %rtest{d}, label %rman{d}", .{ has, b_test, b_man });
+    try w.line("rtest{d}:", .{b_test});
+    const claim = w.tmp();
+    try w.line("  %t{d} = call i32 %t{d}(i32 {f})", .{ claim, hook, target });
+    const is_imp = w.tmp();
+    try w.line("  %t{d} = icmp ne i32 %t{d}, 0", .{ is_imp, claim });
+    try w.line("  br i1 %t{d}, label %rimp{d}, label %rman{d}", .{ is_imp, b_imp, b_man });
+    try w.line("rimp{d}:", .{b_imp});
+    const f_imp = w.tmp();
+    try w.line("  %t{d} = call ptr @recomp_lookup_import(i32 {f})", .{ f_imp, target });
+    try w.line("  br label %rhit{d}", .{b_hit});
+    try w.line("rman{d}:", .{b_man});
+    const f_man = w.tmp();
+    try w.line("  %t{d} = call ptr @recomp_lookup_manual(i32 {f})", .{ f_man, target });
+    const man_nul = w.tmp();
+    try w.line("  %t{d} = icmp eq ptr %t{d}, null", .{ man_nul, f_man });
+    try w.line("  br i1 %t{d}, label %rdis{d}, label %rhit{d}", .{ man_nul, b_dis, b_hit });
+    try w.line("rdis{d}:", .{b_dis});
+    const f_dis = w.tmp();
+    try w.line("  %t{d} = call ptr @recomp_lookup(i32 {f})", .{ f_dis, target });
+    const dis_nul = w.tmp();
+    try w.line("  %t{d} = icmp eq ptr %t{d}, null", .{ dis_nul, f_dis });
+    try w.line("  br i1 %t{d}, label %rfb{d}, label %rhit{d}", .{ dis_nul, b_fb, b_hit });
+    try w.line("rfb{d}:", .{b_fb});
+    const f_fb = w.tmp();
+    try w.line("  %t{d} = call ptr @recomp_lookup_import(i32 {f})", .{ f_fb, target });
+    try w.line("  br label %rhit{d}", .{b_hit});
+    try w.line("rhit{d}:", .{b_hit});
+    const fn_t = w.tmp();
+    try w.line("  %t{d} = phi ptr [ %t{d}, %rimp{d} ], [ %t{d}, %rman{d} ], [ %t{d}, %rdis{d} ], [ %t{d}, %rfb{d} ]", .{
+        fn_t, f_imp, b_imp, f_man, b_man, f_dis, b_dis, f_fb, b_fb,
+    });
+    const nul = w.tmp();
+    try w.line("  %t{d} = icmp eq ptr %t{d}, null", .{ nul, fn_t });
     try w.line("  br i1 %t{d}, label %unres{d}, label %go{d}", .{ nul, unres, go });
-    try w.line("unres{d}:", .{unres});
-    try emitUnresolved(w, target);
-    try w.line("go{d}:", .{go});
-    return fn_t;
+    return .{ .fn_t = fn_t, .unres = unres, .go = go };
 }
 
 /// An indirect `call` through a register or memory operand (RECOMP_ICALL): resolve the target
 /// first (the operand is read before esp moves), then push, publish, call through the pointer and
 /// pick up the callee's state.
 pub fn emitIndirectCall(w: *ir.Writer, own_va: u32, target: ir.Val) !void {
-    const fn_t = try emitLookup(w, target);
+    const r = try emitResolve(w, target);
+    try w.line("unres{d}:", .{r.unres});
+    try emitUnresolved(w, target);
+    try w.line("go{d}:", .{r.go});
     try emitPushRetAddr(w);
     try emitStoreRegs(w);
     try flags.emitPublish(w);
-    try w.line("  call void %t{d}()", .{fn_t});
+    try w.line("  call void %t{d}()", .{r.fn_t});
     try emitReturnState(w, own_va);
 }
 
@@ -210,8 +263,11 @@ pub fn emitIndirectCall(w: *ir.Writer, own_va: u32, target: ir.Val) !void {
 pub fn emitIndirectTail(w: *ir.Writer, target: ir.Val) !void {
     try emitStoreRegs(w);
     try flags.emitPublish(w);
-    const fn_t = try emitLookup(w, target);
-    try w.line("  musttail call void %t{d}()", .{fn_t});
+    const r = try emitResolve(w, target);
+    try w.line("unres{d}:", .{r.unres});
+    try emitUnresolved(w, target);
+    try w.line("go{d}:", .{r.go});
+    try w.line("  musttail call void %t{d}()", .{r.fn_t});
     try w.line("  ret void", .{});
 }
 
@@ -324,4 +380,22 @@ test "switch: one case per target, the default is the unresolved report" {
     const t = w.text();
     try testing.expect(std.mem.indexOf(u8, t, "switch i32 %t3, label %unres0 [\n    i32 4198416, label %b_00401010\n    i32 4198432, label %b_00401020\n  ]\n") != null);
     try testing.expect(std.mem.indexOf(u8, t, "call void @pe_recomp_unresolved(i32 %t3)\n  unreachable\n") != null);
+}
+
+test "resolve: the import check comes first, then manual, dispatch and the import fallback" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    _ = try emitResolve(&w, .{ .tmp = 3 });
+    const t = w.text();
+    const imp_check = std.mem.indexOf(u8, t, "load ptr, ptr @recomp_is_import") orelse return error.TestUnexpectedResult;
+    const claim = std.mem.indexOf(u8, t, "call i32 %t") orelse return error.TestUnexpectedResult;
+    const import_first = std.mem.indexOf(u8, t, "call ptr @recomp_lookup_import") orelse return error.TestUnexpectedResult;
+    const manual = std.mem.indexOf(u8, t, "call ptr @recomp_lookup_manual") orelse return error.TestUnexpectedResult;
+    const dispatch = std.mem.indexOf(u8, t, "call ptr @recomp_lookup(") orelse return error.TestUnexpectedResult;
+    const fallback = std.mem.lastIndexOf(u8, t, "call ptr @recomp_lookup_import") orelse return error.TestUnexpectedResult;
+    try testing.expect(imp_check < claim and claim < import_first and import_first < manual);
+    try testing.expect(manual < dispatch and dispatch < fallback);
+    // The four answers join in one phi, and a null final answer branches to the miss block.
+    try testing.expect(std.mem.indexOf(u8, t, "phi ptr [ %t") != null);
+    try testing.expect(std.mem.indexOf(u8, t, ", label %unres") != null);
 }

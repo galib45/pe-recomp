@@ -142,19 +142,21 @@ recomp_func_t recomp_lookup(uint32_t va) {
     return NULL;
 }
 
-/* The resolve chain's other answers (recomp_types.h recomp_resolve): no manual overrides and no
- * imports in this host, so every lookup that is not in the dispatch table is NULL. */
+/* The resolve chain's other names (recomp_types.h:1314-1322, recomp_resolve at 1334-1349), the same
+ * as harness.c: no manual overrides, and the shim range 0x7F000000..0x7FFFFFFF is imported. */
+static int is_import_va(uint32_t va) { return va >= 0x7F000000u && va <= 0x7FFFFFFFu; }
+static int import_claim(uint32_t va) { return is_import_va(va); }
+/* Pops the dummy return address like a 0-argument stdcall ret (see harness.c). */
+static void import_stub(void) {
+    g_eax = 0x11223344u;
+    g_esp += 4;
+}
 recomp_func_t recomp_lookup_manual(uint32_t va) {
     (void)va;
     return NULL;
 }
-
-recomp_func_t recomp_lookup_import(uint32_t va) {
-    (void)va;
-    return NULL;
-}
-
-int (*recomp_is_import)(uint32_t) = NULL;
+recomp_func_t recomp_lookup_import(uint32_t va) { return is_import_va(va) ? import_stub : NULL; }
+int (*recomp_is_import)(uint32_t) = import_claim;
 
 /* The yield hook a lifted loop names (recomp_types.h). The hook counts the yields; the runner
  * reads the count from stderr. */

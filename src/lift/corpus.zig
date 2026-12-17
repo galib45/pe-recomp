@@ -626,6 +626,19 @@ fn runWithFiles(
     stdout_name: []const u8,
     stderr_name: []const u8,
 ) !std.process.Child.Term {
+    return runWithFilesEnv(io, dir, argv, stdin_name, stdout_name, stderr_name, null);
+}
+
+/// As `runWithFiles`, with the child's environment replaced by `env` when it is not null.
+fn runWithFilesEnv(
+    io: std.Io,
+    dir: std.Io.Dir,
+    argv: []const []const u8,
+    stdin_name: ?[]const u8,
+    stdout_name: []const u8,
+    stderr_name: []const u8,
+    env: ?*const std.process.Environ.Map,
+) !std.process.Child.Term {
     const in_f: ?std.Io.File = if (stdin_name) |n| try dir.openFile(io, n, .{}) else null;
     defer if (in_f) |f| f.close(io);
     const out_f = try dir.createFile(io, stdout_name, .{});
@@ -638,6 +651,7 @@ fn runWithFiles(
         .stdin = stdin_io,
         .stdout = .{ .file = out_f },
         .stderr = .{ .file = err_f },
+        .environ_map = env,
     });
     return child.wait(io);
 }
@@ -1772,7 +1786,10 @@ const expected_externs = [_][]const u8{
     "@g_cur_func = external global i32",
     "@g_backedges = external global i32",
     "@recomp_yield_hook = external global ptr",
+    "@recomp_is_import = external global ptr",
+    "declare ptr @recomp_lookup_manual(i32)",
     "declare ptr @recomp_lookup(i32)",
+    "declare ptr @recomp_lookup_import(i32)",
     "declare void @pe_recomp_unresolved(i32)",
 };
 
@@ -2018,4 +2035,122 @@ test "whole: fixture output links and agrees with the native oracle" {
     defer lifted.deinit(gpa);
     try requireAgree("whole: entry 0x00401010", lifted, native);
     std.debug.print("lift corpus: whole-program fixture links; entry agrees with the native oracle on {d} vectors\n", .{vectors_per_case});
+}
+
+// ---- Interop fixtures (plan 06-02): one function run through test/lift/harness.c ----
+// The native CPU cannot run these: an import VA (0x7F......) is not mapped, and a miss calls a data
+// address. Each test states its expected result instead of comparing with the oracle.
+
+const interop_entry_va: u32 = 0x00401000;
+
+/// PE32 image with one function at the entry VA: `code` at its start (at most 0x20 bytes), int3 after.
+/// The caller frees the result.
+fn buildInteropFixture(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
+    std.debug.assert(code.len <= 0x20);
+    var text: [0x20]u8 = @splat(0xCC);
+    @memcpy(text[0..code.len], code);
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{.{
+            .name = ".text",
+            .virtual_size = text.len,
+            .virtual_address = 0x1000,
+            .size_of_raw_data = text.len,
+            .pointer_to_raw_data = 0x400,
+            .characteristics = 0x60000020,
+        }},
+        .file_len = 0x400 + text.len,
+        .image_base = image_base,
+        .entry_rva = 0x1000,
+    });
+    @memcpy(bytes[0x400 .. 0x400 + text.len], &text);
+    return bytes;
+}
+
+/// One harness run: its stdout (the caller frees it) and its exit status.
+const InteropRun = struct { stdout: []u8, code: u8 };
+
+/// Lift the function at the entry VA alone, compile it with harness.c and the dispatch, and run it on
+/// one vector (every register zero, eflags 0x202). `continue_mode` sets PE_RECOMP_HARNESS_CONTINUE for
+/// the run. The child's environment is replaced, so the variable is set only when asked for.
+fn runInterop(gpa: std.mem.Allocator, io: std.Io, image: []const u8, continue_mode: bool) !InteropRun {
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+    const vas = [_]u32{interop_entry_va};
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &.{}, &lift_err.writer)) {
+        std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "module.ll", .data = w.text() });
+    var disp = std.Io.Writer.Allocating.init(gpa);
+    defer disp.deinit();
+    try writeDispatch(&disp.writer, &vas);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dispatch.c", .data = disp.written() });
+    var vec_buf: [64]u8 = undefined;
+    const vec = try std.fmt.bufPrint(&vec_buf, "{x} {x} 202 0 0 0 0 0 0 0\n", .{ interop_entry_va, mask_arith });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vectors.txt", .data = vec });
+
+    const ll = try joinPath(gpa, dir_path, "module.ll");
+    defer gpa.free(ll);
+    const module_o = try joinPath(gpa, dir_path, "module.o");
+    defer gpa.free(module_o);
+    const dispatch_c = try joinPath(gpa, dir_path, "dispatch.c");
+    defer gpa.free(dispatch_c);
+    const harness_bin = try joinPath(gpa, dir_path, "harness");
+    defer gpa.free(harness_bin);
+    const image_path = try joinPath(gpa, dir_path, "image.exe");
+    defer gpa.free(image_path);
+    const cc_module = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll, "-o", module_o };
+    try runChecked(gpa, io, &cc_module);
+    const cc_harness = [_][]const u8{
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
+        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+    };
+    try runChecked(gpa, io, &cc_harness);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    if (continue_mode) try env.put("PE_RECOMP_HARNESS_CONTINUE", "1");
+    const argv = [_][]const u8{ harness_bin, image_path };
+    const term = try runWithFilesEnv(io, tmp.dir, &argv, "vectors.txt", "run.out", "run.err", &env);
+    const out = try tmp.dir.readFileAlloc(io, "run.out", gpa, .unlimited);
+    errdefer gpa.free(out);
+    const code: u8 = switch (term) {
+        .exited => |c| c,
+        else => return error.UnexpectedTermination,
+    };
+    return .{ .stdout = out, .code = code };
+}
+
+test "interop: an import call reaches its host shim through the resolve chain" {
+    const gpa = testing.allocator;
+    // mov eax, 0x7F000010; call eax; ret. The VA is an import shim: recomp_is_import claims it, and
+    // the import lookup answers, so the call never reaches pe_recomp_unresolved.
+    const code = [_]u8{ 0xB8, 0x10, 0x00, 0x00, 0x7F, 0xFF, 0xD0, 0xC3 };
+    const image = try buildInteropFixture(gpa, &code);
+    defer gpa.free(image);
+    const run = try runInterop(gpa, testing.io, image, false);
+    defer gpa.free(run.stdout);
+
+    try testing.expectEqual(@as(u8, 0), run.code);
+    try testing.expect(std.mem.indexOf(u8, run.stdout, "unresolved") == null);
+    // The shim writes eax = 0x11223344 and pops the dummy return address, so the result line
+    // carries that eax and an esp delta of zero.
+    var want: [16]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(&want, "{d} ", .{@as(u32, 0x11223344)});
+    try testing.expect(std.mem.startsWith(u8, run.stdout, prefix));
+    const line_end = std.mem.indexOfScalar(u8, run.stdout, '\n') orelse return error.MalformedResult;
+    try testing.expectEqual(@as(?i64, 0), espDelta(run.stdout[0..line_end]));
+    std.debug.print("lift corpus: import call 0x7F000010 reached its shim: eax=0x11223344, esp delta 0\n", .{});
 }
