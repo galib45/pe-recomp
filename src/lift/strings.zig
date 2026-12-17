@@ -229,9 +229,8 @@ test "a rep movs lowers to a loop with a zero-count test, the element and a DF s
     try testing.expect(std.mem.indexOf(u8, t, "icmp eq i32") != null);
     try testing.expect(std.mem.indexOf(u8, t, "select i1") != null);
     try testing.expect(std.mem.indexOf(u8, t, "srep_done_00401005:\n") != null);
-    // Element by element: no bulk copy and no poison keyword.
-    try testing.expect(std.mem.indexOf(u8, t, "memcpy") == null);
-    try testing.expect(std.mem.indexOf(u8, t, "memmove") == null);
+    // Element by element: no LLVM bulk-copy intrinsic and no poison keyword.
+    try testing.expect(std.mem.indexOf(u8, t, "@llvm.mem") == null);
     try testing.expect(std.mem.indexOf(u8, t, "nsw") == null);
 }
 
