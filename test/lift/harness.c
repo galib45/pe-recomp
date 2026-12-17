@@ -152,11 +152,14 @@ static unsigned long long yield_count;
 static void yield_hook(void) { yield_count++; }
 void (*recomp_yield_hook)(void) = yield_hook;
 
-/* An indirect transfer whose target is not a dispatch entry (plan 05): the run stops here with
- * status 3 and the VA on stdout, rather than jumping anywhere. */
+/* An indirect transfer whose target no lookup answers (plan 05). The VA is logged on stdout. By default
+ * the run stops with status 3, as Phase 4 did. With PE_RECOMP_HARNESS_CONTINUE set and non-empty the
+ * report returns, and the lifted code goes on with eax zero (recomp_types.h:1490-1493). */
 void pe_recomp_unresolved(uint32_t va) {
     printf("unresolved 0x%08X\n", va);
     fflush(stdout);
+    const char *cont = getenv("PE_RECOMP_HARNESS_CONTINUE");
+    if (cont && *cont) return;
     exit(3);
 }
 

@@ -39,9 +39,10 @@ pub const yield_every: u32 = 0x10000;
 ///   declare ptr @recomp_lookup_manual(i32)    recomp_types.h:1314 `recomp_func_t recomp_lookup_manual(uint32_t va);`
 ///   declare ptr @recomp_lookup_import(i32)    recomp_types.h:1315 `recomp_func_t recomp_lookup_import(uint32_t va);`
 ///   @recomp_is_import (ptr)                   recomp_types.h:1322 `RECOMP_WEAK int (*recomp_is_import)(uint32_t va)`
-/// Interop additions, not in recomp_types.h (Phase 4 plan 05): `pe_recomp_unresolved` is needed
-/// because the header's RECOMP_ICALL prints `ICALL: unresolved` and carries on, while recomp32
-/// lowering must stop. The host defines it; Phase 6 confirms the name or picks the host's own.
+/// Interop addition, not in recomp_types.h (Phase 4 plan 05, Phase 6 plan 02): `pe_recomp_unresolved`
+/// reports an indirect target that no lookup answers. The header's RECOMP_ICALL logs `ICALL: unresolved`
+/// and continues with eax = 0 (recomp_types.h:1490-1493); the lifted code does the same, so the report
+/// returns and the IR goes on after it. The host decides whether the report returns (harness.c).
 /// `declare void @llvm.trap()` (flag kind guard) is an LLVM intrinsic, not a host name.
 pub fn emitPrelude(w: *ir.Writer) !void {
     try w.line("; recomp32 profile: guest registers and host state are externals", .{});
@@ -244,37 +245,49 @@ fn emitResolve(w: *ir.Writer, target: ir.Val) !Resolved {
 }
 
 /// An indirect `call` through a register or memory operand (RECOMP_ICALL): resolve the target
-/// first (the operand is read before esp moves), then push, publish, call through the pointer and
-/// pick up the callee's state.
+/// first (the operand is read before esp moves). A miss logs the target and goes on as the header
+/// does (recomp_types.h:1486-1494): nothing is pushed, nothing is called, eax is zero, and the
+/// registers and flags stay as they are. A hit pushes, publishes, calls through the pointer and
+/// picks up the callee's state. Both paths join at `cont<N>`. The miss does not reload: a reload
+/// would bring the stale globals back into the registers the miss left alone.
 pub fn emitIndirectCall(w: *ir.Writer, own_va: u32, target: ir.Val) !void {
     const r = try emitResolve(w, target);
+    const cont = w.tmp();
     try w.line("unres{d}:", .{r.unres});
     try emitUnresolved(w, target);
+    try w.line("  store i32 0, ptr %r_eax, align 4", .{});
+    try w.line("  store i32 0, ptr @g_eax, align 4", .{});
+    try w.line("  br label %cont{d}", .{cont});
     try w.line("go{d}:", .{r.go});
     try emitPushRetAddr(w);
     try emitStoreRegs(w);
     try flags.emitPublish(w);
     try w.line("  call void %t{d}()", .{r.fn_t});
     try emitReturnState(w, own_va);
+    try w.line("  br label %cont{d}", .{cont});
+    try w.line("cont{d}:", .{cont});
 }
 
 /// An indirect `jmp` that is not a table switch: publish, resolve, then `musttail` through the
-/// pointer and `ret void`. Same contract as a direct tail (`emitTail`).
+/// pointer and `ret void`. Same contract as a direct tail (`emitTail`). A miss has no callee to
+/// enter: the report returns and the function returns, with the state it already published.
 pub fn emitIndirectTail(w: *ir.Writer, target: ir.Val) !void {
     try emitStoreRegs(w);
     try flags.emitPublish(w);
     const r = try emitResolve(w, target);
     try w.line("unres{d}:", .{r.unres});
     try emitUnresolved(w, target);
+    try w.line("  ret void", .{});
     try w.line("go{d}:", .{r.go});
     try w.line("  musttail call void %t{d}()", .{r.fn_t});
     try w.line("  ret void", .{});
 }
 
-/// The unresolved report: `pe_recomp_unresolved(target)` never returns (the host exits).
+/// The unresolved report: `pe_recomp_unresolved(target)`. The host logs the target and returns (the
+/// header's RECOMP_ICALL goes on the same way), so each caller writes its own continuation after it.
+/// Whether the host exits instead is the host's choice (test/lift/harness.c).
 pub fn emitUnresolved(w: *ir.Writer, target: ir.Val) !void {
     try w.line("  call void @pe_recomp_unresolved(i32 {f})", .{target});
-    try w.line("  unreachable", .{});
 }
 
 /// A table-form `jmp [table + idx*4]` (plan 05): switch over the table's in-function entries and
@@ -288,8 +301,13 @@ pub fn emitSwitch(w: *ir.Writer, target: ir.Val, targets: []const u32) !void {
         try w.line("    i32 {d}, label %b_{s}", .{ @as(i32, @bitCast(t)), ir.va8(&buf, t) });
     }
     try w.line("  ]", .{});
+    // The default is a transfer out of the function, so it publishes like an exit (the switch has no
+    // publication of its own), then reports and returns.
     try w.line("unres{d}:", .{unres});
+    try emitStoreRegs(w);
+    try flags.emitPublish(w);
     try emitUnresolved(w, target);
+    try w.line("  ret void", .{});
 }
 
 /// A backward branch (recomp_types.h RECOMP_BACKEDGE): count it, and on every RECOMP_YIELD_EVERY-th
@@ -379,7 +397,36 @@ test "switch: one case per target, the default is the unresolved report" {
     try emitSwitch(&w, .{ .tmp = 3 }, &.{ 0x00401010, 0x00401020 });
     const t = w.text();
     try testing.expect(std.mem.indexOf(u8, t, "switch i32 %t3, label %unres0 [\n    i32 4198416, label %b_00401010\n    i32 4198432, label %b_00401020\n  ]\n") != null);
-    try testing.expect(std.mem.indexOf(u8, t, "call void @pe_recomp_unresolved(i32 %t3)\n  unreachable\n") != null);
+    // The default publishes (the last store of the publication is the carry flag), reports, and returns.
+    try testing.expect(std.mem.indexOf(u8, t, "@g_flag_cf, align 4\n  call void @pe_recomp_unresolved(i32 %t3)\n  ret void\n") != null);
+}
+
+test "indirect call: a miss logs the target, zeroes eax, pushes nothing and joins without a reload" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    try emitIndirectCall(&w, 0x00401000, .{ .tmp = 5 });
+    const t = w.text();
+    // The miss block: the report, eax zero in the local and the global, then the join.
+    try testing.expect(std.mem.indexOf(u8, t, "call void @pe_recomp_unresolved(i32 %t5)\n  store i32 0, ptr %r_eax, align 4\n  store i32 0, ptr @g_eax, align 4\n  br label %cont") != null);
+    // The hit block comes after the miss block, and holds the push and the call.
+    const report = std.mem.indexOf(u8, t, "@pe_recomp_unresolved") orelse return error.TestUnexpectedResult;
+    const go = std.mem.indexOf(u8, t, "\ngo") orelse return error.TestUnexpectedResult;
+    const push = std.mem.indexOf(u8, t, "store i32 -559087616, ptr %t") orelse return error.TestUnexpectedResult;
+    const call = std.mem.indexOf(u8, t, "  call void %t") orelse return error.TestUnexpectedResult;
+    try testing.expect(report < go and go < push and push < call);
+    try testing.expect(std.mem.indexOf(u8, t, "\ncont") != null);
+}
+
+test "indirect tail: publishes before the lookup, and a miss reports then returns" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    try emitIndirectTail(&w, .{ .tmp = 5 });
+    const t = w.text();
+    const publish = std.mem.indexOf(u8, t, "@g_flag_cf, align 4\n") orelse return error.TestUnexpectedResult;
+    const lookup = std.mem.indexOf(u8, t, "call i32 %t") orelse return error.TestUnexpectedResult;
+    try testing.expect(publish < lookup);
+    try testing.expect(std.mem.indexOf(u8, t, "call void @pe_recomp_unresolved(i32 %t5)\n  ret void\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "  musttail call void %t") != null);
 }
 
 test "resolve: the import check comes first, then manual, dispatch and the import fallback" {

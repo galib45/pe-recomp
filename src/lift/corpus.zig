@@ -1028,8 +1028,11 @@ test "lifted corpus output has no poison-generating keyword, and every ret publi
     const publishes = std.mem.count(u8, text, "store i32 8, ptr @g_flag_k, align 4\n");
     const direct_calls = std.mem.count(u8, text, "\n  call void @sub_");
     const indirect_calls = std.mem.count(u8, text, "\n  call void %t") - std.mem.count(u8, text, "\nyc");
+    // An indirect tail publishes once and returns twice: its musttail and its miss (plan 06-02). The
+    // miss return needs no publication of its own, so it is one ret more than the publishes account for.
+    const indirect_tails = std.mem.count(u8, text, "  musttail call void %t");
     try testing.expect(rets >= vas.len);
-    try testing.expectEqual(rets + direct_calls + indirect_calls, publishes);
+    try testing.expectEqual(rets + direct_calls + indirect_calls, publishes + indirect_tails);
 }
 
 /// The status flags, in the order the corpus masks use them (EFLAGS bit positions).
@@ -2066,8 +2069,8 @@ fn buildInteropFixture(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
     return bytes;
 }
 
-/// One harness run: its stdout (the caller frees it) and its exit status.
-const InteropRun = struct { stdout: []u8, code: u8 };
+/// One harness run: its stdout, the lifted module text, and its exit status. The caller frees both.
+const InteropRun = struct { stdout: []u8, ll: []u8, code: u8 };
 
 /// Lift the function at the entry VA alone, compile it with harness.c and the dispatch, and run it on
 /// one vector (every register zero, eflags 0x202). `continue_mode` sets PE_RECOMP_HARNESS_CONTINUE for
@@ -2126,11 +2129,54 @@ fn runInterop(gpa: std.mem.Allocator, io: std.Io, image: []const u8, continue_mo
     const term = try runWithFilesEnv(io, tmp.dir, &argv, "vectors.txt", "run.out", "run.err", &env);
     const out = try tmp.dir.readFileAlloc(io, "run.out", gpa, .unlimited);
     errdefer gpa.free(out);
+    const ll_text = try gpa.dupe(u8, w.text());
+    errdefer gpa.free(ll_text);
     const code: u8 = switch (term) {
         .exited => |c| c,
         else => return error.UnexpectedTermination,
     };
-    return .{ .stdout = out, .code = code };
+    return .{ .stdout = out, .ll = ll_text, .code = code };
+}
+
+test "interop: an unresolved indirect call logs its target and continues with eax zero" {
+    const gpa = testing.allocator;
+    // mov eax, 0x00402010; call eax; add eax, 5; ret. 0x00402010 is data: no dispatch entry and no
+    // import, so the call misses. After the miss eax is zero, so the add leaves 5.
+    const code = [_]u8{ 0xB8, 0x10, 0x20, 0x40, 0x00, 0xFF, 0xD0, 0x83, 0xC0, 0x05, 0xC3 };
+    const image = try buildInteropFixture(gpa, &code);
+    defer gpa.free(image);
+
+    // Stop mode (the default): the report logs the target and exits with status 3, as in Phase 4.
+    const stop = try runInterop(gpa, testing.io, image, false);
+    defer gpa.free(stop.stdout);
+    defer gpa.free(stop.ll);
+    try testing.expectEqual(@as(u8, 3), stop.code);
+    try testing.expectEqualStrings("unresolved 0x00402010\n", stop.stdout);
+
+    // Continue mode: the report returns, the call's continuation runs, and the add lands on zero.
+    const cont = try runInterop(gpa, testing.io, image, true);
+    defer gpa.free(cont.stdout);
+    defer gpa.free(cont.ll);
+    try testing.expectEqual(@as(u8, 0), cont.code);
+    const head = "unresolved 0x00402010\n";
+    try testing.expect(std.mem.startsWith(u8, cont.stdout, head));
+    const rest = cont.stdout[head.len..];
+    try testing.expect(std.mem.startsWith(u8, rest, "5 "));
+    const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse return error.MalformedResult;
+    try testing.expectEqual(@as(?i64, 0), espDelta(rest[0..line_end]));
+    // The instruction after each report is the continuation, not a terminator. (The entry's kind guard
+    // ends in a terminator of its own, so the whole module is not searched.)
+    var at: usize = 0;
+    var reports: usize = 0;
+    while (std.mem.indexOfPos(u8, cont.ll, at, "call void @pe_recomp_unresolved")) |p| {
+        reports += 1;
+        const nl = std.mem.indexOfScalar(u8, cont.ll[p..], '\n') orelse return error.MalformedResult;
+        const next = cont.ll[p + nl + 1 ..];
+        try testing.expect(!std.mem.startsWith(u8, next, "  unreachable"));
+        at = p + 1;
+    }
+    try testing.expectEqual(@as(usize, 1), reports);
+    std.debug.print("lift corpus: unresolved call 0x00402010 logged; continue mode left eax=5 after the add\n", .{});
 }
 
 test "interop: an import call reaches its host shim through the resolve chain" {
@@ -2142,6 +2188,7 @@ test "interop: an import call reaches its host shim through the resolve chain" {
     defer gpa.free(image);
     const run = try runInterop(gpa, testing.io, image, false);
     defer gpa.free(run.stdout);
+    defer gpa.free(run.ll);
 
     try testing.expectEqual(@as(u8, 0), run.code);
     try testing.expect(std.mem.indexOf(u8, run.stdout, "unresolved") == null);
