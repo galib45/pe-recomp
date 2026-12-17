@@ -405,6 +405,7 @@ fn writeLoc(ctx: *Ctx, loc: Loc, width: u8, v: Val) Error!void {
 /// ret pops the return address and, for `ret imm16`, the immediate too: esp = esp + 4 + imm16
 /// (plain adds, no wrap flags; the immediate is unsigned, so it is masked to 16 bits).
 fn lowerRet(ctx: *Ctx) Error!Step {
+    if (ctx.opsize16) return ctx.refuse("16-bit ret is not supported yet");
     const extra = try retImmediate(ctx.insn);
     const old = try loadGpr(ctx.w, esp_index);
     const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 + extra });
