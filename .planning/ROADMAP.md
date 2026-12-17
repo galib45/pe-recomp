@@ -13,7 +13,7 @@ pe-recomp is a toolkit that turns a user-supplied, already-extracted 32-bit Wind
 - [x] **Phase 1: Toolkit skeleton and game input** - One command builds the toolkit and loads a user's extracted game folder and config
 - [x] **Phase 2: PE parsing and instruction decoding** - User inspects a game's PE structure and sees its 32-bit x86 instructions decoded
 - [x] **Phase 3: Function discovery and indirect sites** - User sees every function found and every indirect site resolved or reported
-- [ ] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, through an output ABI profile (first: pcrecomp's recomp32 host interface)
+- [x] **Phase 4: Integer, flag and control-flow lifting** - User lifts a leaf function to `.ll` and runs it natively, through an output ABI profile (first: pcrecomp's recomp32 host interface)
 - [ ] **Phase 5: x87 floating-point lifting** - x87 instructions lift and follow a written precision policy
 - [ ] **Phase 6: Whole-program lift into a pcrecomp-style host (thotd-recomp integration)** - thotd-recomp builds and runs on pe-recomp's output; generic fixes go into pe-recomp, game-specific ones stay outside
 - [ ] **Phase 7: Per-function oracle** - User checks any lifted function against the original code under Unicorn
@@ -93,16 +93,16 @@ Decision recorded in this phase: self-modifying-code policy (unsupported unless 
   3. The build rebases the image by applying each `.reloc` HIGHLOW fixup to the bytes and records the linked ImageBase in the manifest; the same leaf function gives the same output when lifted and run at the chosen base and at a second base (shifted-base test), so a missed fixup shows up as a diff
   4. A grep test over the lifted output finds no `nsw` or `nuw` flags on guest arithmetic, and the test passes in the repo's test run
   5. The IR is emitted through an output ABI profile. The first profile is pcrecomp's recomp32 host interface (`void sub_XXXXXXXX(void)`, global registers `g_eax`..`g_ebp`, guest addresses as `va + g_mem_base`), used at the image's own base, so lifted functions link into an existing pcrecomp-style host such as thotd-recomp's
-**Plans**: 1/9 plans executed
+**Plans**: 9/9 plans executed
 - [x] 04-01-PLAN.md — tracer: one leaf lifted end to end, native oracle harness
-- [ ] 04-02-PLAN.md — build-time rebase (RT-01), `[image] base`, manifest
-- [ ] 04-03-PLAN.md — eager flag model, ALU, moves, stack, lea, xchg, setcc
-- [ ] 04-04-PLAN.md — per-function CFG, jumps, tail calls, ret, loop family
-- [ ] 04-05-PLAN.md — calls, indirect transfers, table switch, back-edge yield
-- [ ] 04-06-PLAN.md — shifts, rotates, mul/div with trap, flag and frame operations
-- [ ] 04-07-PLAN.md — decoder export, string operations, refusal table
-- [ ] 04-08-PLAN.md — determinism, thotd leaf functions, shifted-base with negative control
-- [ ] 04-09-PLAN.md — interop check, flag-cost measurement, close-out
+- [x] 04-02-PLAN.md — build-time rebase (RT-01), `[image] base`, manifest
+- [x] 04-03-PLAN.md — eager flag model, ALU, moves, stack, lea, xchg, setcc
+- [x] 04-04-PLAN.md — per-function CFG, jumps, tail calls, ret, loop family
+- [x] 04-05-PLAN.md — calls, indirect transfers, table switch, back-edge yield
+- [x] 04-06-PLAN.md — shifts, rotates, mul/div with trap, flag and frame operations
+- [x] 04-07-PLAN.md — decoder export, string operations, refusal table
+- [x] 04-08-PLAN.md — determinism, thotd leaf functions, shifted-base with negative control
+- [x] 04-09-PLAN.md — interop check, flag-cost measurement, close-out
 **UI hint**: no
 
 Spike (first plan task): `zig cc -c -O2` on real lifter output (not only a trivial `.ll`), with the final flags.
@@ -232,7 +232,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | 1. Toolkit skeleton and game input | 4/4 | Complete | 2026-12-15 |
 | 2. PE parsing and instruction decoding | 6/6 | Complete | 2026-12-16 |
 | 3. Function discovery and indirect sites | 6/6 | Complete | 2026-12-16 |
-| 4. Integer, flag and control-flow lifting | 1/9 | In Progress | - |
+| 4. Integer, flag and control-flow lifting | 9/9 | Complete | 2026-12-17 |
 | 5. x87 floating-point lifting | 0/TBD | Not started | - |
 | 6. Whole-program lift into a pcrecomp-style host (thotd-recomp integration) | 0/TBD | Not started | - |
 | 7. Per-function oracle | 0/TBD | Not started | - |

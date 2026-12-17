@@ -3,18 +3,18 @@ gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
 current_plan: 9
-status: executing
-stopped_at: Completed 04-08-PLAN.md
-last_updated: "2026-12-17T18:30:00.000Z"
+status: complete
+stopped_at: Completed 04-09-PLAN.md (Phase 4 complete)
+last_updated: "2026-12-17T15:30:00.000Z"
 last_activity: 2026-12-17
-last_activity_desc: Completed 04-08 — determinism and poison-keyword lint over the corpus and CLI output; thotd 0x00426E68 and 0x0047694C match the native CPU at the linked base; shifted-base property at 0x10000000 and 0x20000000 with a negative control, synthetic and thotd; gated suite 364/365 (1 skipped, env-gated)
-state_head: acd7fb6
+last_activity_desc: Completed 04-09 (phase close-out) — recomp32 extern set and header compile check against thotd recomp_types.h; flag cost measured on two thotd loops (no loop flag work; eager flags stay); full suite green with and without the game file (gated 366/367, ungated 356/367, env-gated skips named)
+state_head: 95dcf74
 progress:
   total_phases: 11
-  completed_phases: 3
+  completed_phases: 4
   total_plans: 26
-  completed_plans: 23
-  percent: 88
+  completed_plans: 24
+  percent: 92
 ---
 
 # Project State
@@ -24,17 +24,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working native Linux binary, with the lifter proven correct per function and each build's gaps reported.
-**Current focus:** Phase 4 - Integer, flag and control-flow lifting (Phase 3 complete)
+**Current focus:** Phase 5 - x87 floating-point lifting (Phase 4 complete)
 
 ## Current Position
 
-Phase: 4 (Integer, flag and control-flow lifting) — EXECUTING
+Phase: 4 (Integer, flag and control-flow lifting) — COMPLETE
 Current Plan: 9
 Total Plans in Phase: 9
-Status: Ready to execute (plan 04-09)
-Last activity: 2026-12-17 - Completed 04-08: determinism and lint over the corpus and CLI output; thotd 0x00426E68 and 0x0047694C against the native CPU at the linked base; shifted-base property at 0x10000000 and 0x20000000 with negative controls
+Status: Phase 4 complete (9 of 9 plans)
+Last activity: 2026-12-17 - Completed 04-09 (phase close-out): recomp32 extern set checked against thotd's recomp_types.h by a string test and a compile; flag cost measured on two thotd loops, eager flags stay; full suite green with and without the game file
 
-Progress: [█████████░] 88%
+Progress: [█████████░] 92%
 
 ## Performance Metrics
 
@@ -69,6 +69,7 @@ Progress: [█████████░] 88%
 | Phase 4 P06 | unknown | 3 tasks | 7 files |
 | Phase 4 P07 | unknown | 3 tasks | 10 files |
 | Phase 4 P08 | unknown | 3 tasks | 3 files |
+| Phase 4 P09 | unknown | 3 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -122,6 +123,14 @@ Progress: [█████████░] 88%
 - [Phase 4 P06]: A flag case whose instruction takes flags from the stack address (sub esp) cannot be compared across the harness and native stacks; the frame uses lea
 - [Phase 4 P08]: The corpus fixture's absolute operands are HIGHLOW sites; delta-0 runs are unchanged. A shifted-base negative control (skipped fixup) makes the lifted read unmapped: SEGV at both bases, synthetic and thotd
 - [Phase 4 P08]: thotd flag masks are derived from Zydis, not typed: 0x00426E68 compares 0x0C5, 0x0047694C compares 0x001 (CF only, the rule is the intersection over all writers in the function)
+- [Phase 4 P09]: recomp32 is the only Phase 4 output profile, and the base is a per-build option (`--base`, `[image] base`, default 0x10000000); thotd integration sets 0x00400000 (OD-1)
+- [Phase 4 P09]: The calling-convention verdict moved to Phase 9, because the recomp32 profile passes every register through globals and needs no convention to be chosen (OD-3)
+- [Phase 4 P09]: The RT-01 product-level reservability check is deferred to Phase 11 (pert); the Phase 4 check is the harness check (OD-4)
+- [Phase 4 P09]: The flag model is eager per-flag i1, kept. Measured on thotd loops 0x0044343C (loop_flag_insns=0, exit_flag_stores=4, exit_popcnt=0) and 0x00425828 (same counts) after zig cc -O2: no flag work survives in a loop body, so the lazy-flag alternative is not needed now
+- [Phase 4 P09]: The native i386 oracle runs on this kernel (7.3.9-1-cachyos); `oracle32 --selftest` exits 0 (stc sets CF, clc clears it) and the corpus runs it under SECCOMP_MODE_STRICT
+- [Phase 4 P09]: lift accepts FK_EFLAGS (flag kind 8) only; other entry kinds trap (llvm.trap). Phase 6 must add the other kinds before a thotd function that enters with another kind can lift
+- [Phase 4 P09]: DF is assumed clear across guest calls (function-local alloca, cleared at entry, not published through FK_EFLAGS); Phase 6 decides whether DF crosses the host boundary
+- [Phase 4 P09]: The only name the phase added beyond recomp_types.h is `pe_recomp_unresolved(uint32_t)`; Phase 6 confirms it or picks the host's name
 
 ### Pending Todos
 
@@ -135,10 +144,15 @@ None yet.
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
-| *(none)* | | | | |
+| Calling-convention verdict | Phase 9 (recomp32 needs none; OD-3) | Deferred | 2026-12-17 | Milestone 1 |
+| RT-01 product-level reservability check | Phase 11 (pert; OD-4) | Deferred | 2026-12-17 | Milestone 1 |
+| Flag kinds other than 8 | Phase 6 | Lift traps on other kinds | 2026-12-17 | Milestone 1 |
+| `pe_recomp_unresolved` name | Phase 6 | Confirm or pick the host's name | 2026-12-17 | Milestone 1 |
+| DF across the host boundary; import thunk bridging | Phase 6 | Undecided | 2026-12-17 | Milestone 1 |
+| Data-dependent exit flags cost | Phase 6 (if the exit stores matter) | Not measured; the Phase 4 loops have constant exit flags | 2026-12-17 | Milestone 1 |
 
 ## Session Continuity
 
-Last session: 2026-12-17T18:30:00.000Z
-Stopped at: Completed 04-08-PLAN.md
+Last session: 2026-12-17T15:30:00.000Z
+Stopped at: Completed 04-09-PLAN.md (Phase 4 complete)
 Resume file: None

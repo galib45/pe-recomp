@@ -25,14 +25,14 @@ Milestone 1 is the toolkit's Linux path. It is a toolkit, so game-specific distr
 
 ### Lifting to LLVM IR
 
-- [ ] **LIFT-01**: Toolkit lifts integer, flag and control-flow instructions to textual LLVM IR (`.ll`)
+- [x] **LIFT-01**: Toolkit lifts integer, flag and control-flow instructions to textual LLVM IR (`.ll`)
 - [ ] **LIFT-02**: Toolkit lifts x87 floating-point instructions to LLVM IR
 - [ ] **LIFT-03**: Toolkit follows each function's calling convention, described as data (built-ins: cdecl, stdcall, fastcall, thiscall, Watcom register; game projects can add more), and models SEH frames in the lifted code
 
 ### Runtime
 
 - [ ] **INT-01**: A game project built on pcrecomp's recomp32 host interface (first: thotd-recomp) builds and runs on pe-recomp's whole-program output in place of its old lifter's output; differences are sorted into generic toolkit changes and game-specific changes
-- [ ] **RT-01**: The lifter rebases each game image at build time: every `.reloc` HIGHLOW (and, for 64-bit later, DIR64) fixup is applied to the image bytes, and the lifted code is emitted for the chosen base (default image base 0x10000000, configurable per game; the whole guest range must be reservable at startup, otherwise the tool stops and names the range). The linked ImageBase is recorded in the build manifest. Fixed mapping at 0x00400000 stays an opt-in mode
+- [x] **RT-01**: The lifter rebases each game image at build time: every `.reloc` HIGHLOW (and, for 64-bit later, DIR64) fixup is applied to the image bytes, and the lifted code is emitted for the chosen base (default image base 0x10000000, configurable per game; the whole guest range must be reservable at startup, otherwise the tool stops and names the range). The linked ImageBase is recorded in the build manifest. Fixed mapping at 0x00400000 stays an opt-in mode
 - [ ] **RT-02**: Win32 import shims are generated from the import table; an unimplemented import is stubbed and logged by name
 - [ ] **RT-03**: `pert` runtime library (core plus `pert-posix`) with a default video backend: the guest's DirectDraw-style framebuffer is shown scaled in a window (SDL3)
 - [ ] **RT-04**: `pert` default audio backend: DirectSound-style buffers mix, play, stop and set volume
@@ -104,10 +104,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DEC-01 | Phase 2 | Pending |
 | ANL-01 | Phase 3 | Pending |
 | ANL-02 | Phase 3 | Pending |
-| LIFT-01 | Phase 4 | Pending |
+| LIFT-01 | Phase 4 | Complete |
 | LIFT-02 | Phase 5 | Pending |
 | LIFT-03 | Phase 9 | Pending |
-| RT-01 | Phase 4 | Pending |
+| RT-01 | Phase 4 | Complete |
 | INT-01 | Phase 6 | Pending |
 | RT-02 | Phase 8 | Pending |
 | RT-03 | Phase 11 | Pending |
