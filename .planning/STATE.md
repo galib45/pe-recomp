@@ -2,17 +2,18 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
-status: planned
-stopped_at: Phase 3 complete, ready to start Phase 4
-last_updated: "2026-12-17T00:30:00Z"
+current_plan: 2
+status: executing
+stopped_at: Completed 04-01-PLAN.md
+last_updated: "2026-12-17T12:45:21.173Z"
 last_activity: 2026-12-17
 last_activity_desc: Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
-state_head: 11657c1f3e0b3b5b5e5c5d5e5f5a5b5c5d5e5f5a5
+state_head: 50cdc9e5039f58ad81f742ffa9cb1fb0c2c71142
 progress:
   total_phases: 11
   completed_phases: 3
-  total_plans: 16
-  completed_plans: 11
+  total_plans: 26
+  completed_plans: 18
   percent: 27
 ---
 
@@ -28,8 +29,9 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
-Plan: 0 of N in Phase 4
-Status: Phase 3 complete; ready for Phase 4
+Current Plan: 2
+Total Plans in Phase: 9
+Status: Ready to execute
 Last activity: 2026-12-17 - Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
 
 Progress: [███░░░░░░░] 27%
@@ -60,6 +62,7 @@ Progress: [███░░░░░░░] 27%
 | Phase 3 P04 | ~45 min | 3 tasks | 3 files |
 | Phase 3 P05 | 8 min | 2 tasks | 2 files |
 | Phase 3 P06 | ~50 min | 3 tasks | 3 files |
+| Phase 4 P01 | unknown | 2 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -95,6 +98,9 @@ Progress: [███░░░░░░░] 27%
 - Roadmap (2026-12-17, reorder): integrate early with thotd-recomp. Order is now 4 integer lifting (with an output ABI profile; first profile = pcrecomp recomp32 host interface) → 5 x87 → 6 whole-program lift into thotd-recomp's host → 7 oracle → 8 shims → 9 calling conventions/SEH → 10 split build → 11 pert. Rule for changes found in integration: needs only PE/x86/Win32 semantics → pe-recomp; a choice for one game → the game project.
 - [Phase 03 follow-up]: gap vs pcrecomp's 10,839 explained (labels counted as functions, unrelocated byte-scan junk, raw E8/E9 targets); unreached_code_bytes fixed to count every covered byte (thotd 1,011,883).
 - [Phase 03 P06]: thotd regression pins: 11 values measured from first run + 6 independent expectations; env-gated test `analyze thotd pins`.
+- [Phase 4]: Eager per-register stores for the tracer; flags are not published yet (mask 0); plan 03 adds flag publication
+- [Phase 4]: ret lowering pops the return address (esp = esp + 4) to match native ret; without it the harness esp_delta differs from the oracle
+- [Phase 4]: Output folder may not be the input folder or inside it (T-04-02); the default src/recomp/gen is refused when the input sits in the repo root
 
 ### Pending Todos
 
@@ -112,6 +118,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-16T16:23:14Z
-Stopped at: Completed Phase 3 Plan 06
+Last session: 2026-12-17T12:45:21.115Z
+Stopped at: Completed 04-01-PLAN.md
 Resume file: None
