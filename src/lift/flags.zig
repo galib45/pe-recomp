@@ -34,8 +34,12 @@ pub fn bitOf(f: Flag) u5 {
 /// process the runtime hosts (recomp_types.h RECOMP_EFLAGS_FIXED). Printed as 514 in the IR.
 pub const fixed_bits: i64 = 0x202;
 
-/// The FK_EFLAGS kind word (recomp_types.h). Phase 4 accepts only this kind.
+/// The FK_EFLAGS kind word (recomp_types.h).
 pub const kind_eflags: i64 = 8;
+
+/// The entry kinds the guard accepts: 1 (FK_CMP) to 8 (FK_EFLAGS), after the low byte is masked (plan 06-08b,
+/// D-20). Kind 0 (FK_NONE) and kinds above 8 trap, as before.
+pub const entry_kind_count: i64 = 8;
 
 /// The six status allocas and DF, all in the entry block so mem2reg can promote them. DF is not
 /// part of FK_EFLAGS (recomp32 keeps it out of the packed word), so it is not unpacked on entry
@@ -121,9 +125,10 @@ pub fn unpackWord(w: *ir.Writer, word: Val) !void {
 /// `@.trap.<VA8>.kind` (emit.zig) and the call logs the kind value with it.
 pub const entry_kind_reason = "entry flag kind";
 
-/// Entry block tail. Unpacks the flag word into the six allocas from `@g_flag_a`, then checks
-/// the kind word `@g_flag_k`. Kind 8 branches to the start block. Any other kind branches to a
-/// trap block: Phase 4 accepts only FK_EFLAGS, and a Phase 6 kind must not be read as EFLAGS
+/// Entry block tail. The lazy tuple (`@g_flag_k`, `@g_flag_a`, `@g_flag_b`, `@g_flag_cf`) becomes one EFLAGS
+/// word through `pe_recomp_entry_word` (plan 06-08b, D-20), a port of recomp_eflags, and the word is unpacked
+/// into the six allocas. The kind's low byte 1 to 8 branches to the start block (kind 8 is the word itself).
+/// Kind 0 and kinds above 8 branch to a trap block: they are not entry kinds, and must not be read as flags
 /// silently. The trap block follows the entry block and ends the function's entry phase.
 /// Function mode calls `llvm.trap` (Phase 4 harness sees SIGILL). Whole mode calls
 /// `pe_recomp_trap(kind, reason)` (plan 06-03), which logs the kind and exits.
@@ -137,8 +142,16 @@ pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32, whole: bool, trace: bool) !
 
     const kind = w.tmp();
     try w.line("  %t{d} = load i32, ptr @g_flag_k, align 4", .{kind});
+    const a = w.tmp();
+    try w.line("  %t{d} = load i32, ptr @g_flag_a, align 4", .{a});
+    const b = w.tmp();
+    try w.line("  %t{d} = load i32, ptr @g_flag_b, align 4", .{b});
+    const cf = w.tmp();
+    try w.line("  %t{d} = load i32, ptr @g_flag_cf, align 4", .{cf});
+    // The status word of the lazy tuple (recomp_eflags; kind 8 is the word itself). The helper is called for
+    // every kind: it returns the carry for a kind it does not know, and the kind check below decides.
     const word = w.tmp();
-    try w.line("  %t{d} = load i32, ptr @g_flag_a, align 4", .{word});
+    try w.line("  %t{d} = call i32 @pe_recomp_entry_word(i32 %t{d}, i32 %t{d}, i32 %t{d}, i32 %t{d})", .{ word, kind, a, b, cf });
     for (all_flags) |f| {
         const masked = w.tmp();
         try w.line("  %t{d} = and i32 %t{d}, {d}", .{ masked, word, @as(u32, 1) << bitOf(f) });
@@ -147,8 +160,13 @@ pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32, whole: bool, trace: bool) !
         try w.line("  store i1 %t{d}, ptr %{s}, align 1", .{ bit, name(f) });
     }
 
+    // Accept kinds 1 to 8 (after masking the low byte): (low - 1) unsigned below 8. Kind 0 and above 8 trap.
+    const low = w.tmp();
+    try w.line("  %t{d} = and i32 %t{d}, 255", .{ low, kind });
+    const km1 = w.tmp();
+    try w.line("  %t{d} = sub i32 %t{d}, 1", .{ km1, low });
     const bad = w.tmp();
-    try w.line("  %t{d} = icmp ne i32 %t{d}, {d}", .{ bad, kind, kind_eflags });
+    try w.line("  %t{d} = icmp uge i32 %t{d}, {d}", .{ bad, km1, entry_kind_count });
     const next: []const u8 = if (trace) "trace" else "b";
     try w.line("  br i1 %t{d}, label %badkind_{s}, label %{s}_{s}", .{ bad, va, next, va });
     try w.line("badkind_{s}:", .{va});
@@ -301,18 +319,27 @@ test "flags packWordDf packs DF at bit 10 over the fixed 514, and unpackWord rea
     try testing.expect(std.mem.indexOf(u8, t, "ptr %df") != null);
 }
 
-test "flags entry unpack reads @g_flag_a, stores each flag bit, and traps any kind other than 8" {
+test "flags entry unpack: the lazy tuple goes through pe_recomp_entry_word, and kinds 1 to 8 pass (plan 06-08b)" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
     try emitEntryUnpack(&w, 0x00401000, false, false);
     const t = w.text();
+    // Four loads (kind %t0, a %t1, b %t2, cf %t3), then the word (%t4); the six flags are bits of %t4.
     try testing.expect(std.mem.indexOf(u8, t, "load i32, ptr @g_flag_a") != null);
-    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t1, 1\n") != null); // CF is bit 0
-    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t1, 2048\n") != null); // OF is bit 11
-    try testing.expect(std.mem.indexOf(u8, t, "icmp ne i32 %t0, 8\n") != null); // kind word is %t0
+    try testing.expect(std.mem.indexOf(u8, t, "load i32, ptr @g_flag_b") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "load i32, ptr @g_flag_cf") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "  %t4 = call i32 @pe_recomp_entry_word(i32 %t0, i32 %t1, i32 %t2, i32 %t3)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t4, 1\n") != null); // CF is bit 0
+    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t4, 2048\n") != null); // OF is bit 11
+    // The kind's low byte, then (low - 1) unsigned at least 8: kind 0 and above 8 trap, 1 to 8 pass.
+    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t0, 255\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "icmp uge i32 ") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "sub i32 ") != null);
     try testing.expect(std.mem.indexOf(u8, t, "br i1 ") != null);
     try testing.expect(std.mem.indexOf(u8, t, "label %badkind_00401000, label %b_00401000") != null);
     try testing.expect(std.mem.indexOf(u8, t, "call void @llvm.trap()") != null);
+    // The old single-kind compare is gone.
+    try testing.expect(std.mem.indexOf(u8, t, "icmp ne i32 %t0, 8\n") == null);
 }
 
 test "flags publish packs the six flags over the fixed 514 and stores kind 8" {

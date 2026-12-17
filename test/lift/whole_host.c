@@ -8,7 +8,9 @@
  * entry function (recomp_entry_va) and prints one result line in harness.c's format:
  *   <eax> <ecx> <edx> <ebx> <esi> <edi> <ebp> <esp_delta> <eflags_out_masked>
  * Vector line (stdin, hex): <hexVA> <mask> <eflags_in> <eax> <ecx> <edx> <ebx> <esi> <edi> <ebp>
- * The vector's VA must be recomp_entry_va.
+ * with four more fields, <kind> <a> <b> <cf>, the entry guard's kind and lazy tuple (plan 06-08b; without them the
+ * kind is FK_EFLAGS and the tuple is <eflags_in>). The VA is any entry of the dispatch table, so one host can call
+ * several functions.
  *
  * Build (by src/lift/corpus.zig): zig cc -std=c11 -D_GNU_SOURCE whole_host.c dispatch.o unit.o
  * The dispatch and the units come from `lift --all` (src/lift/whole.zig).
@@ -210,13 +212,25 @@ int main(int argc, char **argv) {
     ssize_t len;
     while ((len = getline(&line, &cap, stdin)) > 0) {
         unsigned int va, mask, ef, eax, ecx, edx, ebx, esi, edi, ebp;
-        if (sscanf(line, "%x %x %x %x %x %x %x %x %x %x", &va, &mask, &ef, &eax, &ecx, &edx, &ebx, &esi, &edi,
-                   &ebp) != 10) {
+        /* Optional fields (plan 06-08b): the entry kind and the lazy tuple. Without them the kind is FK_EFLAGS
+         * and the tuple is the word, as before. */
+        unsigned int kind = 8, fa = 0, fb = 0, fcf = 0;
+        int nf = sscanf(line, "%x %x %x %x %x %x %x %x %x %x %x %x %x %x", &va, &mask, &ef, &eax, &ecx, &edx, &ebx,
+                        &esi, &edi, &ebp, &kind, &fa, &fb, &fcf);
+        if (nf != 10 && nf != 14) {
             fprintf(stderr, "whole_host: bad vector line: %s", line);
             return 1;
         }
-        if (va != recomp_entry_va) {
-            fprintf(stderr, "whole_host: vector VA 0x%08x is not the entry 0x%08x\n", va, recomp_entry_va);
+        if (nf == 10) {
+            kind = 8;
+            fa = ef;
+            fb = 0;
+            fcf = ef & 1u;
+        }
+        /* Any VA in the dispatch table is callable: the test drives several functions through one host. */
+        recomp_func_t fn = recomp_lookup(va);
+        if (!fn) {
+            fprintf(stderr, "whole_host: vector VA 0x%08x is not in the dispatch table\n", va);
             return 1;
         }
         g_eax = eax;
@@ -230,13 +244,15 @@ int main(int argc, char **argv) {
         g_esp = STACK_TOP - 4;
         uint32_t ret = RETADDR;
         memcpy(guest + STACK_TOP - 4, &ret, sizeof ret);
-        g_flag_k = 8; /* the entry check accepts only FK_EFLAGS (flags.zig), so the host publishes it first */
-        g_flag_a = ef;
-        g_flag_b = 0;
-        g_flag_cf = ef & 1u;
+        /* The default is FK_EFLAGS with the word in g_flag_a (the entry guard's kind 8); a 14-field vector sets the
+         * kind and the lazy tuple. */
+        g_flag_k = kind;
+        g_flag_a = fa;
+        g_flag_b = fb;
+        g_flag_cf = fcf;
         g_cur_func = va;
 
-        entry();
+        fn();
 
         printf("%u %u %u %u %u %u %u %d %u\n", g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp,
                (int32_t)(g_esp - STACK_TOP), g_flag_a & mask);

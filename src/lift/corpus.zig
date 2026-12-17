@@ -754,7 +754,7 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
     try runChecked(gpa, io, &cc_module);
     const cc_harness = [_][]const u8{
         "zig",          "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
-        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+        "test/lift/harness.c", "runtime/pe_recomp_rt.c", dispatch_c, module_o, "-o", harness_bin,
     };
     try runChecked(gpa, io, &cc_harness);
     const cc_oracle = [_][]const u8{ "zig", "cc", "-target", "x86-linux-musl", "-static", "-O1", "test/lift/oracle32.c", "-o", oracle_bin };
@@ -951,7 +951,7 @@ test "lift corpus: an indirect call to a non-dispatch VA is reported by name and
     try runChecked(gpa, io, &cc_module);
     const cc_harness = [_][]const u8{
         "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
-        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+        "test/lift/harness.c", "runtime/pe_recomp_rt.c", dispatch_c, module_o, "-o", harness_bin,
     };
     try runChecked(gpa, io, &cc_harness);
 
@@ -1178,7 +1178,7 @@ pub fn buildHarness(
     const cc_module = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll_path, "-o", obj_path };
     try runChecked(gpa, io, &cc_module);
     const cc_harness = [_][]const u8{
-        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/harness.c", disp_path, obj_path, "-o", bin_path,
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/harness.c", "runtime/pe_recomp_rt.c", disp_path, obj_path, "-o", bin_path,
     };
     try runChecked(gpa, io, &cc_harness);
     return bin_path;
@@ -1552,7 +1552,7 @@ test "lift corpus: fault cases end by a signal on the lifted harness and on the 
     try runChecked(gpa, io, &cc_module);
     const cc_harness = [_][]const u8{
         "zig",          "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
-        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+        "test/lift/harness.c", "runtime/pe_recomp_rt.c", dispatch_c, module_o, "-o", harness_bin,
     };
     try runChecked(gpa, io, &cc_harness);
     const cc_oracle = [_][]const u8{ "zig", "cc", "-target", "x86-linux-musl", "-static", "-O1", "test/lift/oracle32.c", "-o", oracle_bin };
@@ -1786,7 +1786,8 @@ test "lift corpus: two CLI runs give byte-identical sub_*.ll and manifest, and a
 /// The externals the recomp32 profile declares, in emitter order. The eight registers, g_mem_base,
 /// the flag words and g_cur_func are recomp_types.h names (profile_recomp32.zig names each header);
 /// g_backedges, recomp_yield_hook, recomp_lookup and pe_recomp_unresolved are the interop names the
-/// Phase 4 plans added (plan 05 records them). A change to either list fails this test.
+/// Phase 4 plans added (plan 05 records them). pe_recomp_entry_word is the entry guard's status word (plan 06-08b,
+/// D-20). A change to either list fails this test.
 const expected_externs = [_][]const u8{
     "@g_eax = external global i32",
     "@g_ecx = external global i32",
@@ -1809,6 +1810,7 @@ const expected_externs = [_][]const u8{
     "declare ptr @recomp_lookup(i32)",
     "declare ptr @recomp_lookup_import(i32)",
     "declare void @pe_recomp_unresolved(i32)",
+    "declare i32 @pe_recomp_entry_word(i32, i32, i32, i32)",
 };
 
 test "interop: the emitted externs are exactly the recomp32 list, and the function is void()" {
@@ -2415,6 +2417,213 @@ test "whole: a [fallback] VA that is not a function start fails with the key nam
     try testing.expect(std.mem.indexOf(u8, err_w.written(), "fallback.functions: 0x00401030 is not a function start found by analyze") != null);
 }
 
+/// The value of `key=` in a kind_check line (the text up to the next space), or null when absent.
+fn checkField(line: []const u8, key: []const u8) ?[]const u8 {
+    const at = std.mem.indexOf(u8, line, key) orelse return null;
+    const start = at + key.len;
+    const end = std.mem.indexOfScalarPos(u8, line, start, ' ') orelse line.len;
+    return line[start..end];
+}
+
+/// True for a REF line that is one of the divergences the header's own model forces (see the test below).
+fn isKnownDivergence(line: []const u8) bool {
+    const kind = checkField(line, "kind=") orelse return false;
+    const cc = std.fmt.parseInt(u32, checkField(line, "cc=") orelse return false, 10) catch return false;
+    const cf = checkField(line, "cf=") orelse return false;
+    const a = checkField(line, "a=") orelse return false;
+    if (std.mem.eql(u8, kind, "3")) {
+        // FK_TEST with carry 1 is a shift (its carry-out). recomp_cond forces CF to 0; the port keeps the carry,
+        // as recomp_eflags does, and the native shift agrees with the port. Codes A, AE, B and BE read CF.
+        return std.mem.eql(u8, cf, "1") and (cc == 8 or cc == 9 or cc == 10 or cc == 11);
+    }
+    if (std.mem.eql(u8, kind, "5")) {
+        // FK_FCOM: the table gives S, NS, O and NO false (no flag state does that: NS is not S, NO is not O), and
+        // for unordered it gives LE and GE false, which no flag word can state (ZF forces LE, and GE is not L).
+        if (cc == 2 or cc == 3 or cc == 12 or cc == 13) return true;
+        return std.mem.eql(u8, a, "00000002") and (cc == 5 or cc == 7);
+    }
+    return false;
+}
+
+test "entry guard: pe_recomp_entry_word agrees with the native CPU flags; the header's divergences are the listed ones (plan 06-08b)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The reference is recomp_cond_cf in the pinned header, so the test needs the header tree.
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the entry guard kind check did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const bin = try joinPath(gpa, dir_path, "kind_check");
+    defer gpa.free(bin);
+    const cc_argv = [_][]const u8{
+        "zig", "cc", "-std=c11", "-mno-red-zone", "-D_GNU_SOURCE", "-O1", inc, "test/lift/kind_check.c", "runtime/pe_recomp_rt.c", "-o", bin,
+    };
+    try runChecked(gpa, io, &cc_argv);
+    const run_argv = [_][]const u8{bin};
+    const term = try runWithFiles(io, tmp.dir, &run_argv, null, "kind.out", "kind.err");
+    switch (term) {
+        .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+        else => return error.KindCheckFailed,
+    }
+    const out = try tmp.dir.readFileAlloc(io, "kind.out", gpa, .unlimited);
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "kind_check: ") != null);
+
+    var native: usize = 0;
+    var divergences: usize = 0;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "NATIVE ")) {
+            native += 1;
+            std.debug.print("lift corpus: {s}\n", .{line});
+        } else if (std.mem.startsWith(u8, line, "REF ")) {
+            divergences += 1;
+            if (!isKnownDivergence(line)) {
+                std.debug.print("lift corpus: unexpected divergence from the header: {s}\n", .{line});
+                return error.UnexpectedDivergence;
+            }
+        }
+    }
+    if (native != 0) return error.NativeMismatch;
+    // The known set is 66 lines in the grid this file builds (56 TEST carry-1 codes, 10 FCOM codes).
+    try testing.expectEqual(@as(usize, 66), divergences);
+}
+
+test "entry guard: lifted setcc functions read each condition from the entry word for kinds 1 to 8 and the narrow kinds, as the C port does; kinds 0 and 9 trap (plan 06-08b)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The dispatch table includes recomp_types.h, so the test needs the pinned header tree.
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the lifted entry-kind check did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+
+    // Sixteen functions, one per x86 condition code: setcc al; movzx eax, al; ret. Each is 7 bytes, 0x10 apart.
+    var setcc_code: [0x100]u8 = @splat(0xCC);
+    for (0..16) |i| {
+        setcc_code[i * 0x10 ..][0..7].* = .{ 0x0F, 0x90 + @as(u8, @intCast(i)), 0xC0, 0x0F, 0xB6, 0xC0, 0xC3 };
+    }
+    const image = try buildCodeFixture(gpa, &setcc_code);
+    defer gpa.free(image);
+    var cfg: std.Io.Writer.Allocating = .init(gpa);
+    defer cfg.deinit();
+    try cfg.writer.writeAll("[seeds]\nfunctions = [");
+    for (0..16) |i| try cfg.writer.print("{s}0x{x:0>8}", .{ if (i == 0) "" else ", ", 0x00401000 + i * 0x10 });
+    try cfg.writer.writeAll("]\n");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, cfg.written(), "out"));
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const out_dir = try joinPath(gpa, dir_path, "out");
+    defer gpa.free(out_dir);
+    const unit_ll = try joinPath(gpa, out_dir, "units/unit_0000.ll");
+    defer gpa.free(unit_ll);
+    const disp_c = try joinPath(gpa, out_dir, "recomp_dispatch.c");
+    defer gpa.free(disp_c);
+    const unit_o = try joinPath(gpa, dir_path, "unit_0000.o");
+    defer gpa.free(unit_o);
+    const disp_o = try joinPath(gpa, dir_path, "dispatch.o");
+    defer gpa.free(disp_o);
+    const host_bin = try joinPath(gpa, dir_path, "whole_host");
+    defer gpa.free(host_bin);
+    const port_bin = try joinPath(gpa, dir_path, "kind_port");
+    defer gpa.free(port_bin);
+    const image_path = try joinPath(gpa, dir_path, "image.exe");
+    defer gpa.free(image_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
+    const cc_unit = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", unit_ll, "-o", unit_o };
+    try runChecked(gpa, io, &cc_unit);
+    const cc_disp = [_][]const u8{ "zig", "cc", "-c", "-std=c11", inc, disp_c, "-o", disp_o };
+    try runChecked(gpa, io, &cc_disp);
+    const cc_host = [_][]const u8{
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", "runtime/pe_recomp_rt.c", disp_o, unit_o, "-o", host_bin,
+    };
+    try runChecked(gpa, io, &cc_host);
+    const cc_port = [_][]const u8{ "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/kind_port.c", "runtime/pe_recomp_rt.c", "-o", port_bin };
+    try runChecked(gpa, io, &cc_port);
+
+    // Every kind the guard accepts (1 to 8, and the narrow CMP and ADD), over tuples that include the carry and the
+    // sign and overflow edges, for each of the 16 conditions. Each vector calls the function for one condition.
+    const kinds = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 0x1801, 0x1802 };
+    const tuples = [_][3]u32{
+        .{ 0, 0, 0 },          .{ 1, 2, 0 },          .{ 2, 1, 1 },           .{ 5, 5, 0 },
+        .{ 0x10, 0x20, 1 },    .{ 0x55, 0xAA, 0 },    .{ 0x7F, 0x80, 1 },      .{ 0x80000000, 1, 0 },
+        .{ 0xFFFFFFFF, 1, 1 }, .{ 0x7FFFFFFF, 0x80000000, 1 }, .{ 0xFFFFFFFF, 0, 0 }, .{ 2, 0, 0 },
+        .{ 1, 0, 0 },          .{ 0xFFFFFF00, 0x100, 1 }, .{ 0xFFFFFFFE, 0xFFFFFFFF, 0 }, .{ 0xFF, 0xFF, 1 },
+        .{ 0x12000000, 0x34000000, 0 }, .{ 0x12000000, 0x34000000, 1 },
+    };
+    var vec: std.Io.Writer.Allocating = .init(gpa);
+    defer vec.deinit();
+    var n_vec: usize = 0;
+    for (kinds) |kind| {
+        for (tuples) |t| {
+            for (0..16) |cc| {
+                // 10 fields as whole_host reads them (VA, mask, eflags, eax..ebp), then kind a b cf.
+                try vec.writer.print("{x:0>8} ffffffff 0 0 0 0 0 0 0 0 {x} {x} {x} {x}\n", .{ 0x00401000 + cc * 0x10, kind, t[0], t[1], t[2] });
+                n_vec += 1;
+            }
+        }
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "vectors.txt", .data = vec.written() });
+
+    const host_argv = [_][]const u8{ host_bin, image_path };
+    const host_term = try runWithFiles(io, tmp.dir, &host_argv, "vectors.txt", "lifted.out", "lifted.err");
+    switch (host_term) {
+        .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+        else => return error.LiftedHostFailed,
+    }
+    const port_argv = [_][]const u8{port_bin};
+    const port_term = try runWithFiles(io, tmp.dir, &port_argv, "vectors.txt", "port.out", "port.err");
+    switch (port_term) {
+        .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+        else => return error.PortFailed,
+    }
+    const lifted = try tmp.dir.readFileAlloc(io, "lifted.out", gpa, .unlimited);
+    defer gpa.free(lifted);
+    const port = try tmp.dir.readFileAlloc(io, "port.out", gpa, .unlimited);
+    defer gpa.free(port);
+    var lit = std.mem.splitScalar(u8, lifted, '\n');
+    var pit = std.mem.splitScalar(u8, port, '\n');
+    for (0..n_vec) |_| {
+        const l_line = lit.next() orelse return error.MissingLine;
+        const p_line = pit.next() orelse return error.MissingLine;
+        var toks = std.mem.tokenizeScalar(u8, l_line, ' ');
+        const eax = toks.next() orelse return error.MissingLine;
+        if (!std.mem.eql(u8, eax, p_line)) {
+            std.debug.print("lift corpus: lifted condition {s}, port {s}, for the line: {s}\n", .{ eax, p_line, l_line });
+            return error.LiftedEntryMismatch;
+        }
+    }
+
+    // Kinds 0 and 9 are not entry kinds: the guard traps them with the kind word as the value (exit 4).
+    for ([_]u32{ 0, 9 }) |bad_kind| {
+        var one: std.Io.Writer.Allocating = .init(gpa);
+        defer one.deinit();
+        try one.writer.print("00401000 ffffffff 0 0 0 0 0 0 0 0 {x} 0 0 0\n", .{bad_kind});
+        try tmp.dir.writeFile(io, .{ .sub_path = "bad.txt", .data = one.written() });
+        const bad_term = try runWithFiles(io, tmp.dir, &host_argv, "bad.txt", "bad.out", "bad.err");
+        switch (bad_term) {
+            .exited => |code| try testing.expectEqual(@as(u8, 4), code),
+            else => return error.BadKindDidNotTrap,
+        }
+        const bad_out = try tmp.dir.readFileAlloc(io, "bad.out", gpa, .unlimited);
+        defer gpa.free(bad_out);
+        var want_buf: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "trap 0x{x:0>8} entry flag kind\n", .{bad_kind});
+        try testing.expectEqualStrings(want, bad_out);
+    }
+}
+
 test "whole: a fallback entry is a declare the game defines: the host calls the game's body through the dispatch table" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2464,7 +2673,7 @@ test "whole: a fallback entry is a declare the game defines: the host calls the 
     const cc_body = [_][]const u8{ "zig", "cc", "-c", "-std=c11", body_c, "-o", body_o };
     try runChecked(gpa, io, &cc_body);
     const cc_host = [_][]const u8{
-        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", disp_o, unit_o, body_o, "-o", host_bin,
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", "runtime/pe_recomp_rt.c", disp_o, unit_o, body_o, "-o", host_bin,
     };
     try runChecked(gpa, io, &cc_host);
 
@@ -2517,7 +2726,7 @@ test "whole: fixture output links and agrees with the native oracle" {
     const cc_disp = [_][]const u8{ "zig", "cc", "-c", "-std=c11", inc, disp_c, "-o", disp_o };
     try runChecked(gpa, io, &cc_disp);
     const cc_host = [_][]const u8{
-        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", disp_o, unit_o, "-o", host_bin,
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", "runtime/pe_recomp_rt.c", disp_o, unit_o, "-o", host_bin,
     };
     try runChecked(gpa, io, &cc_host);
 
@@ -2615,7 +2824,7 @@ fn runInterop(gpa: std.mem.Allocator, io: std.Io, image: []const u8, continue_mo
     try runChecked(gpa, io, &cc_module);
     const cc_harness = [_][]const u8{
         "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
-        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+        "test/lift/harness.c", "runtime/pe_recomp_rt.c", dispatch_c, module_o, "-o", harness_bin,
     };
     try runChecked(gpa, io, &cc_harness);
 
@@ -3249,12 +3458,13 @@ fn runWholeLiftWith(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, im
     }
 }
 
-/// Plan 06-05's unit text for the two-function fixture, from the commit before plan 06-06 (fffb6cc, the
-/// same tree as 78803c6): 14135 bytes, SHA-256 below. Without --trace-enter the output must not change.
-const whole_plan05_unit_len: usize = 14135;
-const whole_plan05_unit_sha256 = "37de9b54a08f48f0dcef9e6019a125df72ee3199e6f2183580a2d39569046a6f";
+/// The unit text for the two-function fixture without --trace-enter. Plan 06-06 recorded 14135 bytes (SHA-256
+/// 37de9b54...). Plan 06-08b changed the entry guard (D-20: the status word comes from pe_recomp_entry_word), so
+/// the unit grew to 14643 bytes; that is the only change, and the new digest is below. --trace-enter stays off.
+const whole_plan05_unit_len: usize = 14643;
+const whole_plan05_unit_sha256 = "c469c174f07956b9718c47d832ea632330a7254efd245a27f81f3155bc8ac9f8";
 
-test "whole: without --trace-enter the unit is byte-identical to the plan 05 output" {
+test "whole: without --trace-enter the unit matches the pinned golden (entry guard changed in plan 06-08b)" {
     const gpa = testing.allocator;
     const io = testing.io;
     const image = try buildWholeFixture(gpa);

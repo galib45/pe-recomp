@@ -26,7 +26,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "recomp_types.h"
+/* The caller's VA: every lifted function stores its own VA here on entry (recomp_types.h g_cur_func). Declared,
+ * not included, so this file builds with no -I: the test harnesses compile it without the pinned header
+ * (plan 06-08b). The type and the name match the header's declaration. */
+extern uint32_t g_cur_func;
 
 #define PE_RECOMP_SLOTS 4096u
 
@@ -51,7 +54,9 @@ static void pe_recomp_summary(void) {
                 pe_recomp_overflow_misses, PE_RECOMP_SLOTS);
 }
 
-void pe_recomp_unresolved(uint32_t target) {
+/* Weak: a test harness defines its own report (harness.c, whole_host.c) and links this file for the entry
+ * word. The strong definition wins, so the harness keeps its own behaviour. */
+__attribute__((weak)) void pe_recomp_unresolved(uint32_t target) {
     unsigned n;
     uint32_t h;
 
@@ -85,7 +90,80 @@ void pe_recomp_unresolved(uint32_t target) {
     pe_recomp_overflow_misses++;
 }
 
-void pe_recomp_trap(uint32_t va, const char *reason) {
+__attribute__((weak)) void pe_recomp_trap(uint32_t va, const char *reason) {
     fprintf(stderr, "pe_recomp_trap: 0x%08X: %s\n", (unsigned)va, reason);
     exit(4);
+}
+
+/* PF of a result's low byte (recomp_types.h recomp_parity8): 1 when the byte has an even number of set bits. */
+static uint32_t pe_recomp_parity8(uint8_t v) {
+    v ^= (uint8_t)(v >> 4);
+    v ^= (uint8_t)(v >> 2);
+    v ^= (uint8_t)(v >> 1);
+    return (uint32_t)((~v) & 1u);
+}
+
+/* The six status flags of a lazy flag kind, as one EFLAGS word, for the entry guard (plan 06-08b, D-20).
+ *
+ * A port of recomp_eflags (recomp_types.h:691-750) with df = 0. `kind` is the whole kind word: its low byte is
+ * the kind (FK_CMP 1 .. FK_EFLAGS 8, with 5 = FK_FCOM) and bits 8 and up the narrow shift (FK_NARROW). `a`,
+ * `b` and `cf` are the lazy tuple, held in g_flag_a, g_flag_b and g_flag_cf.
+ *
+ * Kind 8 returns the word's own status bits. Kind 5 (FK_FCOM) sets ZF, PF and CF as the recomp_cond FK_FCOM table
+ * encodes them (less: CF; equal: ZF; unordered: ZF, PF, CF), and SF for less, so the signed conditions follow the
+ * table where a flag word can say so (recomp_eflags gives only the carry for FCOM). Kind 3 (FK_TEST) keeps `cf`,
+ * as recomp_eflags does: a shift stores the bit it shifted out there. Kinds 0 and above 8 are not entry kinds; the
+ * guard traps them, and the word here is only the carry. */
+uint32_t pe_recomp_entry_word(uint32_t kind, uint32_t a, uint32_t b, uint32_t cf) {
+    uint32_t r = 0, sh = kind >> 8, c = cf & 1u, of = 0, af = 0, e;
+    unsigned k = kind & 0xFFu;
+
+    if (k == 8) return (a & (1u | 4u | 0x10u | 0x40u | 0x80u | 0x800u | 0x40000u | 0x200000u)) | 0x202u;
+
+    if (k == 5) {
+        int32_t v = (int32_t)a; /* -1 less, 0 equal, 1 greater, 2 unordered */
+        uint32_t zf = 0, pf = 0, cfv = 0, sf = 0;
+        if (v == 2) {
+            zf = pf = cfv = 1;
+        } else if (v < 0) {
+            cfv = 1;
+            sf = 1;
+        } else if (v == 0) {
+            zf = 1;
+        }
+        return 0x202u | cfv | (pf << 2) | (zf << 6) | (sf << 7);
+    }
+
+    switch (k) {
+    case 2: /* ADD */
+    case 6: /* INC: the carry is kept */
+        r = a + b;
+        if (k == 2) c = (r < a);
+        of = (~(a ^ b) & (a ^ r)) >> 31;
+        af = ((a ^ b ^ r) >> (sh + 4)) & 1u;
+        break;
+    case 3: /* TEST: the carry is cf, as in recomp_eflags */
+        r = a & b;
+        break;
+    case 4: /* BT: CF is bit b of a */
+        r = 0;
+        c = (a >> (b & 31)) & 1u;
+        break;
+    case 1: /* CMP */
+    case 7: /* DEC: the carry is kept */
+        r = a - b;
+        if (k == 1) c = (a < b);
+        of = ((a ^ b) & (a ^ r)) >> 31;
+        af = ((a ^ b ^ r) >> (sh + 4)) & 1u;
+        break;
+    default: /* 0 and above 8: no flags are derived, only the carry is reported */
+        return 0x202u | c;
+    }
+
+    /* recomp_flags_pack: ZF and SF from the whole result, PF from its low byte (shifted by the narrow shift). */
+    e = 0x202u | c | (af << 4) | (of << 11);
+    if (r == 0) e |= 0x40u;
+    e |= (r >> 31) << 7;
+    e |= pe_recomp_parity8((uint8_t)(r >> sh)) << 2;
+    return e;
 }

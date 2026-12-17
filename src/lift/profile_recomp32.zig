@@ -62,6 +62,8 @@ pub fn emitPrelude(w: *ir.Writer) !void {
     try w.line("declare ptr @recomp_lookup(i32)", .{});
     try w.line("declare ptr @recomp_lookup_import(i32)", .{});
     try w.line("declare void @pe_recomp_unresolved(i32)", .{});
+    // The entry guard's status word (plan 06-08b, D-20): runtime/pe_recomp_rt.c, a port of recomp_eflags.
+    try w.line("declare i32 @pe_recomp_entry_word(i32, i32, i32, i32)", .{});
     try w.line("declare void @llvm.trap()", .{});
     try w.line("", .{});
 }
