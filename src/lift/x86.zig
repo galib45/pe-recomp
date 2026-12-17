@@ -275,6 +275,10 @@ pub fn lowerInsn(
         try lowerLeave(&ctx);
         return .next;
     }
+    if (std.mem.eql(u8, mnem, "enter")) {
+        try lowerEnter(&ctx);
+        return .next;
+    }
     return ctx.refuseBare();
 }
 
@@ -927,6 +931,22 @@ fn lowerLeave(ctx: *Ctx) Error!void {
     try ctx.w.line("  store i32 %t{d}, ptr %r_ebp, align 4", .{t});
 }
 
+/// enter imm16, 0 (plan 06-08b, D-19): push ebp; ebp = esp; esp -= imm16. The push is the 32-bit
+/// push, so esp is down 4 when ebp is stored. enter writes no status flag. A nonzero level is
+/// refused by `refuse.check` before this runs; the check here fails closed for the same reason.
+fn lowerEnter(ctx: *Ctx) Error!void {
+    if (ctx.opsize16) return ctx.refuse("16-bit enter is not supported yet");
+    const level = refuse.enterNesting(ctx.insn) orelse return ctx.refuse(refuse.reason_enter_nesting);
+    if (level != 0) return ctx.refuse(refuse.reason_enter_nesting);
+    const size = try retImmediate(ctx.insn);
+    const ebp = try loadGpr(ctx.w, 5);
+    try pushValue(ctx, ebp);
+    const frame = try loadGpr(ctx.w, esp_index);
+    try ctx.w.line("  store i32 {f}, ptr %r_ebp, align 4", .{frame});
+    const new = try alu.binop(ctx.w, "sub", 32, frame, .{ .konst = size });
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+}
+
 /// add, adc, sub, sbb, cmp, neg, inc, dec, and, or, xor, test, not: one or two operands. Reads
 /// the operands at the destination's width, lowers the operation, and writes the destination
 /// unless the operation is cmp or test.
@@ -960,7 +980,21 @@ test "x86: 8-bit divide is refused by name (Phase 4 deferred)" {
     try testing.expectEqualStrings("8- and 16-bit divide (Phase 4 deferred)", diag.reason);
 }
 
-test "x86: enter is refused by name (Phase 4 has no use site)" {
+test "x86: enter with a nonzero nesting level is refused by name (D-19)" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    var err_buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer err_buf.deinit();
+    const bytes = [_]u8{ 0xC8, 0x08, 0x00, 0x01 }; // enter 8, 1
+    const d = decode.decodeOne(&bytes, 0x00401000);
+    try testing.expect(d.ok);
+    var diag: refuse.Diag = .{};
+    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer, &diag));
+    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "unsupported enter: enter with nesting level above 0 (not lifted)\n") != null);
+    try testing.expectEqualStrings(refuse.reason_enter_nesting, diag.reason);
+}
+
+test "x86: enter 8, 0 lowers to push ebp, ebp = esp, esp -= 8" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
     var err_buf = std.Io.Writer.Allocating.init(testing.allocator);
@@ -969,8 +1003,19 @@ test "x86: enter is refused by name (Phase 4 has no use site)" {
     const d = decode.decodeOne(&bytes, 0x00401000);
     try testing.expect(d.ok);
     var diag: refuse.Diag = .{};
-    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer, &diag));
-    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "unsupported enter: Phase 4 has no use site\n") != null);
+    const step = try lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer, &diag);
+    try testing.expectEqual(Step.next, step);
+    // push: esp - 4 (stored to esp), ebp stored at the new esp; then ebp = esp, and esp = esp - 8.
+    const text = w.text();
+    // Four stores: the push's guest slot, the push's esp, the frame's ebp, and the final esp.
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "store i32 "));
+    // Loads and stores both name the register: ebp is loaded once (the value pushed) and stored once;
+    // esp is loaded twice (the push, the frame) and stored twice.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "ptr %r_ebp, align 4"));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "ptr %r_esp, align 4"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "= sub i32 "));
+    try testing.expect(std.mem.indexOf(u8, text, ", 4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, ", 8\n") != null);
 }
 
 test "x86 register names map to encoding index and width" {

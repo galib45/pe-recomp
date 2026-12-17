@@ -969,7 +969,7 @@ test "lift refuses each form in the refusal list by name with its reason, exits 
         .{ .bytes = &.{ 0x8E, 0xD8 }, .line = "lift: 0x00401005: unsupported mov: segment register move\n" },
         .{ .bytes = &.{ 0xCF }, .line = "lift: 0x00401005: unsupported iretd: far control transfer\n" },
         .{ .bytes = &.{ 0x0F, 0xA2 }, .line = "lift: 0x00401005: unsupported cpuid: CPU identification or timing\n" },
-        .{ .bytes = &.{ 0xC8, 0x00, 0x00, 0x00 }, .line = "lift: 0x00401005: unsupported enter: Phase 4 has no use site\n" },
+        .{ .bytes = &.{ 0xC8, 0x10, 0x00, 0x01 }, .line = "lift: 0x00401005: unsupported enter: enter with nesting level above 0 (not lifted)\n" },
         .{ .bytes = &.{ 0xD9, 0xC0 }, .line = "lift: 0x00401005: unsupported fld: x87 (Phase 5)\n" },
         .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .line = "lift: 0x00401005: unsupported addps: SSE or MMX (later phase)\n" },
         .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .line = "lift: 0x00401005: unsupported add: lock prefix\n" },

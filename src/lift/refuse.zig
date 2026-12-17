@@ -25,7 +25,6 @@ pub const classes = [_]Class{
     .{ .mnemonics = &.{ "bound", "arpl", "verr", "verw", "sldt", "lldt", "les", "lds" }, .reason = "system or segment instruction" },
     .{ .mnemonics = &.{ "retf", "iretd" }, .reason = "far control transfer" },
     .{ .mnemonics = &.{ "cpuid", "rdtsc" }, .reason = "CPU identification or timing" },
-    .{ .mnemonics = &.{"enter"}, .reason = "Phase 4 has no use site" },
 };
 
 /// The reason for a mnemonic that no lowering covers.
@@ -48,6 +47,21 @@ pub const reason_rep_non_string = "rep prefix on a non-string instruction";
 pub const reason_rep_both = "rep and repne prefixes together";
 pub const reason_segment_move = "segment register move";
 pub const reason_far = "far control transfer";
+/// `enter imm16, level` with a nonzero nesting level (plan 06-08b, D-19). Level 0 is lifted.
+pub const reason_enter_nesting = "enter with nesting level above 0 (not lifted)";
+
+/// The nesting level of an `enter` (its second immediate operand, Zydis operand order). Null when
+/// the form has no second immediate, so the caller can refuse it.
+pub fn enterNesting(insn: *const decode.Insn) ?u64 {
+    var i: usize = 0;
+    var seen: usize = 0;
+    while (decode.operand(insn, i)) |op| : (i += 1) {
+        if (op.type != decode.operand_immediate) continue;
+        if (seen == 1) return op.imm & 0xFF;
+        seen += 1;
+    }
+    return null;
+}
 
 /// The legacy prefixes in front of the opcode, read from the instruction bytes, and the opcode byte.
 /// Zydis does not set a rep attribute on every prefixed form (`F3 C3` carries none), so the rep and
@@ -82,6 +96,11 @@ pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
     // The class table comes before the prefix and operand checks, so a mandatory SSE prefix (F3 0F 10)
     // gives the SSE reason, and les and lds (which name ES or DS as an operand) give the class reason.
     const mnem = decode.mnemonic(insn);
+    // enter is lifted only for nesting level 0 (D-19). A missing level fails closed.
+    if (std.mem.eql(u8, mnem, "enter")) {
+        const level = enterNesting(insn) orelse return reason_enter_nesting;
+        if (level != 0) return reason_enter_nesting;
+    }
     const isa = decode.isaName(insn);
     for (classes) |cls| {
         for (cls.mnemonics) |m| {
@@ -159,7 +178,7 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{0xCF}, .reason = "far control transfer" }, // iretd
         .{ .bytes = &.{ 0x0F, 0xA2 }, .reason = "CPU identification or timing" }, // cpuid
         .{ .bytes = &.{ 0x0F, 0x31 }, .reason = "CPU identification or timing" }, // rdtsc
-        .{ .bytes = &.{ 0xC8, 0x00, 0x00, 0x00 }, .reason = "Phase 4 has no use site" }, // enter
+        .{ .bytes = &.{ 0xC8, 0x10, 0x00, 0x01 }, .reason = reason_enter_nesting }, // enter 0x10, 1
         .{ .bytes = &.{ 0xD9, 0xC0 }, .reason = "x87 (Phase 5)" }, // fld st0
         .{ .bytes = &.{0x9B}, .reason = "x87 (Phase 5)" }, // fwait
         .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .reason = "SSE or MMX (later phase)" }, // addps xmm0, xmm1
@@ -194,6 +213,7 @@ test "refuse: the forms the lift covers are not refused" {
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x2E, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00 })); // mov eax, cs:[0x00402010]
     // ss stays refused: no check was run for it (plan 06-07, decision D-08).
     try testing.expectEqualStrings("segment override ss is not supported yet", reason_ss);
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xC8, 0x38, 0x00, 0x00 })); // enter 0x38, 0 (D-19)
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x01, 0xC8 })); // add eax, ecx
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xF3, 0xA5 })); // rep movsd
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xF2, 0xAE })); // repne scasb

@@ -296,8 +296,16 @@ const segment_cases = [_]Case{
     .{ .name = "cs_override_flat", .bytes = &.{ 0x2E, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
 };
 
-/// The full table: the base cases, then the forms added by plans 04-06, 04-07 and 06-07.
-pub const cases = base_cases ++ shift_cases ++ muldiv_cases ++ flag_cases ++ string_cases ++ segment_cases;
+/// `enter` at nesting level 0 (plan 06-08b, D-19). Each case ends in `leave; ret`: the harness calls
+/// the case, so esp must be back at the return address before `ret` (a bare `ret` after enter would
+/// pop the wrong slot). enter writes no flag, so the mask compares all six.
+const enter_cases = [_]Case{
+    .{ .name = "enter_frame_0038", .bytes = &.{ 0xC8, 0x38, 0x00, 0x00, 0xC9, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "enter_zero", .bytes = &.{ 0xC8, 0x00, 0x00, 0x00, 0xC9, 0xC3 }, .flag_mask = mask_arith },
+};
+
+/// The full table: the base cases, then the forms added by plans 04-06, 04-07, 06-07 and 06-08b.
+pub const cases = base_cases ++ shift_cases ++ muldiv_cases ++ flag_cases ++ string_cases ++ segment_cases ++ enter_cases;
 
 /// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
 /// displacement; the two indirect calls reach it through eax and through a dword in `.data`.
@@ -2101,7 +2109,7 @@ test "whole: each refusal row becomes a trap whose constant carries the row's re
         .{ .bytes = &.{0xCF}, .reason = "far control transfer" },
         .{ .bytes = &.{0x0F, 0xA2}, .reason = "CPU identification or timing" },
         .{ .bytes = &.{0x0F, 0x31}, .reason = "CPU identification or timing" },
-        .{ .bytes = &.{0xC8, 0x00, 0x00, 0x00}, .reason = "Phase 4 has no use site" },
+        .{ .bytes = &.{0xC8, 0x10, 0x00, 0x01}, .reason = "enter with nesting level above 0 (not lifted)" },
         .{ .bytes = &.{0xD9, 0xC0}, .reason = "x87 (Phase 5)" },
         .{ .bytes = &.{0x9B}, .reason = "x87 (Phase 5)" },
         .{ .bytes = &.{0x0F, 0x58, 0xC1}, .reason = "SSE or MMX (later phase)" },
