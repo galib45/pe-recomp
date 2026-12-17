@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const ir = @import("ir.zig");
+const flags = @import("flags.zig");
 
 /// Output ABI profile recomp32 (OD-1): the host interface of pcrecomp's recomp32
 /// runtime, used at the image's own base. Names and types follow
@@ -8,7 +9,7 @@ const ir = @import("ir.zig");
 ///
 /// Guest registers live in `i32` globals `@g_<reg>`. Lifted functions are `void()`
 /// so that `musttail` can connect them later (Phase 4 plan 03+).
-/// Flags are not published in this tracer; plan 03 adds `@g_flag_*` publication.
+/// Flags enter as an FK_EFLAGS word (`@g_flag_a`) and leave the same way: see `flags.zig`.
 pub const reg_names = [_][]const u8{ "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
 
 /// `g_mem_base` is `ptrdiff_t` on a 64-bit host: i64 in the IR. A 32-bit host
@@ -27,6 +28,7 @@ pub fn emitPrelude(w: *ir.Writer) !void {
     try w.line("@g_flag_b = external global i32", .{});
     try w.line("@g_flag_cf = external global i32", .{});
     try w.line("@g_cur_func = external global i32", .{});
+    try w.line("declare void @llvm.trap()", .{});
     try w.line("", .{});
 }
 
@@ -36,30 +38,35 @@ pub fn emitFunctionHeader(w: *ir.Writer, va: u32) !void {
     try w.line("define void @sub_{s}() {{", .{ir.va8(&buf, va)});
 }
 
-/// Entry block: one alloca per register (all in the entry block, so mem2reg can
-/// promote them), each loaded from its global, then a branch to the start block.
+/// Entry block: one alloca per register and per status flag (all in the entry block, so
+/// mem2reg can promote them), each register loaded from its global, the guest memory base
+/// computed once (`%mem`, research Pattern 2), then the flags unpacked and the branch to the
+/// start block (`flags.emitEntryUnpack` ends the entry block).
 pub fn emitEntry(w: *ir.Writer, start_va: u32) !void {
-    var buf: [8]u8 = undefined;
     try w.line("entry:", .{});
     for (reg_names) |name| {
         try w.line("  %r_{s} = alloca i32, align 4", .{name});
     }
+    try flags.emitAllocas(w);
     for (reg_names) |name| {
         const t = w.tmp();
         try w.line("  %t{d} = load i32, ptr @g_{s}, align 4", .{ t, name });
         try w.line("  store i32 %t{d}, ptr %r_{s}, align 4", .{ t, name });
     }
-    try w.line("  br label %b_{s}", .{ir.va8(&buf, start_va)});
+    try w.line("  %mb = load {s}, ptr @g_mem_base, align 8", .{mem_base_ir_type});
+    try w.line("  %mem = inttoptr {s} %mb to ptr", .{mem_base_ir_type});
+    try flags.emitEntryUnpack(w, start_va);
 }
 
-/// Exit: store every register back to its global, then `ret void`. The caller
-/// closes the function with `emitFunctionFooter`.
+/// Exit: store every register back to its global, publish the flags, then `ret void`.
+/// The caller closes the function with `emitFunctionFooter`.
 pub fn emitExit(w: *ir.Writer) !void {
     for (reg_names) |name| {
         const t = w.tmp();
         try w.line("  %t{d} = load i32, ptr %r_{s}, align 4", .{ t, name });
         try w.line("  store i32 %t{d}, ptr @g_{s}, align 4", .{ t, name });
     }
+    try flags.emitPublish(w);
     try w.line("  ret void", .{});
 }
 
@@ -86,7 +93,10 @@ test "profile emits the recomp32 header, entry and exit in order" {
     try testing.expect(std.mem.indexOf(u8, t, "@g_eax = external global i32\n") != null);
     try testing.expect(std.mem.indexOf(u8, t, "@g_mem_base = external global i64\n") != null);
     try testing.expect(std.mem.indexOf(u8, t, "define void @sub_00401000() {\n") != null);
-    try testing.expect(std.mem.indexOf(u8, t, "  br label %b_00401000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "label %badkind_00401000, label %b_00401000\n") != null);
     try testing.expect(std.mem.indexOf(u8, t, "b_00401000:\n") != null);
-    try testing.expect(std.mem.indexOf(u8, t, "  ret void\n}\n") != null);
+    // Exit publishes the flags last: kind, packed word, zero, CF, then the return.
+    try testing.expect(std.mem.indexOf(u8, t, "  store i32 8, ptr @g_flag_k, align 4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "@g_flag_cf, align 4\n  ret void\n}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "declare void @llvm.trap()\n") != null);
 }

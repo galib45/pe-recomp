@@ -50,6 +50,7 @@ fn liftHandler(ctx: Ctx, args: []const []const u8) u8 {
 test {
     _ = @import("lift.zig");
     _ = @import("lift/ir.zig");
+    _ = @import("lift/flags.zig");
     _ = @import("lift/manifest.zig");
     _ = @import("lift/profile_recomp32.zig");
     _ = @import("lift/corpus.zig");

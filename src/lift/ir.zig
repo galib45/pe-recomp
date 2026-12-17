@@ -55,6 +55,20 @@ pub const Writer = struct {
     }
 };
 
+/// An IR operand: a numbered temporary (printed `%tN`) or an integer constant (printed in
+/// decimal, which LLVM accepts for every integer width when the value fits that width).
+pub const Val = union(enum) {
+    tmp: u32,
+    konst: i64,
+
+    pub fn format(self: Val, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .tmp => |n| try w.print("%t{d}", .{n}),
+            .konst => |k| try w.print("{d}", .{k}),
+        }
+    }
+};
+
 /// Upper-case eight-digit hex of a VA, as used in `sub_XXXXXXXX` and `b_XXXXXXXX`.
 pub fn va8(buf: *[8]u8, va: u32) []const u8 {
     return std.fmt.bufPrint(buf, "{X:0>8}", .{va}) catch unreachable;

@@ -1,0 +1,258 @@
+const std = @import("std");
+const testing = std.testing;
+const ir = @import("ir.zig");
+const Val = ir.Val;
+
+/// The six status flags of the x86 model (LIFT-01, plan 04-03). Each is one `alloca i1` in the
+/// entry block. Eager i1 values are the decision recorded in research Pattern 3: LLVM promotes
+/// them to SSA and deletes the ones nothing reads, so the cost falls only at exits, calls and
+/// tail calls, where `emitPublish` packs them into the recomp32 EFLAGS words.
+pub const Flag = enum { cf, pf, af, zf, sf, of };
+
+/// Every status flag, in the order `emitEntryUnpack` and `emitPublish` walk them.
+pub const all_flags = [_]Flag{ .cf, .pf, .af, .zf, .sf, .of };
+
+/// Name of a flag's alloca (`%cf`) and of its `i1` value.
+pub fn name(f: Flag) []const u8 {
+    return @tagName(f);
+}
+
+/// EFLAGS bit position of each status flag, as recomp_types.h reads them in FK_EFLAGS form:
+/// CF 0, PF 2, AF 4, ZF 6, SF 7, OF 11.
+pub fn bitOf(f: Flag) u5 {
+    return switch (f) {
+        .cf => 0,
+        .pf => 2,
+        .af => 4,
+        .zf => 6,
+        .sf => 7,
+        .of => 11,
+    };
+}
+
+/// Bits every published word carries: bit 1 reads as one, and IF (0x200) is set in any
+/// process the runtime hosts (recomp_types.h RECOMP_EFLAGS_FIXED). Printed as 514 in the IR.
+pub const fixed_bits: i64 = 0x202;
+
+/// The FK_EFLAGS kind word (recomp_types.h). Phase 4 accepts only this kind.
+pub const kind_eflags: i64 = 8;
+
+/// The six allocas, all in the entry block so mem2reg can promote them.
+pub fn emitAllocas(w: *ir.Writer) !void {
+    try w.line("  %cf = alloca i1, align 1", .{});
+    try w.line("  %pf = alloca i1, align 1", .{});
+    try w.line("  %af = alloca i1, align 1", .{});
+    try w.line("  %zf = alloca i1, align 1", .{});
+    try w.line("  %sf = alloca i1, align 1", .{});
+    try w.line("  %of = alloca i1, align 1", .{});
+}
+
+/// Entry block tail. Unpacks the flag word into the six allocas from `@g_flag_a`, then checks
+/// the kind word `@g_flag_k`. Kind 8 branches to the start block. Any other kind branches to a
+/// trap block: Phase 4 accepts only FK_EFLAGS, and a Phase 6 kind must not be read as EFLAGS
+/// silently. The trap block follows the entry block and ends the function's entry phase.
+pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32) !void {
+    var buf: [8]u8 = undefined;
+    const va = ir.va8(&buf, start_va);
+
+    const kind = w.tmp();
+    try w.line("  %t{d} = load i32, ptr @g_flag_k, align 4", .{kind});
+    const word = w.tmp();
+    try w.line("  %t{d} = load i32, ptr @g_flag_a, align 4", .{word});
+    for (all_flags) |f| {
+        const masked = w.tmp();
+        try w.line("  %t{d} = and i32 %t{d}, {d}", .{ masked, word, @as(u32, 1) << bitOf(f) });
+        const bit = w.tmp();
+        try w.line("  %t{d} = icmp ne i32 %t{d}, 0", .{ bit, masked });
+        try w.line("  store i1 %t{d}, ptr %{s}, align 1", .{ bit, name(f) });
+    }
+
+    const bad = w.tmp();
+    try w.line("  %t{d} = icmp ne i32 %t{d}, {d}", .{ bad, kind, kind_eflags });
+    try w.line("  br i1 %t{d}, label %badkind_{s}, label %b_{s}", .{ bad, va, va });
+    try w.line("badkind_{s}:", .{va});
+    try w.line("  call void @llvm.trap()", .{});
+    try w.line("  unreachable", .{});
+}
+
+/// Load a flag's current `i1` value from its alloca.
+pub fn load(w: *ir.Writer, f: Flag) !Val {
+    const t = w.tmp();
+    try w.line("  %t{d} = load i1, ptr %{s}, align 1", .{ t, name(f) });
+    return .{ .tmp = t };
+}
+
+/// Store an `i1` value (a temporary or the constant 0 or 1) into a flag's alloca.
+pub fn store(w: *ir.Writer, f: Flag, v: Val) !void {
+    try w.line("  store i1 {f}, ptr %{s}, align 1", .{ v, name(f) });
+}
+
+/// Publish the flags at an exit: kind 8 in `@g_flag_k`, the packed word in `@g_flag_a`
+/// (each flag's bit OR-ed in, plus the fixed 514), 0 in `@g_flag_b`, and CF as a 32-bit value
+/// in `@g_flag_cf`. Every `ret` and, later, every call and tail call calls this once.
+pub fn emitPublish(w: *ir.Writer) !void {
+    var acc: Val = .{ .konst = fixed_bits };
+    var cf32: Val = .{ .konst = 0 };
+    for (all_flags) |f| {
+        const bit = try load(w, f);
+        const z = w.tmp();
+        try w.line("  %t{d} = zext i1 {f} to i32", .{ z, bit });
+        var term: Val = .{ .tmp = z };
+        if (bitOf(f) != 0) {
+            const shifted = w.tmp();
+            try w.line("  %t{d} = shl i32 {f}, {d}", .{ shifted, term, bitOf(f) });
+            term = .{ .tmp = shifted };
+        }
+        if (f == .cf) cf32 = .{ .tmp = z };
+        const merged = w.tmp();
+        try w.line("  %t{d} = or i32 {f}, {f}", .{ merged, acc, term });
+        acc = .{ .tmp = merged };
+    }
+    try w.line("  store i32 {d}, ptr @g_flag_k, align 4", .{kind_eflags});
+    try w.line("  store i32 {f}, ptr @g_flag_a, align 4", .{acc});
+    try w.line("  store i32 0, ptr @g_flag_b, align 4", .{});
+    try w.line("  store i32 {f}, ptr @g_flag_cf, align 4", .{cf32});
+}
+
+fn not1(w: *ir.Writer, v: Val) !Val {
+    const t = w.tmp();
+    try w.line("  %t{d} = xor i1 {f}, true", .{ t, v });
+    return .{ .tmp = t };
+}
+
+fn binI1(w: *ir.Writer, comptime op: []const u8, a: Val, b: Val) !Val {
+    const t = w.tmp();
+    try w.line("  %t{d} = " ++ op ++ " i1 {f}, {f}", .{ t, a, b });
+    return .{ .tmp = t };
+}
+
+/// SF xor OF: the "less" relation (signed <).
+fn lessThan(w: *ir.Writer) !Val {
+    return binI1(w, "xor", try load(w, .sf), try load(w, .of));
+}
+
+/// SF equals OF: the signed ">=" relation.
+fn sfEqOf(w: *ir.Writer) !Val {
+    return binI1(w, "icmp eq", try load(w, .sf), try load(w, .of));
+}
+
+/// The i1 value of x86 condition code `cc` (0..15 in the order O NO B AE E NE BE A S NS P NP
+/// L GE LE G, the low nibble of Jcc and SETcc). Returns the temporary that holds it.
+pub fn cond(w: *ir.Writer, cc: u4) !Val {
+    return switch (cc) {
+        0 => try load(w, .of),
+        1 => try not1(w, try load(w, .of)),
+        2 => try load(w, .cf),
+        3 => try not1(w, try load(w, .cf)),
+        4 => try load(w, .zf),
+        5 => try not1(w, try load(w, .zf)),
+        6 => try binI1(w, "or", try load(w, .cf), try load(w, .zf)),
+        7 => try binI1(w, "and", try not1(w, try load(w, .cf)), try not1(w, try load(w, .zf))),
+        8 => try load(w, .sf),
+        9 => try not1(w, try load(w, .sf)),
+        10 => try load(w, .pf),
+        11 => try not1(w, try load(w, .pf)),
+        12 => try lessThan(w),
+        13 => try sfEqOf(w),
+        14 => try binI1(w, "or", try load(w, .zf), try lessThan(w)),
+        15 => try binI1(w, "and", try not1(w, try load(w, .zf)), try sfEqOf(w)),
+    };
+}
+
+/// The number of the temporary the last line of `text` defines (`%tN = ...`), or null.
+fn lastTmp(text: []const u8) ?u32 {
+    const body = std.mem.trimEnd(u8, text, "\n");
+    const start = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |i| i + 1 else 0;
+    const last = body[start..];
+    const pct = std.mem.indexOf(u8, last, "%t") orelse return null;
+    var end = pct + 2;
+    while (end < last.len and std.ascii.isDigit(last[end])) : (end += 1) {}
+    return std.fmt.parseInt(u32, last[pct + 2 .. end], 10) catch null;
+}
+
+test "flags emitAllocas declares six i1 allocas in the entry block" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    try emitAllocas(&w);
+    const t = w.text();
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, t, '\n');
+    while (it.next()) |l| {
+        if (std.mem.indexOf(u8, l, "alloca i1") != null) count += 1;
+    }
+    try testing.expectEqual(@as(usize, 6), count);
+    for (all_flags) |f| {
+        var buf: [16]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "%{s} = alloca i1", .{name(f)});
+        try testing.expect(std.mem.indexOf(u8, t, want) != null);
+    }
+}
+
+test "flags entry unpack reads @g_flag_a, stores each flag bit, and traps any kind other than 8" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    try emitEntryUnpack(&w, 0x00401000);
+    const t = w.text();
+    try testing.expect(std.mem.indexOf(u8, t, "load i32, ptr @g_flag_a") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t1, 1\n") != null); // CF is bit 0
+    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t1, 2048\n") != null); // OF is bit 11
+    try testing.expect(std.mem.indexOf(u8, t, "icmp ne i32 %t0, 8\n") != null); // kind word is %t0
+    try testing.expect(std.mem.indexOf(u8, t, "br i1 ") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "label %badkind_00401000, label %b_00401000") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "call void @llvm.trap()") != null);
+}
+
+test "flags publish packs the six flags over the fixed 514 and stores kind 8" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    try emitPublish(&w);
+    const t = w.text();
+    try testing.expect(std.mem.indexOf(u8, t, "store i32 8, ptr @g_flag_k, align 4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "store i32 0, ptr @g_flag_b, align 4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "or i32 514, ") != null); // the fixed bit, as a literal
+    try testing.expect(std.mem.indexOf(u8, t, "zext i1 %t") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "shl i32 ") != null); // PF, AF, ZF, SF, OF are shifted
+    try testing.expect(std.mem.indexOf(u8, t, "store i32 %t") != null); // the packed word
+    try testing.expect(std.mem.indexOf(u8, t, "@g_flag_cf, align 4\n") != null);
+}
+
+test "flags condition predicates cover all 16 codes in x86 order and read the right flags" {
+    // Each code reads the flags its definition names. The last defined temporary is the result.
+    const Spec = struct { cc: u4, reads: []const []const u8, last_op: []const u8 };
+    const specs = [_]Spec{
+        .{ .cc = 0, .reads = &.{"%of"}, .last_op = "load i1" }, // O
+        .{ .cc = 1, .reads = &.{"%of"}, .last_op = "xor i1" }, // NO
+        .{ .cc = 2, .reads = &.{"%cf"}, .last_op = "load i1" }, // B
+        .{ .cc = 3, .reads = &.{"%cf"}, .last_op = "xor i1" }, // AE
+        .{ .cc = 4, .reads = &.{"%zf"}, .last_op = "load i1" }, // E
+        .{ .cc = 5, .reads = &.{"%zf"}, .last_op = "xor i1" }, // NE
+        .{ .cc = 6, .reads = &.{ "%cf", "%zf" }, .last_op = "or i1" }, // BE
+        .{ .cc = 7, .reads = &.{ "%cf", "%zf" }, .last_op = "and i1" }, // A
+        .{ .cc = 8, .reads = &.{"%sf"}, .last_op = "load i1" }, // S
+        .{ .cc = 9, .reads = &.{"%sf"}, .last_op = "xor i1" }, // NS
+        .{ .cc = 10, .reads = &.{"%pf"}, .last_op = "load i1" }, // P
+        .{ .cc = 11, .reads = &.{"%pf"}, .last_op = "xor i1" }, // NP
+        .{ .cc = 12, .reads = &.{ "%sf", "%of" }, .last_op = "xor i1" }, // L
+        .{ .cc = 13, .reads = &.{ "%sf", "%of" }, .last_op = "icmp eq i1" }, // GE
+        .{ .cc = 14, .reads = &.{ "%zf", "%sf", "%of" }, .last_op = "or i1" }, // LE
+        .{ .cc = 15, .reads = &.{ "%zf", "%sf", "%of" }, .last_op = "and i1" }, // G
+    };
+    for (specs) |s| {
+        var w = ir.Writer.init(testing.allocator);
+        defer w.deinit();
+        const v = try cond(&w, s.cc);
+        const t = w.text();
+        for (s.reads) |r| {
+            if (std.mem.indexOf(u8, t, r) == null) {
+                std.debug.print("cond {d}: text does not read {s}\n{s}", .{ s.cc, r, t });
+                return error.MissingFlagRead;
+            }
+        }
+        // The last line defines the returned temporary and uses the expected operation.
+        const last = std.mem.trimEnd(u8, t, "\n");
+        const line_start = std.mem.lastIndexOfScalar(u8, last, '\n') orelse 0;
+        const last_line = last[line_start..];
+        try testing.expect(std.mem.indexOf(u8, last_line, s.last_op) != null);
+        try testing.expectEqual(@as(?u32, v.tmp), lastTmp(t));
+    }
+}
