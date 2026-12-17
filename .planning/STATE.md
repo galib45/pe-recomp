@@ -2,12 +2,12 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
-current_plan: 6
+current_plan: 7
 status: executing
-stopped_at: Completed 04-05-PLAN.md
-last_updated: "2026-12-17T13:36:33.000Z"
+stopped_at: Completed 04-06-PLAN.md
+last_updated: "2026-12-17T14:19:50.000Z"
 last_activity: 2026-12-17
-last_activity_desc: Completed 04-04 — shared analysis inputs, per-function CFG, jcc/jmp/ret/ret imm16/loop family, tail calls; 73-case native-oracle corpus matches on 19272 vectors
+last_activity_desc: Completed 04-06 — shifts and rotates, mul/imul/div/idiv with traps, sign extension, pushfd/popfd/pushad/popad/lahf/sahf/flag ops/leave; DF alloca; 117-case native-oracle corpus matches on 30888 vectors; two fault cases end by signal on both sides
 state_head: 629aa89fda3c36305b734f429fcc6ddecc39c245
 progress:
   total_phases: 11
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
-Current Plan: 6
+Current Plan: 7
 Total Plans in Phase: 9
-Status: Ready to execute (plan 04-06)
-Last activity: 2026-12-17 - Completed 04-04: per-function CFG, jcc/jmp/ret/ret imm16, loop family, tail calls, 73-case corpus
+Status: Ready to execute (plan 04-07)
+Last activity: 2026-12-17 - Completed 04-06: shifts and rotates, multiply and divide with traps, flag-register and stack-frame forms, DF alloca, 117-case corpus
 
 Progress: [████████░░] 77%
 
@@ -66,6 +66,7 @@ Progress: [████████░░] 77%
 | Phase 4 P03 | unknown | 3 tasks | 8 files |
 | Phase 4 P04 | unknown | 3 tasks | 10 files |
 | Phase 4 P05 | unknown | 3 tasks | 7 files |
+| Phase 4 P06 | unknown | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -112,6 +113,11 @@ Progress: [████████░░] 77%
 - [Phase 4 P04]: lift --function must be a start analyze reports on the rebased copy; config VA lists (entry, seeds, skip) shift by the rebase delta
 - [Phase 4 P04]: Loop masks in the corpus use 0x8C5 (AF undefined on the jz path after test); the oracle restores esp after the call so ret imm16 callees work
 - [Phase 4 P04]: Calls, indirect jumps and table switches refuse by name until plan 05; 16-bit ret, push, pop refuse by name
+- [Phase 4 P06]: Shifts run in i64 on a count of 0..63 and truncate, so no LLVM shift is poison; a masked count of zero selects the old destination and flags. rcl and rcr are a closed form in i64 (no loop, no counter alloca)
+- [Phase 4 P06]: Division faults (zero divisor, INT64_MIN / -1, quotient over 32 bits) are llvm.trap blocks reached before the division; the 8- and 16-bit divide is refused by name. Fault cases: lifted ends by SIGILL, native by SIGFPE
+- [Phase 4 P06]: DF is a function-local alloca, clear at entry, not in FK_EFLAGS; assumed clear across guest calls. pushfd and popfd read and write it
+- [Phase 4 P06]: Corpus Case.constrain rewrites a vector's registers before it is written (divide vectors are kept clear of the faults); the corpus slot area is at 128 (extra_slot0)
+- [Phase 4 P06]: A flag case whose instruction takes flags from the stack address (sub esp) cannot be compared across the harness and native stacks; the frame uses lea
 
 ### Pending Todos
 
@@ -129,6 +135,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-17T13:36:33.000Z
-Stopped at: Completed 04-05-PLAN.md
+Last session: 2026-12-17T14:19:50.000Z
+Stopped at: Completed 04-06-PLAN.md
 Resume file: None
