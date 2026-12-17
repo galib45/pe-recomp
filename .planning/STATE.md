@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
-current_plan: 7
+current_plan: 8
 status: executing
-stopped_at: Completed 04-06-PLAN.md
-last_updated: "2026-12-17T14:19:50.000Z"
+stopped_at: Completed 04-07-PLAN.md
+last_updated: "2026-12-17T14:42:04.000Z"
 last_activity: 2026-12-17
-last_activity_desc: Completed 04-06 — shifts and rotates, mul/imul/div/idiv with traps, sign extension, pushfd/popfd/pushad/popad/lahf/sahf/flag ops/leave; DF alloca; 117-case native-oracle corpus matches on 30888 vectors; two fault cases end by signal on both sides
+last_activity_desc: Completed 04-07 — decoder exports attributes, widths, segment and Zydis flag masks; string instructions with rep, repe and repne as element loops; refusal table checked before any handler; corpus 128 cases / 33792 vectors agree; thotd gated suite 358/359 (1 skipped, env-gated)
 state_head: 629aa89fda3c36305b734f429fcc6ddecc39c245
 progress:
   total_phases: 11
   completed_phases: 3
   total_plans: 26
-  completed_plans: 21
-  percent: 77
+  completed_plans: 22
+  percent: 85
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
-Current Plan: 7
+Current Plan: 8
 Total Plans in Phase: 9
-Status: Ready to execute (plan 04-07)
-Last activity: 2026-12-17 - Completed 04-06: shifts and rotates, multiply and divide with traps, flag-register and stack-frame forms, DF alloca, 117-case corpus
+Status: Ready to execute (plan 04-08)
+Last activity: 2026-12-17 - Completed 04-07: decoder flag and segment exports, string instructions (rep, repe, repne), refusal table with named reasons; 128-case corpus agrees
 
-Progress: [████████░░] 77%
+Progress: [█████████░] 85%
 
 ## Performance Metrics
 
@@ -67,6 +67,7 @@ Progress: [████████░░] 77%
 | Phase 4 P04 | unknown | 3 tasks | 10 files |
 | Phase 4 P05 | unknown | 3 tasks | 7 files |
 | Phase 4 P06 | unknown | 3 tasks | 7 files |
+| Phase 4 P07 | unknown | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -135,6 +136,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-17T14:19:50.000Z
-Stopped at: Completed 04-06-PLAN.md
+Last session: 2026-12-17T14:42:04.000Z
+Stopped at: Completed 04-07-PLAN.md
 Resume file: None
