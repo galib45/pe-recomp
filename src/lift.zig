@@ -89,22 +89,11 @@ pub fn runWith(
         return 1;
     }
 
-    // The function must start inside an executable section that has file bytes.
-    const va = opts.function_va;
-    if (va < layout.image_base) return outsideCode(err, va);
-    const rva = va - layout.image_base;
-    const idx = pe32.sectionForRva(layout.sections, rva) orelse return outsideCode(err, va);
-    const sec = layout.sections[idx];
-    if (!pe32.isExecutable(sec.characteristics) or !pe32.hasFileBytes(sec)) return outsideCode(err, va);
-    const start_off = pe32.rvaToOffset(layout.sections, rva) orelse return outsideCode(err, va);
-    const sec_file_end: u64 = @as(u64, sec.pointer_to_raw_data) + sec.size_of_raw_data;
-    const file_end: usize = @intCast(@min(sec_file_end, bytes.len));
-
     // Emit the module in memory. Nothing reaches disk until the whole lift succeeds.
+    const va = opts.function_va;
     var w = ir.Writer.init(gpa);
     defer w.deinit();
-    const module_ok = emitTracer(&w, bytes, start_off, file_end, va, err);
-    if (!module_ok) return 1;
+    if (!emitModule(&w, bytes, layout, &.{va}, err)) return 1;
 
     // Atomic write: a temporary name, then a rename into place.
     var name_buf: [8]u8 = undefined;
@@ -193,11 +182,6 @@ fn parseHexVa(s: []const u8) ?u32 {
     return std.fmt.parseInt(u32, digits, 16) catch null;
 }
 
-fn outsideCode(err: *std.Io.Writer, va: u32) u8 {
-    err.print("lift: 0x{x:0>8}: outside executable file-backed code\n", .{va}) catch {};
-    return 1;
-}
-
 /// True when `out` resolves to the input file's folder or to a path inside it.
 fn outInsideInputFolder(io: std.Io, gpa: std.mem.Allocator, exe: []const u8, out: []const u8) !bool {
     const cwd = try std.process.currentPathAlloc(io, gpa);
@@ -213,37 +197,72 @@ fn outInsideInputFolder(io: std.Io, gpa: std.mem.Allocator, exe: []const u8, out
         std.fs.path.isSep(out_abs[in_dir.len]);
 }
 
-/// Decode the function at `start_off` (file offset) and emit its module into `w`.
-/// Returns false after printing a refusal; `w` is then discarded by the caller.
-fn emitTracer(
+const EmitError = std.Io.Writer.Error || error{Refused};
+
+/// Emit one recomp32 module holding a `define` for each function VA in `vas`, after a
+/// single prelude. Used by the CLI (one VA) and by the corpus runner (many). Returns false
+/// after printing a refusal to `err`; the caller then discards `w`.
+pub fn emitModule(
     w: *ir.Writer,
     bytes: []const u8,
-    start_off: u32,
-    file_end: usize,
-    va: u32,
+    layout: pe32.Layout,
+    vas: []const u32,
     err: *std.Io.Writer,
 ) bool {
-    emitModule(w, bytes, start_off, file_end, va, err) catch |e| {
-        if (e == error.Refused) return false;
-        err.print("lift: out of memory\n", .{}) catch {};
+    emitModuleBody(w, bytes, layout, vas, err) catch |e| {
+        if (e != error.Refused) err.print("lift: cannot build the module text ({s})\n", .{@errorName(e)}) catch {};
         return false;
     };
     return true;
 }
 
-const EmitError = std.Io.Writer.Error || error{Refused};
-
-fn emitModule(
+fn emitModuleBody(
     w: *ir.Writer,
     bytes: []const u8,
-    start_off: u32,
+    layout: pe32.Layout,
+    vas: []const u32,
+    err: *std.Io.Writer,
+) EmitError!void {
+    try w.comment("pe-recomp lift, profile recomp32, tracer form");
+    try profile.emitPrelude(w);
+    for (vas) |va| {
+        w.next_tmp = 0;
+        const range = try codeRange(bytes, layout, va, err);
+        try emitFunction(w, bytes, range.start, range.end, va, err);
+    }
+}
+
+const CodeRange = struct { start: usize, end: usize };
+
+/// File-offset range of the executable, file-backed section that holds `va`.
+fn codeRange(bytes: []const u8, layout: pe32.Layout, va: u32, err: *std.Io.Writer) error{Refused}!CodeRange {
+    if (va < layout.image_base) return refuseOutside(err, va);
+    const rva = va - layout.image_base;
+    const idx = pe32.sectionForRva(layout.sections, rva) orelse return refuseOutside(err, va);
+    const sec = layout.sections[idx];
+    if (!pe32.isExecutable(sec.characteristics) or !pe32.hasFileBytes(sec)) return refuseOutside(err, va);
+    const start_u32 = pe32.rvaToOffset(layout.sections, rva) orelse return refuseOutside(err, va);
+    const sec_end: u64 = @as(u64, sec.pointer_to_raw_data) + sec.size_of_raw_data;
+    const bytes_end: u64 = bytes.len;
+    const file_end: u64 = @min(sec_end, bytes_end);
+    return .{ .start = @as(usize, start_u32), .end = @intCast(file_end) };
+}
+
+fn refuseOutside(err: *std.Io.Writer, va: u32) error{Refused} {
+    err.print("lift: 0x{x:0>8}: outside executable file-backed code\n", .{va}) catch {};
+    return error.Refused;
+}
+
+/// Decode the straight-line function at file range [start_off, file_end) and emit it.
+fn emitFunction(
+    w: *ir.Writer,
+    bytes: []const u8,
+    start_off: usize,
     file_end: usize,
     va: u32,
     err: *std.Io.Writer,
 ) EmitError!void {
-    try w.comment("pe-recomp lift, profile recomp32, tracer form");
     try w.line("; function 0x{X:0>8}", .{va});
-    try profile.emitPrelude(w);
     try profile.emitFunctionHeader(w, va);
     try profile.emitEntry(w, va);
     try profile.emitBlockLabel(w, va);
@@ -272,6 +291,12 @@ fn emitModule(
             try w.line("  ; 0x{X:0>8} mov {s}, imm32", .{ cur_va, reg });
             try w.line("  store i32 {d}, ptr %r_{s}, align 4", .{ signed, reg });
         } else if (len == 1 and opcode == 0xC3 and std.mem.eql(u8, mnem, "ret")) {
+            // ret pops the return address: esp = esp + 4 (a plain add, no wrap flags).
+            const t_old = w.tmp();
+            const t_new = w.tmp();
+            try w.line("  %t{d} = load i32, ptr %r_esp, align 4", .{t_old});
+            try w.line("  %t{d} = add i32 %t{d}, 4", .{ t_new, t_old });
+            try w.line("  store i32 %t{d}, ptr %r_esp, align 4", .{t_new});
             try profile.emitExit(w);
             try profile.emitFunctionFooter(w);
             return;
@@ -355,6 +380,7 @@ test "lift tracer: mov imm32 then ret writes a deterministic sub_00401000.ll tha
     defer gpa.free(ll1);
     try testing.expect(std.mem.indexOf(u8, ll1, "define void @sub_00401000() {\n") != null);
     try testing.expect(std.mem.indexOf(u8, ll1, "  store i32 305419896, ptr %r_eax, align 4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, ll1, "  %t") != null and std.mem.indexOf(u8, ll1, "add i32") != null);
     try testing.expect(!hasTargetLine(ll1));
 
     // Same input again: byte-identical output.
@@ -411,8 +437,7 @@ test "lift refuses an instruction outside the tracer shapes: names the VA and mn
     try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
     try testing.expect(std.mem.indexOf(u8, errw.written(), "lift: 0x00401005: unsupported nop\n") != null);
     try testing.expectEqual(@as(usize, 0), out_w.written().len);
-    const probe = tmp.dir.statFile(io, "out/sub_00401000.ll", .{});
-    try testing.expect(std.meta.isError(probe));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_00401000.ll", .{})));
 }
 
 test "lift refuses an output folder that is the input file's folder" {

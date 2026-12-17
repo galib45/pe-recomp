@@ -1,0 +1,306 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const pe32 = @import("../pe/pe32.zig");
+const lift = @import("../lift.zig");
+const ir = @import("ir.zig");
+
+/// One synthetic instruction case. The bytes are our own test code, so they may be
+/// committed; no game bytes are in this file.
+pub const Case = struct {
+    name: []const u8,
+    /// At most 16 bytes. Each case starts at its own 16-byte-aligned VA.
+    bytes: []const u8,
+    /// EFLAGS bits compared after the call. 0 for the tracer: flags are not published yet.
+    flag_mask: u32,
+};
+
+pub const cases = [_]Case{
+    .{ .name = "mov_eax_imm32", .bytes = &.{ 0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3 }, .flag_mask = 0 },
+};
+
+/// Linked image base of the fixture. The recomp32 profile uses the linked base (OD-1).
+pub const image_base: u32 = 0x00400000;
+const text_rva: u32 = 0x1000;
+const case_stride: u32 = 16;
+
+/// 8 edge vectors followed by 256 seeded random vectors, per case.
+pub const vectors_per_case: usize = 264;
+const edge_count: usize = 8;
+const edge_values = [_]u32{ 0, 1, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff };
+const vector_seed: u64 = 0x5EED0401;
+
+/// Entry VA of case `index`: `.text` at RVA 0x1000 plus a 16-byte stride.
+pub fn caseVa(index: usize) u32 {
+    return image_base + text_rva + @as(u32, @intCast(index)) * case_stride;
+}
+
+/// PE32 fixture holding every case: `.text` at RVA 0x1000, file offset 0x400.
+pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
+    const text_size: u32 = std.mem.alignForward(u32, case_stride * @as(u32, @intCast(cases.len)), 0x200);
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{.{
+            .name = ".text",
+            .virtual_size = text_size,
+            .virtual_address = text_rva,
+            .size_of_raw_data = text_size,
+            .pointer_to_raw_data = 0x400,
+            .characteristics = 0x60000020,
+        }},
+        .file_len = 0x400 + text_size,
+        .image_base = image_base,
+        .entry_rva = text_rva,
+    });
+    for (cases, 0..) |c, i| {
+        std.debug.assert(c.bytes.len <= case_stride);
+        const at = 0x400 + i * case_stride;
+        @memcpy(bytes[at .. at + c.bytes.len], c.bytes);
+    }
+    return bytes;
+}
+
+/// Vector lines for one case: `<hexVA> <mask> <eflags_in> <eax> <ecx> <edx> <ebx> <esi> <edi> <ebp>`.
+/// Vectors 0..7 set eax to each edge value and the rest to 0 with eflags 0x202. Vectors 8..263
+/// take seven random registers and eflags = (random & 0x8D5) | 0x202, from one fixed seed.
+pub fn writeVectors(w: *std.Io.Writer, va: u32, flag_mask: u32) !void {
+    var prng = std.Random.DefaultPrng.init(vector_seed);
+    const rnd = prng.random();
+    var i: usize = 0;
+    while (i < vectors_per_case) : (i += 1) {
+        var regs: [7]u32 = @splat(0); // eax ecx edx ebx esi edi ebp
+        var ef: u32 = 0x202;
+        if (i < edge_count) {
+            regs[0] = edge_values[i];
+        } else {
+            for (&regs) |*r| r.* = rnd.int(u32);
+            ef = (rnd.int(u32) & 0x8D5) | 0x202;
+        }
+        try w.print("{x} {x} {x} {x} {x} {x} {x} {x} {x} {x}\n", .{
+            va, flag_mask, ef, regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6],
+        });
+    }
+}
+
+/// `dispatch.c`: the function table the harness calls through, one `sub_<VA8>` per VA.
+pub fn writeDispatch(w: *std.Io.Writer, vas: []const u32) !void {
+    try w.writeAll(
+        \\#include <stdint.h>
+        \\typedef void (*recomp_func_t)(void);
+        \\struct dispatch_entry { uint32_t va; recomp_func_t fn; };
+        \\
+    );
+    for (vas) |va| try w.print("void sub_{X:0>8}(void);\n", .{va});
+    try w.writeAll("const struct dispatch_entry recomp_dispatch_table[] = {\n");
+    for (vas) |va| try w.print("  {{ 0x{X:0>8}u, sub_{X:0>8} }},\n", .{ va, va });
+    try w.writeAll("};\n");
+    try w.print("const unsigned recomp_dispatch_count = {d};\n", .{vas.len});
+}
+
+fn exitedOk(term: std.process.Child.Term) bool {
+    return switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+/// Run `zig cc` (or any command) with stdout and stderr captured, and fail on a non-zero exit.
+fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+    const res = try std.process.run(gpa, io, .{ .argv = argv });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    if (!exitedOk(res.term)) {
+        std.debug.print("lift corpus: command failed: {s}\n{s}", .{ argv[0], res.stderr });
+        return error.CommandFailed;
+    }
+}
+
+/// Spawn `argv` with stdin from a file (or ignored), stdout and stderr to files in `dir`.
+fn runWithFiles(
+    io: std.Io,
+    dir: std.Io.Dir,
+    argv: []const []const u8,
+    stdin_name: ?[]const u8,
+    stdout_name: []const u8,
+    stderr_name: []const u8,
+) !std.process.Child.Term {
+    const in_f: ?std.Io.File = if (stdin_name) |n| try dir.openFile(io, n, .{}) else null;
+    defer if (in_f) |f| f.close(io);
+    const out_f = try dir.createFile(io, stdout_name, .{});
+    defer out_f.close(io);
+    const err_f = try dir.createFile(io, stderr_name, .{});
+    defer err_f.close(io);
+    const stdin_io: std.process.SpawnOptions.StdIo = if (in_f) |f| .{ .file = f } else .ignore;
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = stdin_io,
+        .stdout = .{ .file = out_f },
+        .stderr = .{ .file = err_f },
+    });
+    return child.wait(io);
+}
+
+fn joinPath(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8) ![]u8 {
+    return std.fs.path.join(gpa, &.{ dir_path, name });
+}
+
+// Lift, compile, run and compare the corpus. The native oracle is the reference: every
+// result line of the lifted harness must equal the line the original bytes produce.
+test "lift corpus: mov_eax_imm32 matches native oracle" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    std.debug.print("lift corpus: zig {s}\n", .{builtin.zig_version_string});
+
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+
+    var vas: [cases.len]u32 = undefined;
+    for (&vas, 0..) |*v, i| v.* = caseVa(i);
+
+    // 1. Lift every case into one module through the library entry point.
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    if (!lift.emitModule(&w, image, layout, &vas, &lift_err.writer)) {
+        std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+
+    // 2. Everything else goes into a temporary directory the test creates.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "module.ll", .data = w.text() });
+
+    var disp = std.Io.Writer.Allocating.init(gpa);
+    defer disp.deinit();
+    try writeDispatch(&disp.writer, &vas);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dispatch.c", .data = disp.written() });
+
+    var vec = std.Io.Writer.Allocating.init(gpa);
+    defer vec.deinit();
+    for (cases, 0..) |c, i| try writeVectors(&vec.writer, caseVa(i), c.flag_mask);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vectors.txt", .data = vec.written() });
+
+    // 3. Compile: lifted module with zig cc, harness, and the i386 oracle.
+    const ll = try joinPath(gpa, dir_path, "module.ll");
+    defer gpa.free(ll);
+    const module_o = try joinPath(gpa, dir_path, "module.o");
+    defer gpa.free(module_o);
+    const dispatch_c = try joinPath(gpa, dir_path, "dispatch.c");
+    defer gpa.free(dispatch_c);
+    const harness_bin = try joinPath(gpa, dir_path, "harness");
+    defer gpa.free(harness_bin);
+    const oracle_bin = try joinPath(gpa, dir_path, "oracle32");
+    defer gpa.free(oracle_bin);
+    const image_path = try joinPath(gpa, dir_path, "image.exe");
+    defer gpa.free(image_path);
+
+    const cc_module = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll, "-o", module_o };
+    try runChecked(gpa, io, &cc_module);
+    const cc_harness = [_][]const u8{
+        "zig",          "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
+        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+    };
+    try runChecked(gpa, io, &cc_harness);
+    const cc_oracle = [_][]const u8{ "zig", "cc", "-target", "x86-linux-musl", "-static", "-O1", "test/lift/oracle32.c", "-o", oracle_bin };
+    try runChecked(gpa, io, &cc_oracle);
+
+    // 4. Selftest. If the oracle cannot be executed at all, the corpus is unavailable here.
+    const selftest_argv = [_][]const u8{ oracle_bin, "--selftest" };
+    const st_term = runWithFiles(io, tmp.dir, &selftest_argv, null, "selftest.out", "selftest.err") catch |e| {
+        std.debug.print("lift corpus: oracle32 cannot be executed here ({s}); corpus skipped\n", .{@errorName(e)});
+        return error.SkipZigTest;
+    };
+    if (!exitedOk(st_term)) {
+        const st_err = try tmp.dir.readFileAlloc(io, "selftest.err", gpa, .unlimited);
+        defer gpa.free(st_err);
+        std.debug.print("lift corpus: oracle32 selftest failed:\n{s}", .{st_err});
+        return error.SelftestFailed;
+    }
+
+    // 5. Run both on the same vectors and compare stdout byte for byte, line by line.
+    const harness_argv = [_][]const u8{ harness_bin, image_path };
+    const h_term = try runWithFiles(io, tmp.dir, &harness_argv, "vectors.txt", "harness.out", "harness.err");
+    if (!exitedOk(h_term)) {
+        const h_err = try tmp.dir.readFileAlloc(io, "harness.err", gpa, .unlimited);
+        defer gpa.free(h_err);
+        std.debug.print("lift corpus: harness failed:\n{s}", .{h_err});
+        return error.HarnessFailed;
+    }
+    const oracle_argv = [_][]const u8{ oracle_bin, image_path };
+    const o_term = try runWithFiles(io, tmp.dir, &oracle_argv, "vectors.txt", "oracle.out", "oracle.err");
+    if (!exitedOk(o_term)) {
+        const o_err = try tmp.dir.readFileAlloc(io, "oracle.err", gpa, .unlimited);
+        defer gpa.free(o_err);
+        std.debug.print("lift corpus: oracle failed:\n{s}", .{o_err});
+        return error.OracleFailed;
+    }
+
+    const h_out = try tmp.dir.readFileAlloc(io, "harness.out", gpa, .unlimited);
+    defer gpa.free(h_out);
+    const o_out = try tmp.dir.readFileAlloc(io, "oracle.out", gpa, .unlimited);
+    defer gpa.free(o_out);
+
+    var hit = std.mem.splitScalar(u8, h_out, '\n');
+    var oit = std.mem.splitScalar(u8, o_out, '\n');
+    var index: usize = 0;
+    while (true) {
+        const a = hit.next();
+        const b = oit.next();
+        if (a == null and b == null) break;
+        const la = a orelse "";
+        const lb = b orelse "";
+        if (la.len == 0 and lb.len == 0) continue; // trailing newline in both files
+        if (!std.mem.eql(u8, la, lb)) {
+            const case_index = index / vectors_per_case;
+            std.debug.print(
+                "lift corpus: MISMATCH case {s} vector {d}\n  harness: {s}\n  oracle:  {s}\n",
+                .{ cases[case_index].name, index % vectors_per_case, la, lb },
+            );
+            return error.OutputMismatch;
+        }
+        index += 1;
+    }
+    const expected = vectors_per_case * cases.len;
+    if (index != expected) {
+        std.debug.print("lift corpus: expected {d} result lines, got {d}\n", .{ expected, index });
+        return error.WrongLineCount;
+    }
+    std.debug.print("lift corpus: {d} vectors, harness and native oracle agree\n", .{index});
+}
+
+test "dispatch.c declares each function and the table has one entry per VA" {
+    const gpa = testing.allocator;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    const vas = [_]u32{ 0x00401000, 0x00401010 };
+    try writeDispatch(&out.writer, &vas);
+    const t = out.written();
+    try testing.expect(std.mem.indexOf(u8, t, "void sub_00401000(void);\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "{ 0x00401010u, sub_00401010 },\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "const unsigned recomp_dispatch_count = 2;\n") != null);
+}
+
+test "vector generator writes 264 lines of ten hex fields with the edge vectors first" {
+    const gpa = testing.allocator;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try writeVectors(&out.writer, 0x00401000, 0);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, out.written(), '\n');
+    while (it.next()) |l| {
+        if (l.len == 0) continue;
+        lines += 1;
+        try testing.expectEqual(@as(usize, 10), std.mem.count(u8, l, " ") + 1);
+    }
+    try testing.expectEqual(vectors_per_case, lines);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "401000 0 202 0 0 0 0 0 0 0\n"));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "401000 0 202 ffffffff 0 0 0 0 0 0\n") != null);
+}

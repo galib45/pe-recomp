@@ -51,6 +51,7 @@ test {
     _ = @import("lift.zig");
     _ = @import("lift/ir.zig");
     _ = @import("lift/profile_recomp32.zig");
+    _ = @import("lift/corpus.zig");
     _ = @import("pe/pe32.zig");
     _ = @import("pe/imports.zig");
     _ = @import("pe/relocs.zig");
