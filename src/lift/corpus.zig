@@ -98,7 +98,7 @@ pub const cases = [_]Case{
 const control_first: usize = 47;
 
 comptime {
-    std.debug.assert(cases.len == control_first + 8 + 18 + 5);
+    std.debug.assert(cases.len == control_first + 8 + 18 + 7);
 }
 
 /// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
@@ -124,10 +124,15 @@ fn le32(v: u32) [4]u8 {
     return .{ @truncate(v), @truncate(v >> 8), @truncate(v >> 16), @truncate(v >> 24) };
 }
 
-/// `E8 rel32` from the case at index `from` to the case at index `to`.
-fn callRel32(comptime from: usize, comptime to: usize) [5]u8 {
-    const rel: u32 = caseVaAt(to) -% (caseVaAt(from) + 5);
+/// `E8 rel32` at VA `site` to VA `target` (the displacement is measured from the end of the five bytes).
+fn callRel32Va(comptime site: u32, comptime target: u32) [5]u8 {
+    const rel: u32 = target -% (site + 5);
     return .{ 0xE8, @truncate(rel), @truncate(rel >> 8), @truncate(rel >> 16), @truncate(rel >> 24) };
+}
+
+/// `E8 rel32` at the start of the case at index `from` to the case at index `to`.
+fn callRel32(comptime from: usize, comptime to: usize) [5]u8 {
+    return callRel32Va(caseVaAt(from), caseVaAt(to));
 }
 
 const call_add11_bytes = callRel32(call_index, add11_index) ++ [_]u8{ 0x83, 0xC0, 0x01, 0xC3 };
@@ -137,12 +142,26 @@ const call_mem_bytes = [_]u8{ 0xFF, 0x15 } ++ le32(cell_va) ++ [_]u8{0xC3};
 const switch_bytes = [_]u8{ 0x83, 0xE0, 0x03, 0xFF, 0x24, 0x85 } ++ le32(table_va);
 const loop_yield_bytes = [_]u8{ 0xB9, 0x70, 0x11, 0x01, 0x00, 0x49, 0x75, 0xFD, 0xC3 };
 
+/// Callee-saved registers across a guest call (plan 05 Task 3). `callee_clobber` (index 78) sets
+/// ebx, esi, edi and ebp to zero with xor, then adds 1 to eax. `push_call_pop_regs` (index 79)
+/// saves the four registers, calls the clobbering callee, restores them and returns. The host
+/// callback case (a host calling a guest function) is Phase 9 work and is not here.
+const clobber_index: usize = 78;
+const push_call_index: usize = 79;
+const clobber_bytes = [_]u8{ 0x31, 0xDB, 0x31, 0xF6, 0x31, 0xFF, 0x31, 0xED, 0x83, 0xC0, 0x01, 0xC3 };
+// The call sits after the four pushes, four bytes into the case, so its displacement is taken from there.
+const push_call_bytes = [_]u8{ 0x53, 0x56, 0x57, 0x55 } ++
+    callRel32Va(caseVaAt(push_call_index) + 4, caseVaAt(clobber_index)) ++
+    [_]u8{ 0x5D, 0x5F, 0x5E, 0x5B, 0xC3 };
+
 const call_cases = [_]Case{
     .{ .name = "call_direct_add11", .bytes = &call_add11_bytes, .flag_mask = mask_arith },
     .{ .name = "call_indirect_reg", .bytes = &call_reg_bytes, .flag_mask = mask_arith },
     .{ .name = "call_indirect_mem", .bytes = &call_mem_bytes, .flag_mask = mask_arith },
     .{ .name = "switch_and3", .bytes = &switch_bytes, .flag_mask = mask_arith },
     .{ .name = "loop_backedge_yield", .bytes = &loop_yield_bytes, .flag_mask = mask_arith },
+    .{ .name = "callee_clobber", .bytes = &clobber_bytes, .flag_mask = mask_arith },
+    .{ .name = "push_call_pop_regs", .bytes = &push_call_bytes, .flag_mask = mask_arith },
 };
 
 /// Conditional branches (plan 04-04): one case per jcc condition code (the sixteen names in x86
@@ -533,6 +552,29 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
         std.debug.print("lift corpus: expected {d} result lines, got {d}\n", .{ expected, index });
         return error.WrongLineCount;
     }
+
+    // g_cur_func after every vector is the case's own VA: the entry sets it and each call restores it.
+    const h_err = try tmp.dir.readFileAlloc(io, "harness.err", gpa, .unlimited);
+    defer gpa.free(h_err);
+    var eit = std.mem.splitScalar(u8, h_err, '\n');
+    var seen: usize = 0;
+    while (eit.next()) |line| {
+        if (line.len == 0) continue;
+        const ci = seen / vectors_per_case;
+        var want_buf: [32]u8 = undefined;
+        const want = std.fmt.bufPrint(&want_buf, "cur_func=0x{X:0>8}", .{curFuncAfter(ci)}) catch unreachable;
+        if (!std.mem.startsWith(u8, line, want)) {
+            std.debug.print("lift corpus: g_cur_func after case {s} vector {d}: {s}\n  expected {s}\n", .{
+                cases[ci].name, seen % vectors_per_case, line, want,
+            });
+            return error.CurFuncWrong;
+        }
+        seen += 1;
+    }
+    if (seen != expected) {
+        std.debug.print("lift corpus: expected {d} cur_func lines, got {d}\n", .{ expected, seen });
+        return error.WrongLineCount;
+    }
     // Back-edge yield (plan 05): the loop case alone, so its counter starts at zero. Each vector
     // takes 69999 back edges, and the harness yields on every 0x10000th.
     var loop_vec = std.Io.Writer.Allocating.init(gpa);
@@ -553,6 +595,17 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
 
     std.debug.print("lift corpus: {d} cases, {d} vectors, harness and native oracle agree\n", .{ cases.len, index });
     std.debug.print("lift corpus: back-edge yield {d} over {d} back edges\n", .{ yields, loop_back_edges_per_vector * vectors_per_case });
+}
+
+/// The g_cur_func a case leaves behind. A call restores the caller's VA. A tail jump does not
+/// (RECOMP_ITAIL): the tail target sets it on entry and nothing restores it, so the two tail cases
+/// leave the VA of their target, `add_11_ret`.
+fn curFuncAfter(ci: usize) u32 {
+    const name = cases[ci].name;
+    if (std.mem.eql(u8, name, "tail_jmp_add11") or std.mem.eql(u8, name, "fall_tail_inc16")) {
+        return caseVa(add11_index);
+    }
+    return caseVa(ci);
 }
 
 /// True when the analysis has a resolved site at `va`.
