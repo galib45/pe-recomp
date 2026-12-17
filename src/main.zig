@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const inspect = @import("inspect.zig");
 const disasm = @import("disasm.zig");
 const analyze = @import("analyze.zig");
+const lift = @import("lift.zig");
 
 /// Everything a subcommand needs from the process. Writers are owned by main.
 pub const Ctx = struct {
@@ -25,10 +26,10 @@ const commands = [_]Command{
     .{ .name = "inspect", .handler = inspectHandler },
     .{ .name = "disasm", .handler = disasmHandler },
     .{ .name = "analyze", .handler = analyzeHandler },
-    .{ .name = "lift", .handler = null },
+    .{ .name = "lift", .handler = liftHandler },
 };
 
-const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> [--config <file>] | lift <x> | --version\n";
+const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> [--config <file>] | lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--out <dir>] | --version\n";
 
 fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
     return inspect.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
@@ -42,7 +43,14 @@ fn analyzeHandler(ctx: Ctx, args: []const []const u8) u8 {
     return analyze.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
 }
 
+fn liftHandler(ctx: Ctx, args: []const []const u8) u8 {
+    return lift.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
+}
+
 test {
+    _ = @import("lift.zig");
+    _ = @import("lift/ir.zig");
+    _ = @import("lift/profile_recomp32.zig");
     _ = @import("pe/pe32.zig");
     _ = @import("pe/imports.zig");
     _ = @import("pe/relocs.zig");
