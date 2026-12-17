@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const callee = @import("callee.zig");
 
 /// Deterministic textual LLVM IR writer (LIFT-01). Output is built in memory and
 /// written by the caller only after the whole lift succeeds.
@@ -13,6 +14,8 @@ const testing = std.testing;
 pub const Writer = struct {
     buf: std.Io.Writer.Allocating,
     next_tmp: u32 = 0,
+    /// How this module names the callees of calls, tail jumps and declares (plan 06-05).
+    callees: callee.Namer = .{},
 
     pub fn init(gpa: std.mem.Allocator) Writer {
         return .{ .buf = std.Io.Writer.Allocating.init(gpa) };

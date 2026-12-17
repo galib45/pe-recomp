@@ -168,25 +168,27 @@ pub fn emitExit(w: *ir.Writer) !void {
 pub fn emitTail(w: *ir.Writer, target: u32) !void {
     try emitStoreRegs(w);
     try flags.emitPublish(w);
-    var buf: [8]u8 = undefined;
-    try w.line("  musttail call void @sub_{s}()", .{ir.va8(&buf, target)});
+    var buf: [32]u8 = undefined;
+    try w.line("  musttail call void @{s}()", .{w.callees.symbol(&buf, target)});
     try w.line("  ret void", .{});
 }
 
-/// `declare void @sub_<VA8>()` for a tail or call target this module does not define.
+/// `declare void @<callee>()` for a tail or call target this module does not define. The name is
+/// `sub_<VA8>`, or `__wrap_sub_<VA8>` for a wrapped function (plan 06-05).
 pub fn emitDeclare(w: *ir.Writer, target: u32) !void {
-    var buf: [8]u8 = undefined;
-    try w.line("declare void @sub_{s}()", .{ir.va8(&buf, target)});
+    var buf: [32]u8 = undefined;
+    try w.line("declare void @{s}()", .{w.callees.symbol(&buf, target)});
 }
 
 /// A direct `call rel32` to a function start (RECOMP_CALL): push the dummy return address, publish
-/// registers and flags, call `sub_<callee>`, then pick up the callee's registers and flags.
+/// registers and flags, call the callee (`sub_<VA8>`, or `__wrap_sub_<VA8>` for a wrapped function
+/// this module does not define), then pick up the callee's registers and flags.
 pub fn emitCall(w: *ir.Writer, own_va: u32, callee_va: u32) !void {
     try emitPushRetAddr(w);
     try emitStoreRegs(w);
     try flags.emitPublish(w);
-    var buf: [8]u8 = undefined;
-    try w.line("  call void @sub_{s}()", .{ir.va8(&buf, callee_va)});
+    var buf: [32]u8 = undefined;
+    try w.line("  call void @{s}()", .{w.callees.symbol(&buf, callee_va)});
     try emitReturnState(w, own_va);
 }
 
@@ -385,6 +387,28 @@ test "entry sets g_cur_func to the function VA before any register is read" {
     const cur = std.mem.indexOf(u8, t, "store i32 4198400, ptr @g_cur_func") orelse return error.TestUnexpectedResult;
     const first_load = std.mem.indexOf(u8, t, "load i32, ptr @g_eax") orelse return error.TestUnexpectedResult;
     try testing.expect(cur < first_load);
+}
+
+test "callee names: a wrapped callee this unit does not define is __wrap_sub_ in a call, a tail and a declare; its defining unit keeps sub_" {
+    const gpa = testing.allocator;
+    var outside = ir.Writer.init(gpa);
+    defer outside.deinit();
+    outside.callees = .{ .wrapped = &.{0x00402000}, .defined = &.{0x00401000} };
+    try emitCall(&outside, 0x00401000, 0x00402000);
+    try emitTail(&outside, 0x00402000);
+    try emitDeclare(&outside, 0x00402000);
+    const t = outside.text();
+    try testing.expect(std.mem.indexOf(u8, t, "  call void @__wrap_sub_00402000()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "  musttail call void @__wrap_sub_00402000()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "declare void @__wrap_sub_00402000()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "@sub_00402000") == null);
+
+    var inside = ir.Writer.init(gpa);
+    defer inside.deinit();
+    inside.callees = .{ .wrapped = &.{0x00402000}, .defined = &.{ 0x00401000, 0x00402000 } };
+    try emitCall(&inside, 0x00401000, 0x00402000);
+    try testing.expect(std.mem.indexOf(u8, inside.text(), "  call void @sub_00402000()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, inside.text(), "__wrap_") == null);
 }
 
 test "call: pushes the dummy return address, publishes, calls the callee, reloads and restores g_cur_func" {

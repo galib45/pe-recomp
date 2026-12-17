@@ -20,6 +20,9 @@ pub const Config = struct {
     /// `[output] extern_functions`: C identifiers declared as `void NAME(void);` in recomp_funcs.h
     /// (plan 06-04). Game-supplied, so the generator does not need to know them.
     extern_functions: []const []const u8 = &.{},
+    /// `[wrap] functions` (plan 06-05): function VAs whose calls go through `__wrap_sub_<VA8>` in every unit
+    /// that does not define them. Given in the input's coordinates; the lift shifts them by the rebase delta.
+    wrap_functions: []const u32 = &.{},
     /// `[image] base`: the base the image is rebased to. Null when the key is absent.
     image_base: ?u32 = null,
 
@@ -141,6 +144,11 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
             if (!std.mem.eql(u8, e.key, "extern_functions")) return unknownKey(diag, t.name, e.key);
             cfg.extern_functions = try externNameList(a, diag, e.value);
         }
+    } else if (std.mem.eql(u8, t.name, "wrap")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "functions")) return unknownKey(diag, t.name, e.key);
+            cfg.wrap_functions = try wrapList(a, diag, e.value);
+        }
     } else {
         return failKey(diag, t.name, "unknown table");
     }
@@ -163,6 +171,19 @@ fn u32List(a: std.mem.Allocator, diag: *ConfigError, key: []const u8, value: tom
         },
         else => return failKey(diag, key, "expected an integer array"),
     }
+}
+
+/// `[wrap] functions`: a list of VAs, each named once. A repeated VA is an error, not a silent merge
+/// (plan 06-05): the wrap list is game data, and a duplicate means the file says two things.
+fn wrapList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure![]const u32 {
+    const key = "wrap.functions";
+    const xs = try u32List(a, diag, key, value);
+    for (xs, 0..) |x, i| {
+        for (xs[0..i]) |y| {
+            if (x == y) return failKey(diag, key, "duplicate function VA");
+        }
+    }
+    return xs;
 }
 
 fn rangeList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure![]const Range {
@@ -544,4 +565,41 @@ test "config: an [image] base above u32 fails at image.base" {
     );
     try testing.expectEqualStrings("image.base", diag.key.?);
     try testing.expectEqualStrings("value exceeds u32", diag.reason);
+}
+
+// ==== Phase 6 plan 05: [wrap] functions ====
+
+test "config: [wrap] functions parses as the list of VAs, in order" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "g.toml", "[wrap]\nfunctions = [0x00402000, 0x0058830D]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqualSlices(u32, &.{ 0x00402000, 0x0058830D }, cfg.wrap_functions);
+}
+
+test "config: a repeated [wrap] VA fails at wrap.functions and is not merged" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "g.toml", "[wrap]\nfunctions = [0x00402000, 0x00402000]\n", &diag),
+    );
+    try testing.expectEqualStrings("g.toml", diag.file);
+    try testing.expectEqualStrings("wrap.functions", diag.key.?);
+    try testing.expectEqualStrings("duplicate function VA", diag.reason);
+}
+
+test "config: an unknown key in [wrap] names file and wrap.key" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[wrap]\nfunction = [0x00402000]\n", &diag),
+    );
+    try testing.expectEqualStrings("game.toml", diag.file);
+    try testing.expectEqualStrings("wrap.function", diag.key.?);
+}
+
+test "config: a missing [wrap] table gives an empty wrap list" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "game.toml", "[entry]\npoints = [0x1000]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg.wrap_functions.len);
 }

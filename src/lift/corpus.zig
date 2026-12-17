@@ -1905,6 +1905,31 @@ fn buildWholeFixture(gpa: std.mem.Allocator) ![]u8 {
     return bytes;
 }
 
+/// `buildWholeFixture` plus an empty `.reloc` block (page 0x1000, no entries), so the rebase accepts the
+/// image: a rebase refuses an image with no relocation directory. The code holds no address to move.
+fn buildWholeRelocFixture(gpa: std.mem.Allocator) ![]u8 {
+    var dirs: [6]pe32.DataDirectory = undefined;
+    @memset(&dirs, .{ .rva = 0, .size = 0 });
+    dirs[5] = .{ .rva = 0x2000, .size = 8 };
+    var code: [0x20]u8 = @splat(0xCC);
+    @memcpy(code[0..whole_callee_bytes.len], &whole_callee_bytes);
+    @memcpy(code[0x10 .. 0x10 + whole_caller_bytes.len], &whole_caller_bytes);
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{
+            .{ .name = ".text", .virtual_size = code.len, .virtual_address = 0x1000, .size_of_raw_data = code.len, .pointer_to_raw_data = 0x400, .characteristics = 0x60000020 },
+            .{ .name = ".reloc", .virtual_size = 8, .virtual_address = 0x2000, .size_of_raw_data = 8, .pointer_to_raw_data = 0x600, .characteristics = 0x42000040 },
+        },
+        .dirs = &dirs,
+        .file_len = 0x608,
+        .image_base = image_base,
+        .entry_rva = 0x1010,
+    });
+    @memcpy(bytes[0x400 .. 0x400 + code.len], &code);
+    relocs.put32(bytes, 0x600, 0x1000); // block page RVA
+    relocs.put32(bytes, 0x604, 8); // block size: the header only
+    return bytes;
+}
+
 /// Write `image` as `in/game.exe` in `tmp`, then run `lift <exe> --all --base 0x00400000 --out <tmp>/out`.
 /// The base is the image's own, so the output has no image.exe and the host loads the original bytes.
 fn runWholeLift(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []const u8) !void {
@@ -2147,7 +2172,7 @@ test "whole: a CFG refusal becomes a trap at the instruction it names, and the m
     defer errw.deinit();
     const vas = [_]u32{0x00401000};
     const starts = [_]u32{0x00401000};
-    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &starts, &.{}, 0, &traps, &errw.writer));
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &starts, &.{}, 0, &.{}, &traps, &errw.writer));
     try testing.expectEqual(@as(usize, 1), traps.items.len);
     try testing.expectEqual(@as(u32, 0x00401000), traps.items[0].va);
     try testing.expectEqual(@as(u32, 0), traps.items[0].unit);
@@ -2572,7 +2597,7 @@ test "whole: a start outside the file-backed code is a trap-stub at its entry; t
     defer errw.deinit();
     // 0x00900000 is outside the image: its code cannot be read, so it is a stub, not a module failure.
     const vas = [_]u32{ 0x00401000, 0x00900000 };
-    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &vas, &.{}, 0, &traps, &errw.writer));
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &vas, &.{}, 0, &.{}, &traps, &errw.writer));
     try testing.expectEqual(@as(usize, 1), traps.items.len);
     try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].va);
     try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].function_va);
@@ -2594,6 +2619,117 @@ test "whole: [output] extern_functions are declared in recomp_funcs.h after the 
     const h = try tmp.dir.readFileAlloc(io, "out/recomp_funcs.h", gpa, .unlimited);
     defer gpa.free(h);
     try testing.expect(std.mem.indexOf(u8, h, "void sub_00401010(void);\nvoid thotd_watcom_longjmp(void);\nvoid second_fn(void);\n") != null);
+}
+
+test "whole: a wrapped start is called as __wrap_sub_ from the unit that does not define it; its own unit keeps sub_" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The 401-start fixture: 0x00401000 calls 0x00401194, which the second unit defines. The wrap list names 0x00401194.
+    var code: [0x195]u8 = @splat(0xC3);
+    code[0] = 0xE8;
+    code[1..5].* = .{ 0x8F, 0x01, 0x00, 0x00 };
+    const image = try buildCodeFixture(gpa, &code);
+    defer gpa.free(image);
+
+    var cfg_w = std.Io.Writer.Allocating.init(gpa);
+    defer cfg_w.deinit();
+    try cfg_w.writer.writeAll("[seeds]\nfunctions = [");
+    var va: u32 = 0x00401005;
+    while (va <= 0x00401194) : (va += 1) {
+        if (va != 0x00401005) try cfg_w.writer.writeAll(", ");
+        try cfg_w.writer.print("0x{x:0>8}", .{va});
+    }
+    try cfg_w.writer.writeAll("]\n[wrap]\nfunctions = [0x00401194]\n");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, cfg_w.written(), "out"));
+
+    // The caller's unit calls the wrap name and declares it, and never names the function's own symbol.
+    const unit_a = try tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
+    defer gpa.free(unit_a);
+    try testing.expect(std.mem.indexOf(u8, unit_a, "  call void @__wrap_sub_00401194()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit_a, "declare void @__wrap_sub_00401194()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit_a, "@sub_00401194") == null);
+
+    // The defining unit keeps its define and has no wrap name in it.
+    const unit_b = try tmp.dir.readFileAlloc(io, "out/units/unit_0001.ll", gpa, .unlimited);
+    defer gpa.free(unit_b);
+    try testing.expect(std.mem.indexOf(u8, unit_b, "define void @sub_00401194() {\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit_b, "__wrap_") == null);
+
+    // The dispatch table names the wrapped start __wrap_sub_, the others sub_; the funcs header declares both names.
+    const disp = try tmp.dir.readFileAlloc(io, "out/recomp_dispatch.c", gpa, .unlimited);
+    defer gpa.free(disp);
+    try testing.expect(std.mem.indexOf(u8, disp, "  { 0x00401194u, __wrap_sub_00401194 },\n") != null);
+    try testing.expect(std.mem.indexOf(u8, disp, "  { 0x00401000u, sub_00401000 },\n") != null);
+    const funcs = try tmp.dir.readFileAlloc(io, "out/recomp_funcs.h", gpa, .unlimited);
+    defer gpa.free(funcs);
+    try testing.expect(std.mem.indexOf(u8, funcs, "void sub_00401194(void);\nvoid __wrap_sub_00401194(void);\n") != null);
+}
+
+test "whole: a wrap VA that is not a function start fails with the file and wrap.functions, and writes nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = "[wrap]\nfunctions = [0x00402000]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg);
+    const out_path = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_path);
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ exe, "--all", "--base", "0x00400000", "--config", cfg, "--out", out_path };
+    try testing.expectEqual(@as(u8, 1), lift.runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "lift.toml: wrap.functions: 0x00402000 is not a function start found by analyze") != null);
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/recomp_dispatch.c", .{})));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/units", .{})));
+    try testing.expectEqualStrings("", out_w.written());
+}
+
+test "whole: [wrap] functions shift with the rebase delta, as the other config VAs do" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeRelocFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    // The base is taken from the config (no --base), so the input's 0x00401000 is emitted at 0x10001000.
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = "[image]\nbase = 0x10000000\n[wrap]\nfunctions = [0x00401000]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg);
+    const out_path = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_path);
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const args = [_][]const u8{ exe, "--all", "--config", cfg, "--out", out_path };
+    const rc = lift.runWith(io, gpa, &out_w.writer, &errw.writer, &args);
+    if (rc != 0) std.debug.print("lift corpus: shifted --all exited {d}:\n{s}", .{ rc, errw.written() });
+    try testing.expectEqual(@as(u8, 0), rc);
+    const disp = try tmp.dir.readFileAlloc(io, "out/recomp_dispatch.c", gpa, .unlimited);
+    defer gpa.free(disp);
+    try testing.expect(std.mem.indexOf(u8, disp, "  { 0x10001000u, __wrap_sub_10001000 },\n") != null);
+    try testing.expect(std.mem.indexOf(u8, disp, "  { 0x10001010u, sub_10001010 },\n") != null);
+    const funcs = try tmp.dir.readFileAlloc(io, "out/recomp_funcs.h", gpa, .unlimited);
+    defer gpa.free(funcs);
+    try testing.expect(std.mem.indexOf(u8, funcs, "void __wrap_sub_10001000(void);\n") != null);
 }
 
 test "whole: --out inside the input folder is refused before any write" {

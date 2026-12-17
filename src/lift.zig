@@ -173,7 +173,7 @@ pub fn runWith(
     defer analysis.deinit(gpa);
     if (opts.all) {
         const extern_names: []const []const u8 = if (cfg_holder) |*c| c.extern_functions else &.{};
-        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names);
+        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names, shifted.wrap);
     }
     var starts: std.ArrayList(u32) = .empty;
     defer starts.deinit(gpa);
@@ -241,7 +241,8 @@ pub fn runWith(
 /// mode (`emitModuleWhole`: a refused instruction is a trap, plan 06-03). The starts are split into units
 /// of `whole.functions_per_unit` in ascending VA order (plan 06-04), each unit a module of its own, with the
 /// dispatch table, the funcs header, the refusals list and the manifest beside them (plans 01, 03, 04).
-/// Nothing reaches disk until every unit has been emitted.
+/// Nothing reaches disk until every unit has been emitted. `wrapped` is the sorted `[wrap] functions`
+/// list in the emitted coordinates (plan 06-05); every entry must be a function start of this set.
 fn liftAll(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -253,6 +254,7 @@ fn liftAll(
     rlayout: pe32.Layout,
     analysis: *const discover.Analysis,
     extern_names: []const []const u8,
+    wrapped: []const u32,
 ) u8 {
     const raw = gpa.alloc(u32, analysis.functions.len) catch {
         err.print("lift: out of memory\n", .{}) catch {};
@@ -267,6 +269,14 @@ fn liftAll(
     defer gpa.free(vas);
     if (vas.len == 0) {
         err.print("lift: {s}: analyze found no function starts; nothing to write\n", .{opts.path}) catch {};
+        return 1;
+    }
+    // A wrap VA that is not a function of the set is a config error, checked before any unit is emitted.
+    // It is reported in the config file's coordinates (the input's), with the key named.
+    if (whole.firstUnknownWrap(vas, wrapped)) |bad| {
+        err.print("lift: config: {s}: wrap.functions: 0x{x:0>8} is not a function start found by analyze\n", .{
+            opts.config_path orelse "(no config)", bad -% rebased.delta,
+        }) catch {};
         return 1;
     }
 
@@ -295,7 +305,7 @@ fn liftAll(
         const hi = @min(lo + whole.functions_per_unit, vas.len);
         var w = ir.Writer.init(gpa);
         defer w.deinit();
-        if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), &traps, err)) return 1;
+        if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), wrapped, &traps, err)) return 1;
         unit_texts[made] = gpa.dupe(u8, w.text()) catch {
             err.print("lift: out of memory\n", .{}) catch {};
             return 1;
@@ -311,6 +321,7 @@ fn liftAll(
         .rebased = rebased,
         .traps = traps.items,
         .extern_names = extern_names,
+        .wrapped = wrapped,
     };
 
     std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
@@ -466,6 +477,8 @@ const Mode = struct {
     /// The unit index the recorded traps belong to. Whole-program emission only.
     unit: u32 = 0,
     traps: ?*std.ArrayList(whole.Trap) = null,
+    /// Wrapped function starts (plan 06-05), sorted, in the emitted coordinates. Whole-program only.
+    wrapped: []const u32 = &.{},
 };
 
 /// The resolved table-form jumps of an analysis, as the CFG wants them (plan 05). Unresolved sites
@@ -501,8 +514,10 @@ pub fn emitModule(
 
 /// Whole-program emission (plan 06-03): the same module as `emitModule`, except that a refused
 /// instruction, or a CFG refusal at one instruction, becomes a trap at its own VA and the module still
-/// builds. Each trap is appended to `traps` as unit `unit`. Returns false only for a failure that is
-/// not a trap (codeRange, an internal error, a write error), after printing it to `err`.
+/// builds. Each trap is appended to `traps` as unit `unit`. `wrapped` is the sorted wrap list in the
+/// emitted coordinates (plan 06-05): a call to a wrapped start this unit does not define is `__wrap_sub_`.
+/// Returns false only for a failure that is not a trap (codeRange, an internal error, a write error),
+/// after printing it to `err`.
 pub fn emitModuleWhole(
     gpa: std.mem.Allocator,
     w: *ir.Writer,
@@ -512,10 +527,11 @@ pub fn emitModuleWhole(
     starts: []const u32,
     switches: []const cfg_graph.Switch,
     unit: u32,
+    wrapped: []const u32,
     traps: *std.ArrayList(whole.Trap),
     err: *std.Io.Writer,
 ) bool {
-    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{ .whole_program = true, .unit = unit, .traps = traps }, err);
+    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{ .whole_program = true, .unit = unit, .traps = traps, .wrapped = wrapped }, err);
 }
 
 fn emitModuleMode(
@@ -550,6 +566,8 @@ fn emitModuleBody(
     mode: Mode,
     err: *std.Io.Writer,
 ) EmitError!void {
+    // The callee names of this module: a wrapped start that `vas` does not define is `__wrap_sub_` (plan 06-05).
+    w.callees = .{ .wrapped = mode.wrapped, .defined = vas };
     try w.comment("pe-recomp lift, profile recomp32, integer, flag and control-flow forms");
     try profile.emitPrelude(w);
     if (mode.whole_program) try profile.emitTrapDeclare(w);
@@ -624,6 +642,7 @@ fn emitOne(
 
         var round = ir.Writer.init(gpa);
         defer round.deinit();
+        round.callees = w.callees;
         var round_tails: std.ArrayList(u32) = .empty;
         defer round_tails.deinit(gpa);
         var opts: emit.Options = .{ .whole = mode.whole_program, .traps = trapped.items };
@@ -709,6 +728,8 @@ const ShiftedConfig = struct {
     entry: []u32,
     seeds: []u32,
     skip: []config.Range,
+    /// `[wrap] functions` (plan 06-05), shifted and sorted ascending: the order of the funcs header lines.
+    wrap: []u32,
 
     fn init(gpa: std.mem.Allocator, c: ?*const config.Config, delta: u32) std.mem.Allocator.Error!ShiftedConfig {
         const entry = try gpa.alloc(u32, if (c) |cc| cc.entry_points.len else 0);
@@ -716,18 +737,23 @@ const ShiftedConfig = struct {
         const seeds = try gpa.alloc(u32, if (c) |cc| cc.seeds.len else 0);
         errdefer gpa.free(seeds);
         const skip = try gpa.alloc(config.Range, if (c) |cc| cc.skip_ranges.len else 0);
+        errdefer gpa.free(skip);
+        const wrap = try gpa.alloc(u32, if (c) |cc| cc.wrap_functions.len else 0);
         if (c) |cc| {
             for (cc.entry_points, entry) |v, *o| o.* = v +% delta;
             for (cc.seeds, seeds) |v, *o| o.* = v +% delta;
             for (cc.skip_ranges, skip) |r, *o| o.* = .{ .start = r.start +% delta, .end = r.end +% delta };
+            for (cc.wrap_functions, wrap) |v, *o| o.* = v +% delta;
         }
-        return .{ .entry = entry, .seeds = seeds, .skip = skip };
+        std.mem.sort(u32, wrap, {}, std.sort.asc(u32));
+        return .{ .entry = entry, .seeds = seeds, .skip = skip, .wrap = wrap };
     }
 
     fn deinit(self: *ShiftedConfig, gpa: std.mem.Allocator) void {
         gpa.free(self.entry);
         gpa.free(self.seeds);
         gpa.free(self.skip);
+        gpa.free(self.wrap);
     }
 };
 

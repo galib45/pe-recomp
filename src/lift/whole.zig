@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const ir = @import("ir.zig");
+const callee = @import("callee.zig");
 const manifest = @import("manifest.zig");
 const rebase = @import("../pe/rebase.zig");
 
@@ -36,7 +37,19 @@ pub const Program = struct {
     traps: []const Trap,
     /// `[output] extern_functions` names, declared `void NAME(void);` in recomp_funcs.h in this order.
     extern_names: []const []const u8 = &.{},
+    /// `[wrap] functions` starts, sorted, in the emitted coordinates (plan 06-05). Each is called as
+    /// `__wrap_sub_<VA8>` from the units that do not define it, and the dispatch table names it the same way.
+    wrapped: []const u32 = &.{},
 };
+
+/// The first wrapped VA that is not a function start of `vas`, or null when every one is (plan 06-05).
+/// Both lists are in the emitted coordinates.
+pub fn firstUnknownWrap(vas: []const u32, wrapped: []const u32) ?u32 {
+    for (wrapped) |va| {
+        if (std.mem.indexOfScalar(u32, vas, va) == null) return va;
+    }
+    return null;
+}
 
 /// Functions per unit (plan 06-04): the old lifter's SPLIT (run_lift.py:91). Units follow ascending VA.
 pub const functions_per_unit: usize = 400;
@@ -80,23 +93,27 @@ pub fn sortedUnique(gpa: std.mem.Allocator, vas: []const u32) std.mem.Allocator.
 
 /// `recomp_dispatch.c`: the table in ascending VA order, its count, and the entry VA. The entry type
 /// and its fields come from recomp_types.h, so the compiler checks this file against that header.
-pub fn writeDispatchC(w: *std.Io.Writer, vas: []const u32, entry_va: u32) std.Io.Writer.Error!void {
+/// The dispatch file defines no function, so every wrapped VA is named `__wrap_sub_` here (plan 06-05).
+pub fn writeDispatchC(w: *std.Io.Writer, vas: []const u32, wrapped: []const u32, entry_va: u32) std.Io.Writer.Error!void {
     try w.writeAll("#include \"recomp_types.h\"\n#include \"recomp_funcs.h\"\n\n");
     try w.writeAll("const recomp_dispatch_entry_t recomp_dispatch_table[] = {\n");
-    var buf: [8]u8 = undefined;
-    for (vas) |va| try w.print("  {{ 0x{x:0>8}u, sub_{s} }},\n", .{ va, ir.va8(&buf, va) });
+    const names: callee.Namer = .{ .wrapped = wrapped };
+    var buf: [32]u8 = undefined;
+    for (vas) |va| try w.print("  {{ 0x{x:0>8}u, {s} }},\n", .{ va, names.symbol(&buf, va) });
     try w.writeAll("};\n");
     try w.print("const uint32_t recomp_dispatch_count = {d};\n", .{vas.len});
     try w.print("const uint32_t recomp_entry_va = 0x{x:0>8}u;\n", .{entry_va});
 }
 
-/// `recomp_funcs.h`: one `void sub_<VA8>(void);` per function, then the game's extern names in config
-/// order, then the entry VA. It does not include recomp_types.h, so a unit or a host can include it alone.
-/// The names are already checked as C identifiers by the config (threat T-06-08).
-pub fn writeFuncsH(w: *std.Io.Writer, vas: []const u32, externs: []const []const u8) std.Io.Writer.Error!void {
+/// `recomp_funcs.h`: one `void sub_<VA8>(void);` per function, then one `void __wrap_sub_<VA8>(void);` per
+/// wrapped start (plan 06-05), then the game's extern names in config order, then the entry VA. It does not
+/// include recomp_types.h, so a unit or a host can include it alone. The names are already checked as C
+/// identifiers by the config (threat T-06-08).
+pub fn writeFuncsH(w: *std.Io.Writer, vas: []const u32, wrapped: []const u32, externs: []const []const u8) std.Io.Writer.Error!void {
     try w.writeAll("#pragma once\n#include <stdint.h>\n\n");
     var buf: [8]u8 = undefined;
     for (vas) |va| try w.print("void sub_{s}(void);\n", .{ir.va8(&buf, va)});
+    for (wrapped) |va| try w.print("void __wrap_sub_{s}(void);\n", .{ir.va8(&buf, va)});
     for (externs) |name| try w.print("void {s}(void);\n", .{name});
     try w.writeAll("\nextern const uint32_t recomp_entry_va;\n");
 }
@@ -188,7 +205,7 @@ pub fn writeProgram(
 
     var disp: std.Io.Writer.Allocating = .init(gpa);
     defer disp.deinit();
-    writeDispatchC(&disp.writer, p.vas, p.entry_va) catch {
+    writeDispatchC(&disp.writer, p.vas, p.wrapped, p.entry_va) catch {
         err.print("lift: cannot build recomp_dispatch.c\n", .{}) catch {};
         return false;
     };
@@ -197,7 +214,7 @@ pub fn writeProgram(
 
     var funcs: std.Io.Writer.Allocating = .init(gpa);
     defer funcs.deinit();
-    writeFuncsH(&funcs.writer, p.vas, p.extern_names) catch {
+    writeFuncsH(&funcs.writer, p.vas, p.wrapped, p.extern_names) catch {
         err.print("lift: cannot build recomp_funcs.h\n", .{}) catch {};
         return false;
     };
@@ -243,7 +260,7 @@ test "dispatch C: sorted table, count, entry VA, and the header types" {
     const gpa = testing.allocator;
     var out = std.Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try writeDispatchC(&out.writer, &.{ 0x00401000, 0x00401010 }, 0x00401010);
+    try writeDispatchC(&out.writer, &.{ 0x00401000, 0x00401010 }, &.{}, 0x00401010);
     const t = out.written();
     try testing.expect(std.mem.indexOf(u8, t, "#include \"recomp_types.h\"\n") != null);
     try testing.expect(std.mem.indexOf(u8, t, "  { 0x00401000u, sub_00401000 },\n  { 0x00401010u, sub_00401010 },\n") != null);
@@ -255,7 +272,7 @@ test "funcs header: one declaration per VA, the entry extern, and no recomp_type
     const gpa = testing.allocator;
     var out = std.Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try writeFuncsH(&out.writer, &.{ 0x00401000, 0x00401010 }, &.{});
+    try writeFuncsH(&out.writer, &.{ 0x00401000, 0x00401010 }, &.{}, &.{});
     const t = out.written();
     try testing.expect(std.mem.startsWith(u8, t, "#pragma once\n"));
     try testing.expect(std.mem.indexOf(u8, t, "void sub_00401000(void);\nvoid sub_00401010(void);\n") != null);
@@ -267,7 +284,7 @@ test "funcs header: extern names follow the function declarations, in config ord
     const gpa = testing.allocator;
     var out = std.Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try writeFuncsH(&out.writer, &.{0x00401000}, &.{ "thotd_watcom_longjmp", "second_fn" });
+    try writeFuncsH(&out.writer, &.{0x00401000}, &.{}, &.{ "thotd_watcom_longjmp", "second_fn" });
     try testing.expectEqualStrings(
         "#pragma once\n#include <stdint.h>\n\n" ++
             "void sub_00401000(void);\n" ++
@@ -276,4 +293,11 @@ test "funcs header: extern names follow the function declarations, in config ord
             "\nextern const uint32_t recomp_entry_va;\n",
         out.written(),
     );
+}
+
+test "firstUnknownWrap: null when every wrapped VA is a start, else the first one that is not" {
+    const vas = [_]u32{ 0x00401000, 0x00401010 };
+    try testing.expectEqual(@as(?u32, null), firstUnknownWrap(&vas, &.{0x00401010}));
+    try testing.expectEqual(@as(?u32, null), firstUnknownWrap(&vas, &.{}));
+    try testing.expectEqual(@as(?u32, 0x00402000), firstUnknownWrap(&vas, &.{ 0x00401000, 0x00402000 }));
 }
