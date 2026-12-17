@@ -236,7 +236,7 @@ pub fn runWith(
 
 /// `lift <exe> --all`: every function start analyze finds on the rebased copy goes into one unit,
 /// emitted in whole-program mode (`emitModuleWhole`: a refused instruction is a trap, plan 06-03), with
-/// the dispatch table, the funcs header and the manifest beside it (plans 01, 03).
+/// the dispatch table, the funcs header, the refusals list and the manifest beside it (plans 01, 03).
 /// Nothing reaches disk until the emission succeeds.
 fn liftAll(
     io: std.Io,
@@ -284,6 +284,7 @@ fn liftAll(
         .entry_va = rlayout.image_base +% rlayout.entry_rva,
         .input = input,
         .rebased = rebased,
+        .traps = traps.items,
     };
 
     std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
@@ -433,7 +434,7 @@ fn outInsideInputFolder(io: std.Io, gpa: std.mem.Allocator, exe: []const u8, out
 const EmitError = std.Io.Writer.Error || std.mem.Allocator.Error || error{ Refused, Inconsistent };
 
 /// How a module is emitted: function mode (the default, Phase 4 contract) or whole-program mode, where
-/// a refusal becomes a trap and each trap is recorded (plan 06-03).
+/// a refusal becomes a trap and each trap is recorded for `refusals.txt` (plan 06-03).
 const Mode = struct {
     whole_program: bool = false,
     /// The unit index the recorded traps belong to. Whole-program emission only.
@@ -923,6 +924,47 @@ test "lift refuses each form in the refusal list by name with its reason, exits 
         try testing.expectEqual(@as(usize, 0), out_w.written().len);
         try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_00401000.ll", .{})));
     }
+}
+
+test "lift --all: a refused instruction exits 0 and writes refusals.txt; --function on the same fixture exits 1 and writes nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // B8 00 00 00 00 = mov eax, 0; F4 = hlt (refused, at 0x00401005); C3 = ret.
+    const code = [_]u8{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xF4, 0xC3 };
+    const image = try buildTextPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    const all_args = [_][]const u8{ tree.exe, "--all", "--base", "0x00400000", "--out", tree.out };
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out_w.writer, &errw.writer, &all_args));
+    const refusals = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
+    defer gpa.free(refusals);
+    try testing.expectEqualStrings("0x00401005 unit_0000.ll trap instruction (Phase 6)\n", refusals);
+    _ = try tmp.dir.statFile(io, "out/units/unit_0000.ll", .{});
+    try testing.expect(std.mem.indexOf(u8, out_w.written(), "lift: wrote ") != null);
+
+    // The same fixture in function mode: the refusal stays an error, exit 1, and no file is written.
+    var tmp2 = testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const tree2 = try setupTree(gpa, io, &tmp2, image);
+    defer gpa.free(tree2.exe);
+    defer gpa.free(tree2.out);
+    const fn_args = [_][]const u8{ tree2.exe, "--function", "0x00401000", "--base", "0x00400000", "--out", tree2.out };
+    var out_w2 = std.Io.Writer.Allocating.init(gpa);
+    defer out_w2.deinit();
+    var errw2 = std.Io.Writer.Allocating.init(gpa);
+    defer errw2.deinit();
+    try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w2.writer, &errw2.writer, &fn_args));
+    try testing.expect(std.meta.isError(tmp2.dir.statFile(io, "out/refusals.txt", .{})));
+    try testing.expect(std.meta.isError(tmp2.dir.statFile(io, "out/sub_00401000.ll", .{})));
 }
 
 test "lift lowers an es-prefixed load as flat memory (segment writes are refused, es reads are not)" {

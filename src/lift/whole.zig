@@ -32,6 +32,8 @@ pub const Program = struct {
     input: []const u8,
     /// The rebased copy. Its bytes are written as `image.exe` when the delta is not zero.
     rebased: rebase.Rebased,
+    /// Every trap in the units, written to `refusals.txt` and counted in the manifest.
+    traps: []const Trap,
 };
 
 /// The unit's file name: `unit_NNNN.ll`, the same name `writeProgram` gives it.
@@ -39,7 +41,23 @@ pub fn unitName(buf: *[32]u8, index: u32) []const u8 {
     return std.fmt.bufPrint(buf, "unit_{d:0>4}.ll", .{index}) catch unreachable;
 }
 
+fn lessTrap(_: void, a: Trap, b: Trap) bool {
+    if (a.va != b.va) return a.va < b.va;
+    return a.unit < b.unit;
+}
 
+/// `refusals.txt`: one line per trap, `0x<VA8> <unit file name> <reason>`, sorted by trap VA and then
+/// by unit. The VA is the trapped instruction's own VA. An empty list writes no line.
+pub fn writeRefusals(gpa: std.mem.Allocator, w: *std.Io.Writer, traps: []const Trap) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    const sorted = try gpa.dupe(Trap, traps);
+    defer gpa.free(sorted);
+    std.mem.sort(Trap, sorted, {}, lessTrap);
+    var va_buf: [8]u8 = undefined;
+    var unit_buf: [32]u8 = undefined;
+    for (sorted) |t| {
+        try w.print("0x{s} {s} {s}\n", .{ ir.va8(&va_buf, t.va), unitName(&unit_buf, t.unit), t.reason });
+    }
+}
 
 /// Sort ascending and drop repeats. Returns an owned slice; the caller frees it.
 pub fn sortedUnique(gpa: std.mem.Allocator, vas: []const u32) std.mem.Allocator.Error![]u32 {
@@ -90,9 +108,11 @@ pub fn writeManifest(w: *std.Io.Writer, p: Program) std.Io.Writer.Error!void {
     var n_highlow: [16]u8 = undefined;
     var n_funcs: [16]u8 = undefined;
     var n_units: [16]u8 = undefined;
+    var n_traps: [16]u8 = undefined;
     const highlow = std.fmt.bufPrint(&n_highlow, "{d}", .{p.rebased.highlow_applied}) catch unreachable;
     const funcs = std.fmt.bufPrint(&n_funcs, "{d}", .{p.vas.len}) catch unreachable;
     const units = std.fmt.bufPrint(&n_units, "{d}", .{p.units.len}) catch unreachable;
+    const traps = std.fmt.bufPrint(&n_traps, "{d}", .{p.traps.len}) catch unreachable;
 
     const fields = [_]manifest.Field{
         .{ .key = "manifest_version", .value = "1" },
@@ -108,6 +128,7 @@ pub fn writeManifest(w: *std.Io.Writer, p: Program) std.Io.Writer.Error!void {
         .{ .key = "entry", .value = manifest.hex32(&b_entry, p.entry_va) },
         .{ .key = "functions", .value = funcs },
         .{ .key = "units", .value = units },
+        .{ .key = "traps", .value = traps },
         .{ .key = "dispatch", .value = "recomp_dispatch.c" },
         .{ .key = "funcs", .value = "recomp_funcs.h" },
         .{ .key = "image_written", .value = if (p.rebased.delta != 0) "1" else "0" },
@@ -148,6 +169,15 @@ pub fn writeProgram(
         if (!writeAtomic(io, units_dir, name, text, err)) return false;
         out.print("lift: wrote {s}/units/{s}\n", .{ dir_name, name }) catch {};
     }
+
+    var refusals: std.Io.Writer.Allocating = .init(gpa);
+    defer refusals.deinit();
+    writeRefusals(gpa, &refusals.writer, p.traps) catch {
+        err.print("lift: cannot build refusals.txt\n", .{}) catch {};
+        return false;
+    };
+    if (!writeAtomic(io, out_dir, "refusals.txt", refusals.written(), err)) return false;
+    out.print("lift: wrote {s}/refusals.txt ({d} traps)\n", .{ dir_name, p.traps.len }) catch {};
 
     var disp: std.Io.Writer.Allocating = .init(gpa);
     defer disp.deinit();

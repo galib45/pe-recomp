@@ -2135,6 +2135,39 @@ test "whole: a CFG refusal becomes a trap at the instruction it names, and the m
     try testing.expectEqualStrings("", errw.written());
 }
 
+test "whole: refusals.txt lists each trap with VA, unit and reason, and the manifest counts them" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Two refused instructions in two functions. The entry calls 0x00401010 and 0x00401020.
+    // 0x00401010: F4 = hlt (refused), C3. 0x00401020: B8 00 00 00 00 = mov eax, 0; EC = in al, dx (refused); C3.
+    var code: [0x28]u8 = @splat(0xCC);
+    code[0..5].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00 };
+    code[5..10].* = .{ 0xE8, 0x16, 0x00, 0x00, 0x00 };
+    code[10] = 0xC3;
+    code[0x10..0x12].* = .{ 0xF4, 0xC3 };
+    code[0x20..0x27].* = .{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xEC, 0xC3 };
+    const image = try buildTextImage(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+
+    // The 0x00401025 is the `in`, at the byte after the mov.
+    const refusals = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
+    defer gpa.free(refusals);
+    try testing.expectEqualStrings(
+        "0x00401010 unit_0000.ll trap instruction (Phase 6)\n0x00401025 unit_0000.ll port I/O\n",
+        refusals,
+    );
+    const manifest_text = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(manifest_text);
+    try testing.expect(std.mem.indexOf(u8, manifest_text, "units=1\ntraps=2\ndispatch=recomp_dispatch.c\n") != null);
+    const unit = try readUnit(gpa, io, &tmp);
+    defer gpa.free(unit);
+    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198416, ptr @.trap.00401010.0)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198437, ptr @.trap.00401020.0)\n") != null);
+}
+
 test "whole: a trapped instruction stops the host with status 4 and logs its VA and reason" {
     const gpa = testing.allocator;
     const io = testing.io;
