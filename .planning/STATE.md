@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
-current_plan: 2
+current_plan: 4
 status: executing
-stopped_at: Completed 04-01-PLAN.md
-last_updated: "2026-12-17T12:45:21.173Z"
+stopped_at: Completed 04-03-PLAN.md
+last_updated: "2026-12-17T13:12:24.000Z"
 last_activity: 2026-12-17
-last_activity_desc: Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
-state_head: 50cdc9e5039f58ad81f742ffa9cb1fb0c2c71142
+last_activity_desc: Completed 04-03 — flag model, ALU group, moves/stack/lea/xchg/setcc; 47-case native-oracle corpus matches on 12408 vectors
+state_head: b68e2529f36660389a94c17026c0243dbe9eebb8
 progress:
   total_phases: 11
   completed_phases: 3
   total_plans: 26
-  completed_plans: 18
-  percent: 27
+  completed_plans: 19
+  percent: 73
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
-Current Plan: 3
+Current Plan: 4
 Total Plans in Phase: 9
-Status: Ready to execute (plan 04-03)
-Last activity: 2026-12-17 - Phase 3 verification passed — all 4 success criteria verified; CC evidence output confirmed (1737 functions, cc_total=1737)
+Status: Ready to execute (plan 04-04)
+Last activity: 2026-12-17 - Completed 04-03: eager i1 flags, ALU group, moves/stack/lea/xchg/setcc, 47-case corpus
 
-Progress: [███░░░░░░░] 27%
+Progress: [███████░░░] 73%
 
 ## Performance Metrics
 
@@ -63,6 +63,7 @@ Progress: [███░░░░░░░] 27%
 | Phase 3 P05 | 8 min | 2 tasks | 2 files |
 | Phase 3 P06 | ~50 min | 3 tasks | 3 files |
 | Phase 4 P01 | unknown | 2 tasks | 7 files |
+| Phase 4 P03 | unknown | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -101,6 +102,9 @@ Progress: [███░░░░░░░] 27%
 - [Phase 4]: Eager per-register stores for the tracer; flags are not published yet (mask 0); plan 03 adds flag publication
 - [Phase 4]: ret lowering pops the return address (esp = esp + 4) to match native ret; without it the harness esp_delta differs from the oracle
 - [Phase 4]: Output folder may not be the input folder or inside it (T-04-02); the default src/recomp/gen is refused when the input sits in the repo root
+- [Phase 4 P03]: Flags are eager i1 allocas; FK_EFLAGS (kind 8) is the only accepted entry kind, other kinds trap (llvm.trap) until Phase 6 adds them
+- [Phase 4 P03]: inc and dec compare CF (mask 0x8D5), since CF is defined as unchanged; the plan's 0x8D4 dropped that check
+- [Phase 4 P03]: The decoder sign-extends imm8 into the 64-bit imm field (measured: add eax, -1 gives size_bits 8, imm 0xffffffffffffffff); lowering sign-extends from the encoded size either way
 
 ### Pending Todos
 
@@ -118,6 +122,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-17T12:45:21.115Z
-Stopped at: Completed 04-01-PLAN.md
+Last session: 2026-12-17T13:12:24.000Z
+Stopped at: Completed 04-03-PLAN.md
 Resume file: None
