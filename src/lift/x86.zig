@@ -8,6 +8,8 @@ const shifts = @import("shift.zig");
 const muldiv = @import("muldiv.zig");
 const strings = @import("strings.zig");
 const refuse = @import("refuse.zig");
+/// The refusal record type, named here because `Ctx` has a method called `refuse`.
+const Diag = refuse.Diag;
 const not_in_set = refuse.not_in_set;
 const profile = @import("profile_recomp32.zig");
 const Val = ir.Val;
@@ -120,6 +122,8 @@ const Ctx = struct {
     opsize16: bool,
     /// VA of the function being lifted: a call restores g_cur_func to it.
     func_va: u32 = 0,
+    /// Set at a refusal: the VA and reason the emitter reads (whole mode traps there, plan 06-03).
+    diag: *Diag,
 
     fn mnem(self: Ctx) []const u8 {
         return decode.mnemonic(self.insn);
@@ -127,6 +131,7 @@ const Ctx = struct {
 
     /// Refuse with a reason. Nothing is written to the module; the caller discards it.
     fn refuse(self: Ctx, reason: []const u8) Error {
+        self.diag.* = .{ .va = self.va, .reason = reason };
         self.err.print("lift: 0x{x:0>8}: unsupported {s}: {s}\n", .{ self.va, self.mnem(), reason }) catch {};
         return error.Refused;
     }
@@ -152,9 +157,10 @@ pub fn lowerInsn(
     bytes: []const u8,
     insn: *const decode.Insn,
     err: *std.Io.Writer,
+    diag: *refuse.Diag,
 ) Error!Step {
     const pre = scanPrefixes(bytes);
-    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = pre.opsize16, .func_va = func_va };
+    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = pre.opsize16, .func_va = func_va, .diag = diag };
     const mnem = decode.mnemonic(insn);
     // The refusal table runs before any handler, so a refused form never reaches one (T-04-17, T-04-18).
     if (refuse.check(insn, bytes)) |why| return ctx.refuse(why);
@@ -476,15 +482,15 @@ fn indirectValue(ctx: *Ctx) Error!Val {
 }
 
 /// The target value of an indirect `jmp` that is not a table switch (profile.emitIndirectTail).
-pub fn indirectJumpTarget(w: *ir.Writer, va: u32, insn: *const decode.Insn, err: *std.Io.Writer) Error!Val {
-    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false };
+pub fn indirectJumpTarget(w: *ir.Writer, va: u32, insn: *const decode.Insn, err: *std.Io.Writer, diag: *refuse.Diag) Error!Val {
+    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false, .diag = diag };
     return indirectValue(&ctx);
 }
 
 /// `jmp [table + idx*4]` with a resolved table (plan 05): read the target dword from guest memory
 /// at run time, then switch over `targets` (profile.emitSwitch). The address wraps at 32 bits.
-pub fn lowerSwitch(w: *ir.Writer, va: u32, insn: *const decode.Insn, targets: []const u32, err: *std.Io.Writer) Error!void {
-    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false };
+pub fn lowerSwitch(w: *ir.Writer, va: u32, insn: *const decode.Insn, targets: []const u32, err: *std.Io.Writer, diag: *refuse.Diag) Error!void {
+    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false, .diag = diag };
     const op = try ctx.operand(0);
     if (op.type != decode.operand_memory) return ctx.refuse("table switch needs a memory operand");
     const ea = try effectiveAddress(&ctx, op);
@@ -527,9 +533,9 @@ pub fn isCondBranch(mnem: []const u8) bool {
 /// Emit the i1 condition of a conditional branch (not the branch itself). jcc reads the flags.
 /// The loop family first decrements ecx, stored with no flag change; jecxz reads ecx unchanged.
 /// loope and loopne also test ZF; loopne tests !ZF.
-pub fn lowerBranchCond(w: *ir.Writer, va: u32, insn: *const decode.Insn, err: *std.Io.Writer) Error!Val {
+pub fn lowerBranchCond(w: *ir.Writer, va: u32, insn: *const decode.Insn, err: *std.Io.Writer, diag: *refuse.Diag) Error!Val {
     const mnem = decode.mnemonic(insn);
-    const ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false };
+    const ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false, .diag = diag };
     if (branchCc(mnem)) |cc| return flags.cond(w, cc);
     if (std.mem.eql(u8, mnem, "jecxz")) {
         const ecx = try loadGpr(w, 1);
@@ -945,8 +951,11 @@ test "x86: 8-bit divide is refused by name (Phase 4 deferred)" {
     const bytes = [_]u8{ 0xF6, 0xF1 }; // div cl
     const d = decode.decodeOne(&bytes, 0x00401000);
     try testing.expect(d.ok);
-    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer));
+    var diag: refuse.Diag = .{};
+    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer, &diag));
     try testing.expect(std.mem.indexOf(u8, err_buf.written(), "8- and 16-bit divide (Phase 4 deferred)") != null);
+    try testing.expectEqual(@as(u32, 0x00401000), diag.va);
+    try testing.expectEqualStrings("8- and 16-bit divide (Phase 4 deferred)", diag.reason);
 }
 
 test "x86: enter is refused by name (Phase 4 has no use site)" {
@@ -957,7 +966,8 @@ test "x86: enter is refused by name (Phase 4 has no use site)" {
     const bytes = [_]u8{ 0xC8, 0x08, 0x00, 0x00 }; // enter 8, 0
     const d = decode.decodeOne(&bytes, 0x00401000);
     try testing.expect(d.ok);
-    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer));
+    var diag: refuse.Diag = .{};
+    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer, &diag));
     try testing.expect(std.mem.indexOf(u8, err_buf.written(), "unsupported enter: Phase 4 has no use site\n") != null);
 }
 

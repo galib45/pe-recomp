@@ -40,6 +40,27 @@ pub const Writer = struct {
         return n;
     }
 
+    /// Append text that another writer produced, as is. Used to commit one function's text after it
+    /// emitted without a refusal.
+    pub fn append(self: *Writer, bytes: []const u8) !void {
+        try self.buf.writer.writeAll(bytes);
+    }
+
+    /// Write a module-level constant `@<name> = private unnamed_addr constant [N x i8] c"..."` with a
+    /// trailing NUL. Printable ASCII other than `"` and `\` is written as is; every other byte as `\XX`.
+    /// Callers pass fixed reason strings only (plan 06-03 trap reasons).
+    pub fn cStringConst(self: *Writer, name: []const u8, bytes: []const u8) !void {
+        try self.buf.writer.print("@{s} = private unnamed_addr constant [{d} x i8] c\"", .{ name, bytes.len + 1 });
+        for (bytes) |b| {
+            if (b >= 0x20 and b < 0x7F and b != '"' and b != '\\') {
+                try self.buf.writer.writeByte(b);
+            } else {
+                try self.buf.writer.print("\\{X:0>2}", .{b});
+            }
+        }
+        try self.buf.writer.writeAll("\\00\"\n");
+    }
+
     /// Write `; <token>` with every byte outside printable ASCII or outside the
     /// allow set replaced by `?`, so a comment can never break the IR line structure.
     pub fn comment(self: *Writer, token: []const u8) !void {

@@ -10,6 +10,15 @@ const ir = @import("ir.zig");
 const manifest = @import("manifest.zig");
 const rebase = @import("../pe/rebase.zig");
 
+/// One trap of the whole-program output (plan 06-03): the function it is in, the trapped instruction's
+/// VA, the fixed reason, and the index of the unit that holds it.
+pub const Trap = struct {
+    function_va: u32,
+    va: u32,
+    reason: []const u8,
+    unit: u32,
+};
+
 /// What `lift --all` writes. `vas` are the function starts, sorted ascending and unique (see
 /// `sortedUnique`). The dispatch table and the funcs header are both written from this one list, so
 /// they cannot disagree (threat T-06-01).
@@ -24,6 +33,13 @@ pub const Program = struct {
     /// The rebased copy. Its bytes are written as `image.exe` when the delta is not zero.
     rebased: rebase.Rebased,
 };
+
+/// The unit's file name: `unit_NNNN.ll`, the same name `writeProgram` gives it.
+pub fn unitName(buf: *[32]u8, index: u32) []const u8 {
+    return std.fmt.bufPrint(buf, "unit_{d:0>4}.ll", .{index}) catch unreachable;
+}
+
+
 
 /// Sort ascending and drop repeats. Returns an owned slice; the caller frees it.
 pub fn sortedUnique(gpa: std.mem.Allocator, vas: []const u32) std.mem.Allocator.Error![]u32 {
@@ -128,7 +144,7 @@ pub fn writeProgram(
     defer units_dir.close(io);
     for (p.units, 0..) |text, i| {
         var name_buf: [32]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "unit_{d:0>4}.ll", .{i}) catch unreachable;
+        const name = unitName(&name_buf, @intCast(i));
         if (!writeAtomic(io, units_dir, name, text, err)) return false;
         out.print("lift: wrote {s}/units/{s}\n", .{ dir_name, name }) catch {};
     }

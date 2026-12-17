@@ -235,8 +235,9 @@ pub fn runWith(
 }
 
 /// `lift <exe> --all`: every function start analyze finds on the rebased copy goes into one unit,
-/// emitted by the same `emitModule` the single-function path uses, with the dispatch table, the funcs
-/// header and the manifest beside it (plan 01). Nothing reaches disk until the emission succeeds.
+/// emitted in whole-program mode (`emitModuleWhole`: a refused instruction is a trap, plan 06-03), with
+/// the dispatch table, the funcs header and the manifest beside it (plans 01, 03).
+/// Nothing reaches disk until the emission succeeds.
 fn liftAll(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -271,7 +272,9 @@ fn liftAll(
     defer gpa.free(switches);
     var w = ir.Writer.init(gpa);
     defer w.deinit();
-    if (!emitModule(gpa, &w, rebased.bytes, rlayout, vas, vas, switches, err)) return 1;
+    var traps: std.ArrayList(whole.Trap) = .empty;
+    defer traps.deinit(gpa);
+    if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas, vas, switches, 0, &traps, err)) return 1;
 
     // The entry point of the rebased image: the function the host starts (recomp_entry_va).
     const units = [_][]const u8{w.text()};
@@ -427,7 +430,16 @@ fn outInsideInputFolder(io: std.Io, gpa: std.mem.Allocator, exe: []const u8, out
         std.fs.path.isSep(out_abs[in_dir.len]);
 }
 
-const EmitError = std.Io.Writer.Error || std.mem.Allocator.Error || error{Refused};
+const EmitError = std.Io.Writer.Error || std.mem.Allocator.Error || error{ Refused, Inconsistent };
+
+/// How a module is emitted: function mode (the default, Phase 4 contract) or whole-program mode, where
+/// a refusal becomes a trap and each trap is recorded (plan 06-03).
+const Mode = struct {
+    whole_program: bool = false,
+    /// The unit index the recorded traps belong to. Whole-program emission only.
+    unit: u32 = 0,
+    traps: ?*std.ArrayList(whole.Trap) = null,
+};
 
 /// The resolved table-form jumps of an analysis, as the CFG wants them (plan 05). Unresolved sites
 /// are not listed: a jump without a table lowers to the dispatch. The caller frees the slice.
@@ -457,7 +469,40 @@ pub fn emitModule(
     switches: []const cfg_graph.Switch,
     err: *std.Io.Writer,
 ) bool {
-    emitModuleBody(gpa, w, bytes, layout, vas, starts, switches, err) catch |e| {
+    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{}, err);
+}
+
+/// Whole-program emission (plan 06-03): the same module as `emitModule`, except that a refused
+/// instruction, or a CFG refusal at one instruction, becomes a trap at its own VA and the module still
+/// builds. Each trap is appended to `traps` as unit `unit`. Returns false only for a failure that is
+/// not a trap (codeRange, an internal error, a write error), after printing it to `err`.
+pub fn emitModuleWhole(
+    gpa: std.mem.Allocator,
+    w: *ir.Writer,
+    bytes: []const u8,
+    layout: pe32.Layout,
+    vas: []const u32,
+    starts: []const u32,
+    switches: []const cfg_graph.Switch,
+    unit: u32,
+    traps: *std.ArrayList(whole.Trap),
+    err: *std.Io.Writer,
+) bool {
+    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{ .whole_program = true, .unit = unit, .traps = traps }, err);
+}
+
+fn emitModuleMode(
+    gpa: std.mem.Allocator,
+    w: *ir.Writer,
+    bytes: []const u8,
+    layout: pe32.Layout,
+    vas: []const u32,
+    starts: []const u32,
+    switches: []const cfg_graph.Switch,
+    mode: Mode,
+    err: *std.Io.Writer,
+) bool {
+    emitModuleBody(gpa, w, bytes, layout, vas, starts, switches, mode, err) catch |e| {
         if (e != error.Refused) err.print("lift: cannot build the module text ({s})\n", .{@errorName(e)}) catch {};
         return false;
     };
@@ -475,28 +520,17 @@ fn emitModuleBody(
     vas: []const u32,
     starts: []const u32,
     switches: []const cfg_graph.Switch,
+    mode: Mode,
     err: *std.Io.Writer,
 ) EmitError!void {
     try w.comment("pe-recomp lift, profile recomp32, integer, flag and control-flow forms");
     try profile.emitPrelude(w);
+    if (mode.whole_program) try profile.emitTrapDeclare(w);
     try alu.emitDeclares(w);
     try shifts.emitDeclares(w);
     var tails: std.ArrayList(u32) = .empty;
     defer tails.deinit(gpa);
-    for (vas) |va| {
-        w.next_tmp = 0;
-        const range = try codeRange(bytes, layout, va, err);
-        var diag: cfg_graph.Diag = .{};
-        var g = cfg_graph.build(gpa, .{
-            .code = range.bytes,
-            .code_va = range.va,
-            .function_va = va,
-            .starts = starts,
-            .switches = switches,
-        }, &diag) catch |e| return reportCfg(err, va, e, diag);
-        defer g.deinit(gpa);
-        try emit.emitFunction(gpa, w, &g, &tails, err);
-    }
+    for (vas) |va| try emitOne(gpa, w, bytes, layout, va, starts, switches, mode, &tails, err);
     std.mem.sort(u32, tails.items, {}, std.sort.asc(u32));
     var last: ?u32 = null;
     for (tails.items) |t| {
@@ -505,6 +539,107 @@ fn emitModuleBody(
         if (std.mem.indexOfScalar(u32, vas, t) != null) continue;
         try profile.emitDeclare(w, t);
     }
+}
+
+/// Build and emit one function. In function mode the first refusal (from the CFG or the lowering) is
+/// returned, as in Phase 4. In whole-program mode a refusal does not fail the module: the refused
+/// instruction (or the instruction a CFG refusal names) becomes a trap, the CFG is built again with
+/// that VA as a trap, and emission runs again. Every round adds one trap, so the loop ends when a
+/// round emits without a refusal. Only that round's text is kept.
+fn emitOne(
+    gpa: std.mem.Allocator,
+    w: *ir.Writer,
+    bytes: []const u8,
+    layout: pe32.Layout,
+    va: u32,
+    starts: []const u32,
+    switches: []const cfg_graph.Switch,
+    mode: Mode,
+    tails: *std.ArrayList(u32),
+    err: *std.Io.Writer,
+) EmitError!void {
+    var trapped: std.ArrayList(emit.Trap) = .empty;
+    defer trapped.deinit(gpa);
+    // The messages of a round that is thrown away go here (whole-program mode only).
+    var sink = std.Io.Writer.Allocating.init(gpa);
+    defer sink.deinit();
+    while (true) {
+        const range = try codeRange(bytes, layout, va, err);
+        const trap_vas = try gpa.alloc(u32, trapped.items.len);
+        defer gpa.free(trap_vas);
+        for (trapped.items, trap_vas) |t, *o| o.* = t.va;
+        var diag: cfg_graph.Diag = .{};
+        var g = cfg_graph.build(gpa, .{
+            .code = range.bytes,
+            .code_va = range.va,
+            .function_va = va,
+            .starts = starts,
+            .switches = switches,
+            .traps = trap_vas,
+        }, &diag) catch |e| {
+            if (mode.whole_program and trappable(e)) {
+                try addTrap(gpa, &trapped, diag.va, diag.reason, err);
+                continue;
+            }
+            return reportCfg(err, va, e, diag);
+        };
+        defer g.deinit(gpa);
+
+        var round = ir.Writer.init(gpa);
+        defer round.deinit();
+        var round_tails: std.ArrayList(u32) = .empty;
+        defer round_tails.deinit(gpa);
+        var opts: emit.Options = .{ .whole = mode.whole_program, .traps = trapped.items };
+        const round_err: *std.Io.Writer = if (mode.whole_program) &sink.writer else err;
+        emit.emitFunctionWith(gpa, &round, &g, &round_tails, round_err, &opts) catch |e| {
+            if (e == error.Refused and mode.whole_program) {
+                try addTrap(gpa, &trapped, opts.diag.va, opts.diag.reason, err);
+                continue;
+            }
+            return e;
+        };
+
+        try w.append(round.text());
+        try tails.appendSlice(gpa, round_tails.items);
+        if (mode.traps) |list| {
+            for (g.blocks) |blk| switch (blk.term) {
+                .trap => |t| {
+                    const reason = trapReason(trapped.items, t) orelse return error.Inconsistent;
+                    try list.append(gpa, .{ .function_va = va, .va = t, .reason = reason, .unit = mode.unit });
+                },
+                else => {},
+            };
+        }
+        return;
+    }
+}
+
+/// True for a CFG refusal that whole-program mode turns into a trap at its VA. An out-of-memory
+/// error and the internal inconsistency error are not refusals of the lifted code.
+fn trappable(e: cfg_graph.Error) bool {
+    return switch (e) {
+        error.OutOfMemory, error.Inconsistent => false,
+        else => true,
+    };
+}
+
+/// Record a trap at `va` with its fixed reason. A VA that is already trapped cannot be refused again,
+/// so it is an internal error (the round would not end).
+fn addTrap(gpa: std.mem.Allocator, trapped: *std.ArrayList(emit.Trap), va: u32, reason: []const u8, err: *std.Io.Writer) EmitError!void {
+    for (trapped.items) |t| {
+        if (t.va == va) {
+            err.print("lift: 0x{x:0>8}: internal: a trapped instruction was refused again\n", .{va}) catch {};
+            return error.Inconsistent;
+        }
+    }
+    try trapped.append(gpa, .{ .va = va, .reason = reason });
+}
+
+fn trapReason(traps: []const emit.Trap, va: u32) ?[]const u8 {
+    for (traps) |t| {
+        if (t.va == va) return t.reason;
+    }
+    return null;
 }
 
 /// Print the one-line reason for a CFG refusal and return the refused error.

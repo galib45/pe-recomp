@@ -55,6 +55,9 @@ pub const Term = union(enum) {
     fall: u32,
     indirect,
     table: []u32,
+    /// The block stops before the trapped instruction at this VA (plan 06-03). The trap is a
+    /// terminator with no successors: nothing past it is decoded or queued.
+    trap: u32,
 };
 
 /// A resolved table-form `jmp [table + idx*4]` from analysis: the jump's VA, the table's VA and
@@ -109,6 +112,9 @@ pub const Options = struct {
     skip: []const config.Range = &.{},
     /// Resolved table-form jumps (from `analyze`), matched by the jump's VA.
     switches: []const Switch = &.{},
+    /// VAs of trapped instructions (plan 06-03). Each one ends its block: the walk stops before it,
+    /// and no successor is decoded or queued from it. Empty in function mode.
+    traps: []const u32 = &.{},
     limit: u32 = max_instructions,
 };
 
@@ -143,6 +149,13 @@ const Build = struct {
         return self.starts.contains(va) and va != self.opts.function_va;
     }
 
+    fn isTrap(self: *Build, va: u32) bool {
+        for (self.opts.traps) |t| {
+            if (t == va) return true;
+        }
+        return false;
+    }
+
     fn skipped(self: *Build, va: u32) bool {
         for (self.opts.skip) |r| {
             if (va >= r.start and va < r.end) return true;
@@ -159,6 +172,7 @@ const Build = struct {
     /// lie in the code section.
     fn enqueue(self: *Build, target: u32, from: u32) Error!void {
         if (self.isStart(target)) return;
+        if (self.isTrap(target)) return;
         if (!self.inCode(target)) return self.refuse(from, "jump target outside the code section", error.JumpOutside);
         if (self.skipped(target)) return self.refuse(target, "branch into excluded bytes", error.SkippedBytes);
         if (!self.map.contains(target)) try self.work.append(self.gpa, target);
@@ -209,6 +223,7 @@ const Build = struct {
         while (true) {
             if (self.map.contains(cur)) return;
             if (self.isStart(cur)) return;
+            if (self.isTrap(cur)) return;
             if (!self.inCode(cur)) return self.refuse(cur, "fall-through leaves the code section", error.JumpOutside);
             if (self.skipped(cur)) return self.refuse(cur, "instruction in excluded bytes", error.SkippedBytes);
             if (self.map.count() >= self.opts.limit) {
@@ -366,6 +381,8 @@ fn walk(b: *Build, leaders: *std.AutoHashMap(u32, void), leader: u32) Error!Bloc
     errdefer list.deinit(b.gpa);
     var cur = leader;
     while (true) {
+        // A trapped instruction is never decoded: the block ends before it.
+        if (b.isTrap(cur)) return finish(b, list, leader, .{ .trap = cur });
         const d = b.map.get(cur) orelse return error.Inconsistent;
         try list.append(b.gpa, d);
         const n: u32 = d.len();
@@ -545,4 +562,29 @@ test "cfg table switch: in-code entries are leaders, a start is a tail, an outsi
     try testing.expectEqual(@as(u32, 0x1020), targets[0]);
     try testing.expectEqual(@as(u32, 0x1030), targets[1]);
     try testing.expectEqual(@as(u32, 1), cfg.jump_tails);
+}
+
+test "cfg trap: a trapped instruction ends its block, and nothing past it is decoded" {
+    const gpa = testing.allocator;
+    // 0x1000: inc eax (40); 0x1001: hlt (F4), trapped; 0x1002: ret (C3), never decoded.
+    const code = [_]u8{ 0x40, 0xF4, 0xC3 };
+    var diag: Diag = .{};
+    var cfg = try build(gpa, .{ .code = &code, .code_va = 0x1000, .function_va = 0x1000, .starts = &.{0x1000}, .traps = &.{0x1001} }, &diag);
+    defer cfg.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), cfg.blocks.len);
+    try testing.expectEqual(@as(usize, 1), cfg.blocks[0].insns.len);
+    try testing.expectEqual(@as(u32, 0x1001), cfg.blocks[0].term.trap);
+}
+
+test "cfg trap: a trapped jump target is a block of its own, with no instructions" {
+    const gpa = testing.allocator;
+    // 0x1000: jmp 0x1003 (EB 01); 0x1002: nop (90), never reached; 0x1003: ret, trapped (not decoded).
+    const code = [_]u8{ 0xEB, 0x01, 0x90, 0xC3 };
+    var diag: Diag = .{};
+    var cfg = try build(gpa, .{ .code = &code, .code_va = 0x1000, .function_va = 0x1000, .starts = &.{0x1000}, .traps = &.{0x1003} }, &diag);
+    defer cfg.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), cfg.blocks.len);
+    try testing.expectEqual(@as(u32, 0x1003), cfg.blocks[1].start);
+    try testing.expectEqual(@as(usize, 0), cfg.blocks[1].insns.len);
+    try testing.expectEqual(@as(u32, 0x1003), cfg.blocks[1].term.trap);
 }

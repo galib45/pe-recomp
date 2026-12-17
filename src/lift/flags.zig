@@ -117,11 +117,17 @@ pub fn unpackWord(w: *ir.Writer, word: Val) !void {
     try storeDf(w, .{ .tmp = bit });
 }
 
+/// The reason of the entry kind trap. In whole mode the emitter writes it as the constant
+/// `@.trap.<VA8>.kind` (emit.zig) and the call logs the kind value with it.
+pub const entry_kind_reason = "entry flag kind";
+
 /// Entry block tail. Unpacks the flag word into the six allocas from `@g_flag_a`, then checks
 /// the kind word `@g_flag_k`. Kind 8 branches to the start block. Any other kind branches to a
 /// trap block: Phase 4 accepts only FK_EFLAGS, and a Phase 6 kind must not be read as EFLAGS
 /// silently. The trap block follows the entry block and ends the function's entry phase.
-pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32) !void {
+/// Function mode calls `llvm.trap` (Phase 4 harness sees SIGILL). Whole mode calls
+/// `pe_recomp_trap(kind, reason)` (plan 06-03), which logs the kind and exits.
+pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32, whole: bool) !void {
     var buf: [8]u8 = undefined;
     const va = ir.va8(&buf, start_va);
 
@@ -141,7 +147,12 @@ pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32) !void {
     try w.line("  %t{d} = icmp ne i32 %t{d}, {d}", .{ bad, kind, kind_eflags });
     try w.line("  br i1 %t{d}, label %badkind_{s}, label %b_{s}", .{ bad, va, va });
     try w.line("badkind_{s}:", .{va});
-    try w.line("  call void @llvm.trap()", .{});
+    if (whole) {
+        // The constant @.trap.<VA8>.kind is module-level, written before the define (emit.zig).
+        try w.line("  call void @pe_recomp_trap(i32 %t{d}, ptr @.trap.{s}.kind)", .{ kind, va });
+    } else {
+        try w.line("  call void @llvm.trap()", .{});
+    }
     try w.line("  unreachable", .{});
 }
 
@@ -283,7 +294,7 @@ test "flags packWordDf packs DF at bit 10 over the fixed 514, and unpackWord rea
 test "flags entry unpack reads @g_flag_a, stores each flag bit, and traps any kind other than 8" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
-    try emitEntryUnpack(&w, 0x00401000);
+    try emitEntryUnpack(&w, 0x00401000, false);
     const t = w.text();
     try testing.expect(std.mem.indexOf(u8, t, "load i32, ptr @g_flag_a") != null);
     try testing.expect(std.mem.indexOf(u8, t, "and i32 %t1, 1\n") != null); // CF is bit 0

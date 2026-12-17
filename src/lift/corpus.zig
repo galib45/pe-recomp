@@ -1982,6 +1982,210 @@ test "whole: dispatch sorted, unique, equal to the declared set" {
     try testing.expect(std.mem.indexOf(u8, funcs, "extern const uint32_t recomp_entry_va;\n") != null);
 }
 
+/// A PE32 image whose `.text` holds `code` at RVA 0x1000 (VA 0x00401000), with the entry at its start.
+/// The whole-program trap tests use it (plan 06-03). The caller frees the result.
+fn buildTextImage(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
+    const n: u32 = @intCast(code.len);
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{.{
+            .name = ".text",
+            .virtual_size = n,
+            .virtual_address = 0x1000,
+            .size_of_raw_data = n,
+            .pointer_to_raw_data = 0x400,
+            .characteristics = 0x60000020,
+        }},
+        .file_len = 0x400 + n,
+        .image_base = image_base,
+        .entry_rva = 0x1000,
+    });
+    @memcpy(bytes[0x400 .. 0x400 + code.len], code);
+    return bytes;
+}
+
+/// The unit text the whole-program run wrote in `tmp` (`out/units/unit_0000.ll`). The caller frees it.
+fn readUnit(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir) ![]u8 {
+    return tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
+}
+
+test "whole: a refused instruction is a trap at its own VA; the prefix before it is lowered and nothing after it is" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // B8 00 00 00 00 = mov eax, 0 at 0x00401000; F4 = hlt at 0x00401005 (refused); C3 = ret at 0x00401006.
+    const image = try buildTextImage(gpa, &.{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xF4, 0xC3 });
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+    const unit = try readUnit(gpa, io, &tmp);
+    defer gpa.free(unit);
+
+    // The mov is lowered. The hlt is the trap: its VA is in the call, and its reason is the refuse.zig text.
+    try testing.expect(std.mem.indexOf(u8, unit, "  ; 0x00401000 mov\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "c\"trap instruction (Phase 6)\\00\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "declare void @pe_recomp_trap(i32, ptr) noreturn\n") != null);
+    // 0x00401005 is 4198405. The call never returns, so unreachable follows, then the function ends.
+    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198405, ptr @.trap.00401000.0)\n  unreachable\n}\n") != null);
+    // The hlt is not lowered, and the ret after it is not emitted.
+    try testing.expect(std.mem.indexOf(u8, unit, "0x00401005") == null);
+    try testing.expect(std.mem.indexOf(u8, unit, "ret void") == null);
+    // The entry kind guard traps through pe_recomp_trap in whole mode, with its own reason constant.
+    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 %t") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "ptr @.trap.00401000.kind)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "c\"entry flag kind\\00\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "call void @llvm.trap()") == null);
+}
+
+test "whole: each refusal row becomes a trap whose constant carries the row's reason" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Each row is one refused form placed after `mov eax, 0` (5 bytes), so the refused instruction is at
+    // 0x00401005. The reasons are the refuse.zig texts (the same rows as the lift.zig function-mode test).
+    const rows = [_]struct { bytes: []const u8, reason: []const u8 }{
+        .{ .bytes = &.{0xCC}, .reason = "trap instruction (Phase 6)" },
+        .{ .bytes = &.{ 0xCD, 0x80 }, .reason = "trap instruction (Phase 6)" },
+        .{ .bytes = &.{0xEC}, .reason = "port I/O" },
+        .{ .bytes = &.{0xFA}, .reason = "interrupt flag" },
+        .{ .bytes = &.{0x37}, .reason = "BCD (not in Phase 4 set)" },
+        .{ .bytes = &.{ 0x62, 0x00 }, .reason = "system or segment instruction" },
+        .{ .bytes = &.{ 0x8E, 0xD8 }, .reason = "segment register move" },
+        .{ .bytes = &.{0xCF}, .reason = "far control transfer" },
+        .{ .bytes = &.{ 0x0F, 0xA2 }, .reason = "CPU identification or timing" },
+        .{ .bytes = &.{ 0xC8, 0x00, 0x00, 0x00 }, .reason = "Phase 4 has no use site" },
+        .{ .bytes = &.{ 0xD9, 0xC0 }, .reason = "x87 (Phase 5)" },
+        .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .reason = "SSE or MMX (later phase)" },
+        .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .reason = "lock prefix" },
+        .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .reason = "16-bit address size" },
+        .{ .bytes = &.{ 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 }, .reason = "fs or gs segment (Phase 9 TEB)" },
+        .{ .bytes = &.{ 0x2E, 0x8B, 0x00 }, .reason = "segment override cs is not supported yet" },
+        .{ .bytes = &.{ 0xF3, 0xC3 }, .reason = "rep prefix on a non-string instruction" },
+        .{ .bytes = &.{ 0x0F, 0xA3, 0xC8 }, .reason = "not in the Phase 4 instruction set" },
+    };
+    for (rows) |row| {
+        var code: [16]u8 = @splat(0xC3);
+        code[0..5].* = .{ 0xB8, 0x00, 0x00, 0x00, 0x00 };
+        @memcpy(code[5 .. 5 + row.bytes.len], row.bytes);
+        code[5 + row.bytes.len] = 0xC3;
+        const image = try buildTextImage(gpa, code[0 .. 6 + row.bytes.len]);
+        defer gpa.free(image);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try runWholeLift(gpa, io, &tmp, image);
+        const unit = try readUnit(gpa, io, &tmp);
+        defer gpa.free(unit);
+
+        var want_buf: [128]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "c\"{s}\\00\"\n", .{row.reason});
+        if (std.mem.indexOf(u8, unit, want) == null) {
+            std.debug.print("whole refusal row {x}: no trap constant {s}", .{ row.bytes, want });
+            return error.TestExpectedTrap;
+        }
+        if (std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198405, ptr @.trap.00401000.0)\n") == null) {
+            std.debug.print("whole refusal row {x}: no trap call at 0x00401005\n", .{row.bytes});
+            return error.TestExpectedTrap;
+        }
+    }
+}
+
+test "whole: an x87 instruction traps at its own VA, and the instructions before it are lowered" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // B8 00 00 00 00 = mov eax, 0 at 0x00401000; D9 C0 = fld st0 at 0x00401005 (x87, refused); C3 = ret.
+    const image = try buildTextImage(gpa, &.{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xD9, 0xC0, 0xC3 });
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+    const unit = try readUnit(gpa, io, &tmp);
+    defer gpa.free(unit);
+    try testing.expect(std.mem.indexOf(u8, unit, "  ; 0x00401000 mov\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "c\"x87 (Phase 5)\\00\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198405, ptr @.trap.00401000.0)\n  unreachable\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "0x00401005 fld") == null);
+}
+
+test "whole: a CFG refusal becomes a trap at the instruction it names, and the module still builds" {
+    const gpa = testing.allocator;
+    const whole_mod = @import("whole.zig");
+    // E8 00 00 00 00 at 0x00401000 calls 0x00401005. With only the entry as a start, the CFG refuses the
+    // call (CallTarget) at its own VA, so the call is the trap. analysis would have added 0x00401005 as a
+    // start from the call clue; the start list here is given directly, so the CFG refusal happens.
+    const image = try buildTextImage(gpa, &.{ 0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3 });
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var traps: std.ArrayList(whole_mod.Trap) = .empty;
+    defer traps.deinit(gpa);
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    const vas = [_]u32{0x00401000};
+    const starts = [_]u32{0x00401000};
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &starts, &.{}, 0, &traps, &errw.writer));
+    try testing.expectEqual(@as(usize, 1), traps.items.len);
+    try testing.expectEqual(@as(u32, 0x00401000), traps.items[0].va);
+    try testing.expectEqual(@as(u32, 0), traps.items[0].unit);
+    try testing.expectEqualStrings("direct call to a non-function-start", traps.items[0].reason);
+    try testing.expect(std.mem.indexOf(u8, w.text(), "c\"direct call to a non-function-start\\00\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w.text(), "  call void @pe_recomp_trap(i32 4198400, ptr @.trap.00401000.0)\n  unreachable\n}\n") != null);
+    try testing.expectEqualStrings("", errw.written());
+}
+
+test "whole: a trapped instruction stops the host with status 4 and logs its VA and reason" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The link needs recomp_types.h (dispatch.c includes it), so the test needs the pinned header tree.
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the trap run did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+    // B8 00 00 00 00 = mov eax, 0; F4 = hlt at 0x00401005 (refused); C3 = ret.
+    const image = try buildTextImage(gpa, &.{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xF4, 0xC3 });
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const out_dir = try joinPath(gpa, dir_path, "out");
+    defer gpa.free(out_dir);
+    const unit_ll = try joinPath(gpa, out_dir, "units/unit_0000.ll");
+    defer gpa.free(unit_ll);
+    const disp_c = try joinPath(gpa, out_dir, "recomp_dispatch.c");
+    defer gpa.free(disp_c);
+    const unit_o = try joinPath(gpa, dir_path, "unit_0000.o");
+    defer gpa.free(unit_o);
+    const disp_o = try joinPath(gpa, dir_path, "dispatch.o");
+    defer gpa.free(disp_o);
+    const host_bin = try joinPath(gpa, dir_path, "whole_host");
+    defer gpa.free(host_bin);
+    const cc_unit = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", unit_ll, "-o", unit_o };
+    try runChecked(gpa, io, &cc_unit);
+    const cc_disp = [_][]const u8{ "zig", "cc", "-c", "-std=c11", inc, disp_c, "-o", disp_o };
+    try runChecked(gpa, io, &cc_disp);
+    const cc_host = [_][]const u8{
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", disp_o, unit_o, "-o", host_bin,
+    };
+    try runChecked(gpa, io, &cc_host);
+
+    const image_path = try joinPath(gpa, dir_path, "image.exe");
+    defer gpa.free(image_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
+    // One vector: the entry with its arguments. The first instruction runs, then the hlt traps.
+    const ran = try runTool(gpa, io, tmp.dir, host_bin, image_path, "00401000 ffffffff 0 0 0 0 0 0 0 0\n", "trap");
+    defer ran.deinit(gpa);
+    try testing.expect(!ran.exited_ok);
+    try testing.expect(ran.signal == null);
+    try testing.expectEqualStrings("trap 0x00401005 trap instruction (Phase 6)\n", ran.out);
+}
+
 test "whole: fixture output links and agrees with the native oracle" {
     const gpa = testing.allocator;
     const io = testing.io;

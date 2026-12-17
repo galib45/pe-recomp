@@ -31,6 +31,14 @@ pub const classes = [_]Class{
 /// The reason for a mnemonic that no lowering covers.
 pub const not_in_set = "not in the Phase 4 instruction set";
 
+/// Where a refusal was raised: the instruction's VA and its fixed reason. The lowering fills it at
+/// the refusal. Function mode prints the refusal and stops; whole mode turns it into a trap at `va`
+/// (plan 06-03).
+pub const Diag = struct {
+    va: u32 = 0,
+    reason: []const u8 = "",
+};
+
 /// Reasons for the prefix and operand classes that the table above does not name.
 pub const reason_lock = "lock prefix";
 pub const reason_addr16 = "16-bit address size";

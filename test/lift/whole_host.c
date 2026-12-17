@@ -172,10 +172,11 @@ void pe_recomp_unresolved(uint32_t va) {
     exit(3);
 }
 
-/* A trapped instruction (plan 06-03 lowers refused forms to this call): the run stops with
- * status 4 and the VA on stdout. */
-void pe_recomp_trap(uint32_t va) {
-    printf("trap 0x%08X\n", va);
+/* A trapped instruction (plan 06-03): the unit calls this with the trapped VA and the fixed reason,
+ * and never gets a return. The run stops with status 4 and both on stdout. The entry-kind guard
+ * passes the kind value in the VA argument, with the reason "entry flag kind". */
+void pe_recomp_trap(uint32_t va, const char *reason) {
+    printf("trap 0x%08X %s\n", va, reason);
     fflush(stdout);
     exit(4);
 }

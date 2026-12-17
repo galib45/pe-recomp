@@ -77,7 +77,7 @@ pub fn emitFunctionHeader(w: *ir.Writer, va: u32) !void {
 /// each register loaded from its global, the guest memory base computed once (`%mem`, research
 /// Pattern 2), then the flags unpacked and the branch to the start block (`flags.emitEntryUnpack`
 /// ends the entry block).
-pub fn emitEntry(w: *ir.Writer, start_va: u32) !void {
+pub fn emitEntry(w: *ir.Writer, start_va: u32, whole: bool) !void {
     try w.line("entry:", .{});
     for (reg_names) |name| {
         try w.line("  %r_{s} = alloca i32, align 4", .{name});
@@ -91,7 +91,13 @@ pub fn emitEntry(w: *ir.Writer, start_va: u32) !void {
     }
     try w.line("  %mb = load {s}, ptr @g_mem_base, align 8", .{mem_base_ir_type});
     try w.line("  %mem = inttoptr {s} %mb to ptr", .{mem_base_ir_type});
-    try flags.emitEntryUnpack(w, start_va);
+    try flags.emitEntryUnpack(w, start_va, whole);
+}
+
+/// Whole-program units only (plan 06-03): the trap call every trapped instruction and the entry
+/// kind guard use. It never returns, so each caller ends its block with `unreachable`.
+pub fn emitTrapDeclare(w: *ir.Writer) !void {
+    try w.line("declare void @pe_recomp_trap(i32, ptr) noreturn", .{});
 }
 
 /// Store every register from its alloca to its global, the first half of every exit and tail.
@@ -355,7 +361,7 @@ test "profile emits the recomp32 header, entry and exit in order" {
     defer w.deinit();
     try emitPrelude(&w);
     try emitFunctionHeader(&w, 0x00401000);
-    try emitEntry(&w, 0x00401000);
+    try emitEntry(&w, 0x00401000, false);
     try emitBlockLabel(&w, 0x00401000);
     try emitExit(&w);
     try emitFunctionFooter(&w);
@@ -374,7 +380,7 @@ test "profile emits the recomp32 header, entry and exit in order" {
 test "entry sets g_cur_func to the function VA before any register is read" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
-    try emitEntry(&w, 0x00401000);
+    try emitEntry(&w, 0x00401000, false);
     const t = w.text();
     const cur = std.mem.indexOf(u8, t, "store i32 4198400, ptr @g_cur_func") orelse return error.TestUnexpectedResult;
     const first_load = std.mem.indexOf(u8, t, "load i32, ptr @g_eax") orelse return error.TestUnexpectedResult;
