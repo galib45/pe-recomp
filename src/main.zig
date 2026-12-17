@@ -29,7 +29,7 @@ const commands = [_]Command{
     .{ .name = "lift", .handler = liftHandler },
 };
 
-const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> [--config <file>] | lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--out <dir>] | --version\n";
+const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> [--config <file>] | lift <exe> (--function <hexVA> | --all) [--base <hexVA>] [--config <file>] [--out <dir>] | --version\n";
 
 fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
     return inspect.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
@@ -58,6 +58,7 @@ test {
     _ = @import("lift/refuse.zig");
     _ = @import("lift/x86.zig");
     _ = @import("lift/manifest.zig");
+    _ = @import("lift/whole.zig");
     _ = @import("lift/profile_recomp32.zig");
     _ = @import("lift/cfg.zig");
     _ = @import("lift/emit.zig");

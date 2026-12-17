@@ -13,11 +13,15 @@ const alu = @import("lift/alu.zig");
 const shifts = @import("lift/shift.zig");
 const cfg_graph = @import("lift/cfg.zig");
 const emit = @import("lift/emit.zig");
+const whole = @import("lift/whole.zig");
 const inputs = @import("analyze/inputs.zig");
 const discover = @import("analyze/discover.zig");
 
 /// Usage line shared by every refusal of `lift`.
-pub const usage = "usage: pe-recomp lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--out <dir>]";
+pub const usage = "usage: pe-recomp lift <exe> (--function <hexVA> | --all) [--base <hexVA>] [--config <file>] [--out <dir>]";
+
+/// Same-directory helper for the single-function path; the whole-program path uses it too.
+const writeAtomic = whole.writeAtomic;
 
 /// Default output directory (Phase 1 D-08). Gitignored; never a source path.
 pub const default_out_dir = "src/recomp/gen";
@@ -28,6 +32,8 @@ pub const default_base: u32 = 0x10000000;
 const Options = struct {
     path: []const u8 = "",
     function_va: u32 = 0,
+    /// `--all`: every function start analyze finds, written as a whole program (plan 01).
+    all: bool = false,
     out_dir: []const u8 = default_out_dir,
     base: ?u32 = null,
     config_path: ?[]const u8 = null,
@@ -165,6 +171,7 @@ pub fn runWith(
         return 1;
     };
     defer analysis.deinit(gpa);
+    if (opts.all) return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis);
     var starts: std.ArrayList(u32) = .empty;
     defer starts.deinit(gpa);
     var is_start = false;
@@ -227,6 +234,68 @@ pub fn runWith(
     return 0;
 }
 
+/// `lift <exe> --all`: every function start analyze finds on the rebased copy goes into one unit,
+/// emitted by the same `emitModule` the single-function path uses, with the dispatch table, the funcs
+/// header and the manifest beside it (plan 01). Nothing reaches disk until the emission succeeds.
+fn liftAll(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    opts: Options,
+    input: []const u8,
+    rebased: rebase.Rebased,
+    rlayout: pe32.Layout,
+    analysis: *const discover.Analysis,
+) u8 {
+    const raw = gpa.alloc(u32, analysis.functions.len) catch {
+        err.print("lift: out of memory\n", .{}) catch {};
+        return 1;
+    };
+    defer gpa.free(raw);
+    for (analysis.functions, raw) |f, *o| o.* = f.va;
+    const vas = whole.sortedUnique(gpa, raw) catch {
+        err.print("lift: out of memory\n", .{}) catch {};
+        return 1;
+    };
+    defer gpa.free(vas);
+    if (vas.len == 0) {
+        err.print("lift: {s}: analyze found no function starts; nothing to write\n", .{opts.path}) catch {};
+        return 1;
+    }
+
+    const switches = switchesFrom(gpa, analysis.sites) catch {
+        err.print("lift: out of memory\n", .{}) catch {};
+        return 1;
+    };
+    defer gpa.free(switches);
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    if (!emitModule(gpa, &w, rebased.bytes, rlayout, vas, vas, switches, err)) return 1;
+
+    // The entry point of the rebased image: the function the host starts (recomp_entry_va).
+    const units = [_][]const u8{w.text()};
+    const program: whole.Program = .{
+        .units = &units,
+        .vas = vas,
+        .entry_va = rlayout.image_base +% rlayout.entry_rva,
+        .input = input,
+        .rebased = rebased,
+    };
+
+    std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
+        err.print("lift: {s}: cannot create output directory ({s})\n", .{ opts.out_dir, @errorName(e) }) catch {};
+        return 1;
+    };
+    var out_dir = std.Io.Dir.cwd().openDir(io, opts.out_dir, .{}) catch |e| {
+        err.print("lift: {s}: cannot open output directory ({s})\n", .{ opts.out_dir, @errorName(e) }) catch {};
+        return 1;
+    };
+    defer out_dir.close(io);
+    if (!whole.writeProgram(io, gpa, out_dir, opts.out_dir, program, out, err)) return 1;
+    return 0;
+}
+
 /// The manifest for one lift (RT-01). Fixed key order, no timestamps, no paths. The digest
 /// is over the input bytes as read, before any rebase.
 fn writeManifest(
@@ -272,23 +341,6 @@ fn writeManifest(
     try manifest.write(w, &fields);
 }
 
-/// Write `data` to `dir/name` through a temporary name and a rename, so no reader sees a
-/// partial file. Returns false after printing the reason to `err`.
-fn writeAtomic(io: std.Io, dir: std.Io.Dir, name: []const u8, data: []const u8, err: *std.Io.Writer) bool {
-    var tmp_buf: [64]u8 = undefined;
-    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{name}) catch return false;
-    dir.writeFile(io, .{ .sub_path = tmp_name, .data = data }) catch |e| {
-        err.print("lift: cannot write {s} ({s})\n", .{ tmp_name, @errorName(e) }) catch {};
-        return false;
-    };
-    dir.rename(tmp_name, dir, name, io) catch |e| {
-        dir.deleteFile(io, tmp_name) catch {};
-        err.print("lift: cannot rename into place ({s})\n", .{@errorName(e)}) catch {};
-        return false;
-    };
-    return true;
-}
-
 /// Parse `lift` arguments. Returns an exit code when the run must stop, else null.
 /// Path and options may come in any order; a missing path or `--function` is a usage error.
 fn parseArgs(err: *std.Io.Writer, args: []const []const u8, opts: *Options) ?u8 {
@@ -304,6 +356,9 @@ fn parseArgs(err: *std.Io.Writer, args: []const []const u8, opts: *Options) ?u8 
             const value = takeValue(args, &i) orelse return usageError(err, "--function needs a hex address");
             opts.function_va = parseHexVa(value) orelse return usageError(err, "--function is not a 32-bit hex address");
             function_given = true;
+        } else if (std.mem.eql(u8, arg, "--all")) {
+            if (opts.all) return usageError(err, "--all given more than once");
+            opts.all = true;
         } else if (std.mem.eql(u8, arg, "--out")) {
             if (out_given) return usageError(err, "--out given more than once");
             opts.out_dir = takeValue(args, &i) orelse return usageError(err, "--out needs a directory");
@@ -331,7 +386,8 @@ fn parseArgs(err: *std.Io.Writer, args: []const []const u8, opts: *Options) ?u8 
         }
     }
     opts.path = path_opt orelse return usageError(err, "missing executable path");
-    if (!function_given) return usageError(err, "--function is required");
+    if (function_given and opts.all) return usageError(err, "--function and --all are exclusive");
+    if (!function_given and !opts.all) return usageError(err, "--function or --all is required");
     return null;
 }
 

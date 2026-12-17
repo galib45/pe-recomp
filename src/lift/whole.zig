@@ -1,0 +1,211 @@
+//! Whole-program output (Phase 6, plan 01): the files `lift --all` writes. Unit modules go under
+//! `units/`, the dispatch table and entry VA are C (`recomp_dispatch.c`), the function declarations
+//! are C (`recomp_funcs.h`), and `manifest.txt` describes them. The unit text comes from the
+//! emitter in `lift.zig`; this file only lays the files out and formats the C and the manifest.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const ir = @import("ir.zig");
+const manifest = @import("manifest.zig");
+const rebase = @import("../pe/rebase.zig");
+
+/// What `lift --all` writes. `vas` are the function starts, sorted ascending and unique (see
+/// `sortedUnique`). The dispatch table and the funcs header are both written from this one list, so
+/// they cannot disagree (threat T-06-01).
+pub const Program = struct {
+    /// Unit module texts, written as `units/unit_NNNN.ll` in order.
+    units: []const []const u8,
+    vas: []const u32,
+    /// The rebased input's entry point (`recomp_entry_va`).
+    entry_va: u32,
+    /// The input file's bytes as read; the manifest digests them.
+    input: []const u8,
+    /// The rebased copy. Its bytes are written as `image.exe` when the delta is not zero.
+    rebased: rebase.Rebased,
+};
+
+/// Sort ascending and drop repeats. Returns an owned slice; the caller frees it.
+pub fn sortedUnique(gpa: std.mem.Allocator, vas: []const u32) std.mem.Allocator.Error![]u32 {
+    const out = try gpa.dupe(u32, vas);
+    errdefer gpa.free(out);
+    std.mem.sort(u32, out, {}, std.sort.asc(u32));
+    var n: usize = 0;
+    for (out) |v| {
+        if (n > 0 and out[n - 1] == v) continue;
+        out[n] = v;
+        n += 1;
+    }
+    return gpa.realloc(out, n);
+}
+
+/// `recomp_dispatch.c`: the table in ascending VA order, its count, and the entry VA. The entry type
+/// and its fields come from recomp_types.h, so the compiler checks this file against that header.
+pub fn writeDispatchC(w: *std.Io.Writer, vas: []const u32, entry_va: u32) std.Io.Writer.Error!void {
+    try w.writeAll("#include \"recomp_types.h\"\n#include \"recomp_funcs.h\"\n\n");
+    try w.writeAll("const recomp_dispatch_entry_t recomp_dispatch_table[] = {\n");
+    var buf: [8]u8 = undefined;
+    for (vas) |va| try w.print("  {{ 0x{x:0>8}u, sub_{s} }},\n", .{ va, ir.va8(&buf, va) });
+    try w.writeAll("};\n");
+    try w.print("const uint32_t recomp_dispatch_count = {d};\n", .{vas.len});
+    try w.print("const uint32_t recomp_entry_va = 0x{x:0>8}u;\n", .{entry_va});
+}
+
+/// `recomp_funcs.h`: one `void sub_<VA8>(void);` per function, and the entry VA. It does not include
+/// recomp_types.h, so a unit or a host can include it alone.
+pub fn writeFuncsH(w: *std.Io.Writer, vas: []const u32) std.Io.Writer.Error!void {
+    try w.writeAll("#pragma once\n#include <stdint.h>\n\n");
+    var buf: [8]u8 = undefined;
+    for (vas) |va| try w.print("void sub_{s}(void);\n", .{ir.va8(&buf, va)});
+    try w.writeAll("\nextern const uint32_t recomp_entry_va;\n");
+}
+
+/// `manifest.txt`: fixed key order, no timestamps, no paths. The digest is over the input bytes as
+/// read, before any rebase (the same rule as the single-function manifest).
+pub fn writeManifest(w: *std.Io.Writer, p: Program) std.Io.Writer.Error!void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(p.input, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+
+    var b_orig: [10]u8 = undefined;
+    var b_linked: [10]u8 = undefined;
+    var b_delta: [10]u8 = undefined;
+    var b_entry: [10]u8 = undefined;
+    var n_highlow: [16]u8 = undefined;
+    var n_funcs: [16]u8 = undefined;
+    var n_units: [16]u8 = undefined;
+    const highlow = std.fmt.bufPrint(&n_highlow, "{d}", .{p.rebased.highlow_applied}) catch unreachable;
+    const funcs = std.fmt.bufPrint(&n_funcs, "{d}", .{p.vas.len}) catch unreachable;
+    const units = std.fmt.bufPrint(&n_units, "{d}", .{p.units.len}) catch unreachable;
+
+    const fields = [_]manifest.Field{
+        .{ .key = "manifest_version", .value = "1" },
+        .{ .key = "tool", .value = "pe-recomp" },
+        .{ .key = "zig", .value = builtin.zig_version_string },
+        .{ .key = "input_sha256", .value = hex[0..] },
+        .{ .key = "profile", .value = "recomp32" },
+        .{ .key = "mode", .value = "whole" },
+        .{ .key = "original_image_base", .value = manifest.hex32(&b_orig, p.rebased.original_base) },
+        .{ .key = "linked_image_base", .value = manifest.hex32(&b_linked, p.rebased.linked_base) },
+        .{ .key = "delta", .value = manifest.hex32(&b_delta, p.rebased.delta) },
+        .{ .key = "highlow_applied", .value = highlow },
+        .{ .key = "entry", .value = manifest.hex32(&b_entry, p.entry_va) },
+        .{ .key = "functions", .value = funcs },
+        .{ .key = "units", .value = units },
+        .{ .key = "dispatch", .value = "recomp_dispatch.c" },
+        .{ .key = "funcs", .value = "recomp_funcs.h" },
+        .{ .key = "image_written", .value = if (p.rebased.delta != 0) "1" else "0" },
+    };
+    try manifest.write(w, &fields);
+}
+
+/// Write the whole-program tree into `out_dir`: `image.exe` when the base moved, `units/unit_NNNN.ll`,
+/// `recomp_dispatch.c`, `recomp_funcs.h` and `manifest.txt`. Each file lands by a rename, so no reader
+/// sees a partial file. One `wrote` line per file goes to `out`, named relative to `dir_name`.
+/// Returns false after printing the reason to `err`.
+pub fn writeProgram(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    out_dir: std.Io.Dir,
+    dir_name: []const u8,
+    p: Program,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) bool {
+    if (p.rebased.delta != 0) {
+        if (!writeAtomic(io, out_dir, "image.exe", p.rebased.bytes, err)) return false;
+        out.print("lift: wrote {s}/image.exe\n", .{dir_name}) catch {};
+    }
+
+    out_dir.createDirPath(io, "units") catch |e| {
+        err.print("lift: {s}/units: cannot create directory ({s})\n", .{ dir_name, @errorName(e) }) catch {};
+        return false;
+    };
+    var units_dir = out_dir.openDir(io, "units", .{}) catch |e| {
+        err.print("lift: {s}/units: cannot open directory ({s})\n", .{ dir_name, @errorName(e) }) catch {};
+        return false;
+    };
+    defer units_dir.close(io);
+    for (p.units, 0..) |text, i| {
+        var name_buf: [32]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "unit_{d:0>4}.ll", .{i}) catch unreachable;
+        if (!writeAtomic(io, units_dir, name, text, err)) return false;
+        out.print("lift: wrote {s}/units/{s}\n", .{ dir_name, name }) catch {};
+    }
+
+    var disp: std.Io.Writer.Allocating = .init(gpa);
+    defer disp.deinit();
+    writeDispatchC(&disp.writer, p.vas, p.entry_va) catch {
+        err.print("lift: cannot build recomp_dispatch.c\n", .{}) catch {};
+        return false;
+    };
+    if (!writeAtomic(io, out_dir, "recomp_dispatch.c", disp.written(), err)) return false;
+    out.print("lift: wrote {s}/recomp_dispatch.c\n", .{dir_name}) catch {};
+
+    var funcs: std.Io.Writer.Allocating = .init(gpa);
+    defer funcs.deinit();
+    writeFuncsH(&funcs.writer, p.vas) catch {
+        err.print("lift: cannot build recomp_funcs.h\n", .{}) catch {};
+        return false;
+    };
+    if (!writeAtomic(io, out_dir, "recomp_funcs.h", funcs.written(), err)) return false;
+    out.print("lift: wrote {s}/recomp_funcs.h\n", .{dir_name}) catch {};
+
+    var man: std.Io.Writer.Allocating = .init(gpa);
+    defer man.deinit();
+    writeManifest(&man.writer, p) catch {
+        err.print("lift: cannot build the manifest\n", .{}) catch {};
+        return false;
+    };
+    if (!writeAtomic(io, out_dir, "manifest.txt", man.written(), err)) return false;
+    out.print("lift: wrote {s}/manifest.txt\n", .{dir_name}) catch {};
+    return true;
+}
+
+/// Write `data` to `dir/name` through a temporary name and a rename, so no reader sees a partial file.
+/// Returns false after printing the reason to `err`.
+pub fn writeAtomic(io: std.Io, dir: std.Io.Dir, name: []const u8, data: []const u8, err: *std.Io.Writer) bool {
+    var tmp_buf: [64]u8 = undefined;
+    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{name}) catch return false;
+    dir.writeFile(io, .{ .sub_path = tmp_name, .data = data }) catch |e| {
+        err.print("lift: cannot write {s} ({s})\n", .{ tmp_name, @errorName(e) }) catch {};
+        return false;
+    };
+    dir.rename(tmp_name, dir, name, io) catch |e| {
+        dir.deleteFile(io, tmp_name) catch {};
+        err.print("lift: cannot rename into place ({s})\n", .{@errorName(e)}) catch {};
+        return false;
+    };
+    return true;
+}
+
+test "sortedUnique sorts ascending and drops repeats" {
+    const gpa = testing.allocator;
+    const got = try sortedUnique(gpa, &.{ 0x00401010, 0x00401000, 0x00401010, 0x00400FFF });
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, &.{ 0x00400FFF, 0x00401000, 0x00401010 }, got);
+}
+
+test "dispatch C: sorted table, count, entry VA, and the header types" {
+    const gpa = testing.allocator;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try writeDispatchC(&out.writer, &.{ 0x00401000, 0x00401010 }, 0x00401010);
+    const t = out.written();
+    try testing.expect(std.mem.indexOf(u8, t, "#include \"recomp_types.h\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "  { 0x00401000u, sub_00401000 },\n  { 0x00401010u, sub_00401010 },\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "const uint32_t recomp_dispatch_count = 2;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "const uint32_t recomp_entry_va = 0x00401010u;\n") != null);
+}
+
+test "funcs header: one declaration per VA, the entry extern, and no recomp_types.h include" {
+    const gpa = testing.allocator;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try writeFuncsH(&out.writer, &.{ 0x00401000, 0x00401010 });
+    const t = out.written();
+    try testing.expect(std.mem.startsWith(u8, t, "#pragma once\n"));
+    try testing.expect(std.mem.indexOf(u8, t, "void sub_00401000(void);\nvoid sub_00401010(void);\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "extern const uint32_t recomp_entry_va;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "recomp_types.h") == null);
+}
