@@ -4,6 +4,7 @@ const decode = @import("../x86/decode.zig");
 const ir = @import("ir.zig");
 const flags = @import("flags.zig");
 const alu = @import("alu.zig");
+const shifts = @import("shift.zig");
 const profile = @import("profile_recomp32.zig");
 const Val = ir.Val;
 
@@ -233,6 +234,10 @@ pub fn lowerInsn(
     }
     if (aluOf(mnem)) |op| {
         try lowerAlu(&ctx, op);
+        return .next;
+    }
+    if (shifts.opOf(mnem)) |op| {
+        try lowerShift(&ctx, op);
         return .next;
     }
     return ctx.refuseBare();
@@ -632,6 +637,33 @@ fn lowerSetcc(ctx: *Ctx, cc: u4) Error!void {
     const bit = try flags.cond(ctx.w, cc);
     const byte = try alu.zextI1(ctx.w, bit, 8);
     try writeLoc(ctx, dst, 8, byte);
+}
+
+/// shl, shr, sar, rol, ror, rcl, rcr: the destination is read and written at its own width, and the
+/// count is the immediate, the constant 1 (a one-operand form), or cl.
+fn lowerShift(ctx: *Ctx, op: shifts.Op) Error!void {
+    const dst_op = try ctx.operand(0);
+    const width = try widthOf(ctx, dst_op);
+    const dst = try resolve(ctx, dst_op);
+    const x = try readLoc(ctx, dst, width);
+    const count = try shiftCount(ctx);
+    const r = try shifts.lower(ctx.w, op, width, x, count);
+    try writeLoc(ctx, dst, width, r);
+}
+
+/// The raw count as an i32: an immediate (its low byte, which the shift masks again), the constant
+/// 1 when the form has no count operand, or cl zero-extended.
+fn shiftCount(ctx: *Ctx) Error!Val {
+    if (ctx.insn.operand_count_visible < 2) return .{ .konst = 1 };
+    const op = try ctx.operand(1);
+    if (op.type == decode.operand_immediate) return .{ .konst = @intCast(op.imm & 0xFF) };
+    if (op.type != decode.operand_register) return ctx.refuse("shift count must be cl or an immediate");
+    const r = regRef(op.reg) orelse return ctx.refuse("shift count register is not supported");
+    if (r.width != 8 or r.gpr != 1 or r.high) return ctx.refuse("shift count must be cl or an immediate");
+    const c8 = try readReg(ctx.w, r);
+    const t = ctx.w.tmp();
+    try ctx.w.line("  %t{d} = zext i8 {f} to i32", .{ t, c8 });
+    return .{ .tmp = t };
 }
 
 /// add, adc, sub, sbb, cmp, neg, inc, dec, and, or, xor, test, not: one or two operands. Reads

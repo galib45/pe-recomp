@@ -15,6 +15,10 @@ pub const Case = struct {
     bytes: []const u8,
     /// EFLAGS bits compared after the call (the defined flags of this instruction).
     flag_mask: u32,
+    /// Rewrites one vector's registers (eax ecx edx ebx esi edi ebp) before the vector is written,
+    /// so an instruction that faults on some inputs (a zero divisor, a quotient that does not fit)
+    /// only sees inputs it can run. Null for every case that needs no constraint.
+    constrain: ?*const fn (*[7]u32) void = null,
 };
 
 /// Defined-flag masks, EFLAGS bits (CF 0, PF 2, AF 4, ZF 6, SF 7, OF 11). The mask lives in the
@@ -26,7 +30,7 @@ pub const mask_arith: u32 = 0x8D5;
 /// Logic (and, or, xor, test): AF is undefined on hardware, so it is left out.
 pub const mask_logic: u32 = 0x8C5;
 
-pub const cases = [_]Case{
+const base_cases = [_]Case{
     .{ .name = "mov_eax_imm32", .bytes = &.{ 0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "add_eax_ecx", .bytes = &.{ 0x01, 0xC8, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "sub_al_7f", .bytes = &.{ 0x2C, 0x7F, 0xC3 }, .flag_mask = mask_arith },
@@ -98,8 +102,38 @@ pub const cases = [_]Case{
 const control_first: usize = 47;
 
 comptime {
-    std.debug.assert(cases.len == control_first + 8 + 18 + 7);
+    std.debug.assert(base_cases.len == control_first + 8 + 18 + 7);
 }
+
+/// Shifts and rotates (plan 04-06 task 1). A count of two or more defines CF PF ZF SF for shl, shr
+/// and sar (mask 0x0C5, AF and OF undefined); rotates and rcl and rcr define CF and OF, and the
+/// other flags pass through (mask 0x0D5). A count of one adds OF (0x8C5 and 0x8D5). The count-zero
+/// case changes nothing, so it keeps every flag (0x8D5). Counts of two or more come from `or ecx, 2`,
+/// which keeps the low five bits at two or more on every vector.
+pub const mask_shift_multi: u32 = 0x0C5;
+pub const mask_rot_multi: u32 = 0x0D5;
+pub const mask_shift_one: u32 = 0x8C5;
+
+const shift_cases = [_]Case{
+    .{ .name = "shl_eax_3", .bytes = &.{ 0xC1, 0xE0, 0x03, 0xC3 }, .flag_mask = mask_shift_multi },
+    .{ .name = "shl_al_1", .bytes = &.{ 0xD0, 0xE0, 0xC3 }, .flag_mask = mask_shift_one },
+    .{ .name = "shr_edx_4", .bytes = &.{ 0xC1, 0xEA, 0x04, 0xC3 }, .flag_mask = mask_shift_multi },
+    .{ .name = "shr_ecx_cl_or2", .bytes = &.{ 0x83, 0xC9, 0x02, 0xD3, 0xE9, 0xC3 }, .flag_mask = mask_shift_multi },
+    .{ .name = "sar_ebx_31", .bytes = &.{ 0xC1, 0xFB, 0x1F, 0xC3 }, .flag_mask = mask_shift_multi },
+    .{ .name = "sar_dx_5", .bytes = &.{ 0x66, 0xC1, 0xFA, 0x05, 0xC3 }, .flag_mask = mask_shift_multi },
+    // A count above the 8-bit width: the result is the sign fill and CF is the sign bit.
+    .{ .name = "sar_al_9", .bytes = &.{ 0xC0, 0xF8, 0x09, 0xC3 }, .flag_mask = mask_shift_multi },
+    .{ .name = "rol_eax_1", .bytes = &.{ 0xD1, 0xC0, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "ror_ecx_7", .bytes = &.{ 0xC1, 0xC9, 0x07, 0xC3 }, .flag_mask = mask_rot_multi },
+    .{ .name = "rol_edx_cl_or2", .bytes = &.{ 0x83, 0xC9, 0x02, 0xD3, 0xC2, 0xC3 }, .flag_mask = mask_rot_multi },
+    .{ .name = "rcl_bl_1", .bytes = &.{ 0xD0, 0xD3, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "rcr_edi_cl_or2", .bytes = &.{ 0x83, 0xC9, 0x02, 0xD3, 0xDF, 0xC3 }, .flag_mask = mask_rot_multi },
+    // and ecx, 0 makes the count zero: the destination and every flag are unchanged.
+    .{ .name = "shl_eax_cl_zero", .bytes = &.{ 0x83, 0xE1, 0x00, 0xD3, 0xE0, 0xC3 }, .flag_mask = mask_arith },
+};
+
+/// The full table: the base cases, then the forms added by plan 04-06.
+pub const cases = base_cases ++ shift_cases;
 
 /// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
 /// displacement; the two indirect calls reach it through eax and through a dword in `.data`.
@@ -108,8 +142,12 @@ const call_index: usize = 73;
 const switch_index: usize = 76;
 const loop_index: usize = 77;
 /// Slots after the cases, not dispatched: the unresolved-target function, four switch arms, and
-/// the switch table (four dwords of arm VAs, each with a HIGHLOW relocation).
-const extra_slot0: usize = 96;
+/// the switch table (four dwords of arm VAs, each with a HIGHLOW relocation). The fault cases
+/// follow them (`fault_slot0`). The constant leaves room for every case added by plan 04-06.
+const extra_slot0: usize = 128;
+comptime {
+    std.debug.assert(cases.len <= extra_slot0);
+}
 const switch_arms: usize = 4;
 pub const unres_va: u32 = caseVaAt(extra_slot0);
 const arms_va: u32 = caseVaAt(extra_slot0 + 1);
@@ -315,7 +353,7 @@ fn slotOff(k: usize) usize {
 /// Vector lines for one case: `<hexVA> <mask> <eflags_in> <eax> <ecx> <edx> <ebx> <esi> <edi> <ebp>`.
 /// Vectors 0..7 set eax to each edge value and the rest to 0 with eflags 0x202. Vectors 8..263
 /// take seven random registers and eflags = (random & 0x8D5) | 0x202, from one fixed seed.
-pub fn writeVectors(w: *std.Io.Writer, va: u32, flag_mask: u32) !void {
+pub fn writeVectors(w: *std.Io.Writer, va: u32, flag_mask: u32, constrain: ?*const fn (*[7]u32) void) !void {
     var prng = std.Random.DefaultPrng.init(vector_seed);
     const rnd = prng.random();
     var i: usize = 0;
@@ -328,6 +366,7 @@ pub fn writeVectors(w: *std.Io.Writer, va: u32, flag_mask: u32) !void {
             for (&regs) |*r| r.* = rnd.int(u32);
             ef = (rnd.int(u32) & 0x8D5) | 0x202;
         }
+        if (constrain) |f| f(&regs);
         try w.print("{x} {x} {x} {x} {x} {x} {x} {x} {x} {x}\n", .{
             va, flag_mask, ef, regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6],
         });
@@ -454,7 +493,7 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
 
     var vec = std.Io.Writer.Allocating.init(gpa);
     defer vec.deinit();
-    for (cases, 0..) |c, i| try writeVectors(&vec.writer, caseVa(i), c.flag_mask);
+    for (cases, 0..) |c, i| try writeVectors(&vec.writer, caseVa(i), c.flag_mask, c.constrain);
     try tmp.dir.writeFile(io, .{ .sub_path = "vectors.txt", .data = vec.written() });
 
     // 3. Compile: lifted module with zig cc, harness, and the i386 oracle.
@@ -579,7 +618,7 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
     // takes 69999 back edges, and the harness yields on every 0x10000th.
     var loop_vec = std.Io.Writer.Allocating.init(gpa);
     defer loop_vec.deinit();
-    try writeVectors(&loop_vec.writer, caseVa(loop_index), mask_arith);
+    try writeVectors(&loop_vec.writer, caseVa(loop_index), mask_arith, null);
     try tmp.dir.writeFile(io, .{ .sub_path = "loop_vectors.txt", .data = loop_vec.written() });
     const loop_argv = [_][]const u8{ harness_bin, image_path };
     const l_term = try runWithFiles(io, tmp.dir, &loop_argv, "loop_vectors.txt", "loop.out", "loop.err");
@@ -657,7 +696,7 @@ test "lift corpus: an indirect call to a non-dispatch VA is reported by name and
     try tmp.dir.writeFile(io, .{ .sub_path = "dispatch.c", .data = disp.written() });
     var vec = std.Io.Writer.Allocating.init(gpa);
     defer vec.deinit();
-    try writeVectors(&vec.writer, unres_va, mask_arith);
+    try writeVectors(&vec.writer, unres_va, mask_arith, null);
     try tmp.dir.writeFile(io, .{ .sub_path = "vectors.txt", .data = vec.written() });
 
     const ll = try joinPath(gpa, dir_path, "module.ll");
@@ -786,7 +825,7 @@ test "vector generator writes 264 lines of ten hex fields with the edge vectors 
     const gpa = testing.allocator;
     var out = std.Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try writeVectors(&out.writer, 0x00401000, 0);
+    try writeVectors(&out.writer, 0x00401000, 0, null);
     var lines: usize = 0;
     var it = std.mem.splitScalar(u8, out.written(), '\n');
     while (it.next()) |l| {

@@ -52,6 +52,7 @@ test {
     _ = @import("lift/ir.zig");
     _ = @import("lift/flags.zig");
     _ = @import("lift/alu.zig");
+    _ = @import("lift/shift.zig");
     _ = @import("lift/x86.zig");
     _ = @import("lift/manifest.zig");
     _ = @import("lift/profile_recomp32.zig");

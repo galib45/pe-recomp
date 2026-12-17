@@ -10,6 +10,7 @@ const ir = @import("lift/ir.zig");
 const manifest = @import("lift/manifest.zig");
 const profile = @import("lift/profile_recomp32.zig");
 const alu = @import("lift/alu.zig");
+const shifts = @import("lift/shift.zig");
 const cfg_graph = @import("lift/cfg.zig");
 const emit = @import("lift/emit.zig");
 const inputs = @import("analyze/inputs.zig");
@@ -423,6 +424,7 @@ fn emitModuleBody(
     try w.comment("pe-recomp lift, profile recomp32, integer, flag and control-flow forms");
     try profile.emitPrelude(w);
     try alu.emitDeclares(w);
+    try shifts.emitDeclares(w);
     var tails: std.ArrayList(u32) = .empty;
     defer tails.deinit(gpa);
     for (vas) |va| {
