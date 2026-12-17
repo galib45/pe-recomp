@@ -176,7 +176,7 @@ pub fn runWith(
     defer analysis.deinit(gpa);
     if (opts.all) {
         const extern_names: []const []const u8 = if (cfg_holder) |*c| c.extern_functions else &.{};
-        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names, shifted.wrap, shifted.fallback);
+        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names, shifted.wrap, shifted.fallback, shifted.extern_dispatch);
     }
     var starts: std.ArrayList(u32) = .empty;
     defer starts.deinit(gpa);
@@ -259,6 +259,7 @@ fn liftAll(
     extern_names: []const []const u8,
     wrapped: []const u32,
     forced_fallback: []const u32,
+    extern_dispatch: []const u32,
 ) u8 {
     const raw = gpa.alloc(u32, analysis.functions.len) catch {
         err.print("lift: out of memory\n", .{}) catch {};
@@ -286,6 +287,15 @@ fn liftAll(
     // The same check for `[fallback] functions` (plan 06-08b): a fallback VA must be a function start.
     if (whole.firstUnknownWrap(vas, forced_fallback)) |bad| {
         err.print("lift: config: {s}: fallback.functions: 0x{x:0>8} is not a function start found by analyze\n", .{
+            opts.config_path orelse "(no config)", bad -% rebased.delta,
+        }) catch {};
+        return 1;
+    }
+
+    // `[output] extern_dispatch` (generic): a mid-function entry is never a function start. A listed VA
+    // that analyze found as a start is a config error, checked before any unit is emitted.
+    if (whole.firstStartIn(vas, extern_dispatch)) |bad| {
+        err.print("lift: config: {s}: output.extern_dispatch: 0x{x:0>8} is a function start found by analyze\n", .{
             opts.config_path orelse "(no config)", bad -% rebased.delta,
         }) catch {};
         return 1;
@@ -336,6 +346,7 @@ fn liftAll(
         .extern_names = extern_names,
         .wrapped = wrapped,
         .fallbacks = fallbacks.items,
+        .extern_dispatch = extern_dispatch,
     };
 
     std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
@@ -799,6 +810,8 @@ const ShiftedConfig = struct {
     wrap: []u32,
     /// `[fallback] functions` (plan 06-08b), shifted and sorted ascending.
     fallback: []u32,
+    /// `[output] extern_dispatch`, shifted and sorted ascending.
+    extern_dispatch: []u32,
 
     fn init(gpa: std.mem.Allocator, c: ?*const config.Config, delta: u32) std.mem.Allocator.Error!ShiftedConfig {
         const entry = try gpa.alloc(u32, if (c) |cc| cc.entry_points.len else 0);
@@ -810,16 +823,20 @@ const ShiftedConfig = struct {
         const wrap = try gpa.alloc(u32, if (c) |cc| cc.wrap_functions.len else 0);
         errdefer gpa.free(wrap);
         const fallback = try gpa.alloc(u32, if (c) |cc| cc.fallback_functions.len else 0);
+        errdefer gpa.free(fallback);
+        const extern_dispatch = try gpa.alloc(u32, if (c) |cc| cc.extern_dispatch.len else 0);
         if (c) |cc| {
             for (cc.entry_points, entry) |v, *o| o.* = v +% delta;
             for (cc.seeds, seeds) |v, *o| o.* = v +% delta;
             for (cc.skip_ranges, skip) |r, *o| o.* = .{ .start = r.start +% delta, .end = r.end +% delta };
             for (cc.wrap_functions, wrap) |v, *o| o.* = v +% delta;
             for (cc.fallback_functions, fallback) |v, *o| o.* = v +% delta;
+            for (cc.extern_dispatch, extern_dispatch) |v, *o| o.* = v +% delta;
         }
         std.mem.sort(u32, wrap, {}, std.sort.asc(u32));
         std.mem.sort(u32, fallback, {}, std.sort.asc(u32));
-        return .{ .entry = entry, .seeds = seeds, .skip = skip, .wrap = wrap, .fallback = fallback };
+        std.mem.sort(u32, extern_dispatch, {}, std.sort.asc(u32));
+        return .{ .entry = entry, .seeds = seeds, .skip = skip, .wrap = wrap, .fallback = fallback, .extern_dispatch = extern_dispatch };
     }
 
     fn deinit(self: *ShiftedConfig, gpa: std.mem.Allocator) void {
@@ -828,6 +845,7 @@ const ShiftedConfig = struct {
         gpa.free(self.skip);
         gpa.free(self.wrap);
         gpa.free(self.fallback);
+        gpa.free(self.extern_dispatch);
     }
 };
 

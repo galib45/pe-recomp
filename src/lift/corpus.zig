@@ -3050,6 +3050,81 @@ test "whole: [output] extern_functions are declared in recomp_funcs.h after the 
     try testing.expect(std.mem.indexOf(u8, h, "void sub_00401010(void);\nvoid thotd_watcom_longjmp(void);\nvoid second_fn(void);\n") != null);
 }
 
+test "whole: [output] extern_dispatch adds a mid-function VA to the table and the header; the table stays sorted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // 0x401000 calls 0x401010; 0x401010 is `add eax, 0x11; ret`. 0x401013 (the ret) is inside that function,
+    // not a start, so it is a valid extern_dispatch entry.
+    var code: [0x20]u8 = @splat(0xCC);
+    code[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
+    code[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
+    const image = try buildTextImage(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, "[output]\nextern_dispatch = [0x00401013]\n", "out"));
+
+    const h = try tmp.dir.readFileAlloc(io, "out/recomp_funcs.h", gpa, .unlimited);
+    defer gpa.free(h);
+    try testing.expect(std.mem.indexOf(u8, h, "void sub_00401010(void);\nvoid sub_00401013(void);\n") != null);
+
+    const d = try tmp.dir.readFileAlloc(io, "out/recomp_dispatch.c", gpa, .unlimited);
+    defer gpa.free(d);
+    try testing.expect(std.mem.indexOf(u8, d, "  { 0x00401000u, sub_00401000 },\n  { 0x00401010u, sub_00401010 },\n  { 0x00401013u, sub_00401013 },\n") != null);
+    try testing.expect(std.mem.indexOf(u8, d, "const uint32_t recomp_dispatch_count = 3;\n") != null);
+
+    // The manifest still counts functions, not dispatch entries: the extern entry is not a function.
+    const m = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(m);
+    try testing.expect(std.mem.indexOf(u8, m, "functions=2\n") != null);
+}
+
+test "whole: without [output] extern_dispatch the dispatch table and header name only the function starts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var code: [0x20]u8 = @splat(0xCC);
+    code[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
+    code[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
+    const image = try buildTextImage(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, "[seeds]\nfunctions = []\n", "out"));
+    const d = try tmp.dir.readFileAlloc(io, "out/recomp_dispatch.c", gpa, .unlimited);
+    defer gpa.free(d);
+    try testing.expect(std.mem.indexOf(u8, d, "sub_00401013") == null);
+    try testing.expect(std.mem.indexOf(u8, d, "const uint32_t recomp_dispatch_count = 2;\n") != null);
+}
+
+test "whole: an [output] extern_dispatch VA that is a function start fails with the key named" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var code: [0x20]u8 = @splat(0xCC);
+    code[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
+    code[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
+    const image = try buildTextImage(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = "[output]\nextern_dispatch = [0x00401010]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg_path);
+    const out_path = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_path);
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var err_w = std.Io.Writer.Allocating.init(gpa);
+    defer err_w.deinit();
+    const args = [_][]const u8{ exe, "--all", "--base", "0x00400000", "--config", cfg_path, "--out", out_path };
+    try testing.expectEqual(@as(u8, 1), lift.runWith(io, gpa, &out_w.writer, &err_w.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, err_w.written(), "output.extern_dispatch: 0x00401010 is a function start found by analyze") != null);
+}
+
 test "whole: a wrapped start is called as __wrap_sub_ from the unit that does not define it; its own unit keeps sub_" {
     const gpa = testing.allocator;
     const io = testing.io;

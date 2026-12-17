@@ -20,6 +20,11 @@ pub const Config = struct {
     /// `[output] extern_functions`: C identifiers declared as `void NAME(void);` in recomp_funcs.h
     /// (plan 06-04). Game-supplied, so the generator does not need to know them.
     extern_functions: []const []const u8 = &.{},
+    /// `[output] extern_dispatch` (generic, `lift --all` only): mid-function VAs that other code jumps or
+    /// returns to. Each is declared `void sub_<VA8>(void);` in recomp_funcs.h and dispatched through
+    /// `{VA, sub_<VA8>}` in recomp_dispatch.c; the game supplies the body. Given in the input's coordinates,
+    /// in config order; the lift shifts them by the rebase delta. A VA that is a function start is refused.
+    extern_dispatch: []const u32 = &.{},
     /// `[wrap] functions` (plan 06-05): function VAs whose calls go through `__wrap_sub_<VA8>` in every unit
     /// that does not define them. Given in the input's coordinates; the lift shifts them by the rebase delta.
     wrap_functions: []const u32 = &.{},
@@ -144,8 +149,13 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
         }
     } else if (std.mem.eql(u8, t.name, "output")) {
         for (t.entries) |e| {
-            if (!std.mem.eql(u8, e.key, "extern_functions")) return unknownKey(diag, t.name, e.key);
-            cfg.extern_functions = try externNameList(a, diag, e.value);
+            if (std.mem.eql(u8, e.key, "extern_dispatch")) {
+                cfg.extern_dispatch = try functionList(a, diag, "output.extern_dispatch", e.value);
+            } else if (std.mem.eql(u8, e.key, "extern_functions")) {
+                cfg.extern_functions = try externNameList(a, diag, e.value);
+            } else {
+                return unknownKey(diag, t.name, e.key);
+            }
         }
     } else if (std.mem.eql(u8, t.name, "wrap")) {
         for (t.entries) |e| {
@@ -562,6 +572,32 @@ test "config: an unknown key in [output] names file and output.key" {
     );
     try testing.expectEqualStrings("game.toml", diag.file);
     try testing.expectEqualStrings("output.extern_fns", diag.key.?);
+}
+
+test "config: [output] extern_dispatch parses as the list of VAs, in config order" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "g.toml", "[output]\nextern_dispatch = [0x00401013, 0x00401005]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqualSlices(u32, &.{ 0x00401013, 0x00401005 }, cfg.extern_dispatch);
+    try testing.expectEqual(@as(usize, 0), cfg.extern_functions.len);
+}
+
+test "config: a repeated [output] extern_dispatch VA fails at output.extern_dispatch and is not merged" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "g.toml", "[output]\nextern_dispatch = [0x00401013, 0x00401013]\n", &diag),
+    );
+    try testing.expectEqualStrings("g.toml", diag.file);
+    try testing.expectEqualStrings("output.extern_dispatch", diag.key.?);
+    try testing.expectEqualStrings("duplicate function VA", diag.reason);
+}
+
+test "config: a missing [output] extern_dispatch gives an empty list" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "g.toml", "[output]\nextern_functions = [\"x\"]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg.extern_dispatch.len);
 }
 
 test "config: an [image] base above u32 fails at image.base" {
