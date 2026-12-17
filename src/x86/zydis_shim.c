@@ -10,8 +10,9 @@
 /* Operand array must hold every operand Zydis can report. */
 static_assert(PE_MAX_OPERANDS == ZYDIS_MAX_OPERAND_COUNT, "operand array size");
 
-/* Verify the struct size. The Zig mirror in src/x86/decode.zig tests the same number. */
-static_assert(sizeof(struct pe_insn) == 848, "pe_insn must be 848 bytes");
+/* Verify the layout. The Zig mirror in src/x86/decode.zig tests the same numbers. */
+static_assert(sizeof(pe_operand) == 72, "pe_operand must be 72 bytes");
+static_assert(sizeof(struct pe_insn) == 968, "pe_insn must be 968 bytes");
 
 /* Lazily-initialized decoder and formatter. Not thread-safe. */
 static ZydisDecoder g_decoder;
@@ -48,6 +49,18 @@ int pe_decode_one(const uint8_t *buf, size_t len, uint32_t va, pe_insn *out) {
     }
 
     out->length = (uint32_t)ins.length;
+
+    /* Prefix, segment and address-size attributes; widths; and the Zydis flag masks. */
+    out->attributes = (uint64_t)ins.attributes;
+    out->operand_width = (uint32_t)ins.operand_width;
+    out->address_width = (uint32_t)ins.address_width;
+    if (ins.cpu_flags != NULL) {
+        out->cpu_tested = (uint32_t)ins.cpu_flags->tested;
+        out->cpu_modified = (uint32_t)ins.cpu_flags->modified;
+        out->cpu_set0 = (uint32_t)ins.cpu_flags->set_0;
+        out->cpu_set1 = (uint32_t)ins.cpu_flags->set_1;
+        out->cpu_undefined = (uint32_t)ins.cpu_flags->undefined;
+    }
 
     /* Fill mnemonic. */
     const char *mnemonic = ZydisMnemonicGetString(ins.mnemonic);
@@ -98,6 +111,7 @@ int pe_decode_one(const uint8_t *buf, size_t len, uint32_t va, pe_insn *out) {
             dst->mem_scale = (uint32_t)src->mem.scale;
             dst->mem_has_disp = (uint32_t)src->mem.disp.has_displacement;
             dst->mem_disp = (int64_t)src->mem.disp.value;
+            dst->mem_segment = (uint32_t)src->mem.segment;
             break;
         case ZYDIS_OPERAND_TYPE_IMMEDIATE:
             dst->imm = (uint64_t)src->imm.value.u;

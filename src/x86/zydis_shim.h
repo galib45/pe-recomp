@@ -27,6 +27,7 @@ typedef struct pe_operand {
     uint32_t size_bits;        ///< Logical operand size in bits
     uint32_t actions;          ///< Zydis operand actions mask (read, write, conditional write, ...)
     uint32_t gpr_index;        ///< 0..7 for EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI; 0xFF otherwise
+    uint32_t mem_segment;      ///< Zydis register value of the memory segment (memory operands; 0 otherwise)
 } pe_operand;
 
 /// Flat instruction info struct returned to Zig.
@@ -43,6 +44,14 @@ typedef struct pe_insn {
     uint32_t has_branch_target;        ///< Nonzero when the first operand is a relative immediate
     uint32_t branch_target;            ///< Absolute target VA (low 32 bits) when has_branch_target is set
     pe_operand ops[PE_MAX_OPERANDS];   ///< Operands 0 .. operand_count-1
+    uint64_t attributes;               ///< Zydis ZYDIS_ATTRIB_* bits (prefix, segment and address-size flags)
+    uint32_t operand_width;            ///< Zydis operand width in bits (default operand size)
+    uint32_t address_width;            ///< Zydis address width in bits (32, or 16 under a 0x67 prefix)
+    uint32_t cpu_tested;               ///< Zydis accessed flags: tested (ZYDIS_CPUFLAG_* bit positions)
+    uint32_t cpu_modified;             ///< Zydis accessed flags: modified (written, defined or not)
+    uint32_t cpu_set0;                 ///< Zydis accessed flags: set to 0
+    uint32_t cpu_set1;                 ///< Zydis accessed flags: set to 1
+    uint32_t cpu_undefined;            ///< Zydis accessed flags: left undefined by the instruction
 } pe_insn;
 
 /// Decode one instruction from the given buffer.
