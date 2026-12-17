@@ -975,7 +975,7 @@ test "lift refuses each form in the refusal list by name with its reason, exits 
         .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .line = "lift: 0x00401005: unsupported add: lock prefix\n" },
         .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .line = "lift: 0x00401005: unsupported mov: 16-bit address size\n" },
         .{ .bytes = &.{ 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 }, .line = "lift: 0x00401005: unsupported mov: fs or gs segment (Phase 9 TEB)\n" },
-        .{ .bytes = &.{ 0x2E, 0x8B, 0x00 }, .line = "lift: 0x00401005: unsupported mov: segment override cs is not supported yet\n" },
+        .{ .bytes = &.{ 0x36, 0x8B, 0x00 }, .line = "lift: 0x00401005: unsupported mov: segment override ss is not supported yet\n" },
         .{ .bytes = &.{ 0xF3, 0xC3 }, .line = "lift: 0x00401005: unsupported ret: rep prefix on a non-string instruction\n" },
         .{ .bytes = &.{ 0x0F, 0xA3, 0xC8 }, .line = "lift: 0x00401005: unsupported bt: not in the Phase 4 instruction set\n" },
     };

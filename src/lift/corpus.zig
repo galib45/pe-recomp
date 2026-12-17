@@ -289,8 +289,15 @@ const string_cases = [_]Case{
     .{ .name = "movsb_df_set", .bytes = &.{ 0xFD, 0xA4, 0xFC, 0xC3 }, .flag_mask = mask_arith, .constrain = &constrainDfCopy },
 };
 
-/// The full table: the base cases, then the forms added by plans 04-06 and 04-07.
-pub const cases = base_cases ++ shift_cases ++ muldiv_cases ++ flag_cases ++ string_cases;
+/// Segment-prefix forms (plan 06-07). A cs: prefix on a memory operand lowers flat: the Linux host
+/// defines no CS base (plan 06-07 Task 1), so the native CPU reads the same address as the unprefixed
+/// form. The oracle runs this case on the same 264 vectors as the others.
+const segment_cases = [_]Case{
+    .{ .name = "cs_override_flat", .bytes = &.{ 0x2E, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+};
+
+/// The full table: the base cases, then the forms added by plans 04-06, 04-07 and 06-07.
+pub const cases = base_cases ++ shift_cases ++ muldiv_cases ++ flag_cases ++ string_cases ++ segment_cases;
 
 /// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
 /// displacement; the two indirect calls reach it through eax and through a dword in `.data`.
@@ -2102,7 +2109,6 @@ test "whole: each refusal row becomes a trap whose constant carries the row's re
         .{ .bytes = &.{0x67, 0x8B, 0x00}, .reason = "16-bit address size" },
         .{ .bytes = &.{0x64, 0xA1, 0x00, 0x00, 0x00, 0x00}, .reason = "fs or gs segment (Phase 9 TEB)" },
         .{ .bytes = &.{0x65, 0xA1, 0x00, 0x00, 0x00, 0x00}, .reason = "fs or gs segment (Phase 9 TEB)" },
-        .{ .bytes = &.{0x2E, 0x8B, 0x00}, .reason = "segment override cs is not supported yet" },
         .{ .bytes = &.{0x36, 0x8B, 0x00}, .reason = "segment override ss is not supported yet" },
         .{ .bytes = &.{0xF3, 0xC3}, .reason = "rep prefix on a non-string instruction" },
         .{ .bytes = &.{0xF3, 0xF2, 0xA4}, .reason = "rep and repne prefixes together" },
@@ -2132,6 +2138,65 @@ test "whole: each refusal row becomes a trap whose constant carries the row's re
             return error.TestExpectedTrap;
         }
     }
+}
+
+/// Lifts the one function at 0x00401000 of a `buildTextImage` fixture and returns its module text.
+fn liftTextFunction(gpa: std.mem.Allocator, image: []const u8) ![]u8 {
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+    return liftModuleText(gpa, image, layout, 0x00401000);
+}
+
+/// The module text without its `; 0x...` instruction comments, which carry the instruction's own bytes
+/// and mnemonic. Two forms that address the same memory differ only in those comments.
+fn withoutInsnComments(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "; 0x") != null) continue;
+        try out.appendSlice(gpa, line);
+        try out.append(gpa, '\n');
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "lift: a cs: memory operand lowers flat to the same address as the unprefixed form, with no CS base" {
+    const gpa = testing.allocator;
+    // mov eax, [0x00402010] at 0x00401000, once bare and once with the cs: prefix (2E).
+    const plain = try buildTextImage(gpa, &.{ 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 });
+    defer gpa.free(plain);
+    const with_cs = try buildTextImage(gpa, &.{ 0x2E, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 });
+    defer gpa.free(with_cs);
+
+    const plain_ll = try liftTextFunction(gpa, plain);
+    defer gpa.free(plain_ll);
+    const cs_ll = try liftTextFunction(gpa, with_cs);
+    defer gpa.free(cs_ll);
+
+    // The address is the guest VA: the same flat pointer, not an offset from a segment base.
+    try testing.expect(std.mem.indexOf(u8, cs_ll, "getelementptr i8, ptr %mem") != null);
+    // The lowered bodies are identical apart from the instruction comments.
+    const plain_body = try withoutInsnComments(gpa, plain_ll);
+    defer gpa.free(plain_body);
+    const cs_body = try withoutInsnComments(gpa, cs_ll);
+    defer gpa.free(cs_body);
+    if (!std.mem.eql(u8, plain_body, cs_body)) {
+        std.debug.print("lift corpus: cs: body differs from the plain form\n--- plain\n{s}--- cs\n{s}", .{ plain_body, cs_body });
+        return error.CsBodyDiffers;
+    }
+    // Nothing references a CS base: the host defines none on Linux (plan 06-07 Task 1).
+    try testing.expect(std.mem.indexOf(u8, cs_ll, "g_cs_base") == null);
+    try testing.expect(std.mem.indexOf(u8, cs_ll, "CS_BASE") == null);
+}
+
+test "lift: ss: memory operand still refuses with reason_ss" {
+    const gpa = testing.allocator;
+    const image = try buildTextImage(gpa, &.{ 0x36, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 });
+    defer gpa.free(image);
+    try testing.expectError(error.LiftRefused, liftTextFunction(gpa, image));
 }
 
 test "whole: an x87 instruction traps at its own VA, and the instructions before it are lowered" {

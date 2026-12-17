@@ -43,7 +43,6 @@ pub const Diag = struct {
 pub const reason_lock = "lock prefix";
 pub const reason_addr16 = "16-bit address size";
 pub const reason_fs_gs = "fs or gs segment (Phase 9 TEB)";
-pub const reason_cs = "segment override cs is not supported yet";
 pub const reason_ss = "segment override ss is not supported yet";
 pub const reason_rep_non_string = "rep prefix on a non-string instruction";
 pub const reason_rep_both = "rep and repne prefixes together";
@@ -71,13 +70,13 @@ fn scanPrefixes(bytes: []const u8) Scan {
 
 /// The reason a decoded instruction is refused, or null when lowering may handle it. `bytes` are the
 /// instruction's own bytes. Segment, lock and address-size prefixes come from the decoder attributes;
-/// the rep prefixes and the far return opcodes come from the bytes. es is not refused: it is flat
-/// memory, because segment-register writes are refused (research assumption A5).
+/// the rep prefixes and the far return opcodes come from the bytes. es and cs are not refused: they
+/// are flat memory, because segment-register writes are refused (research assumption A5) and the
+/// Linux host defines no CS base (plan 06-07 Task 1). ss stays refused: no check was run for it.
 pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
     if (decode.hasAttr(insn, decode.attr_has_lock)) return reason_lock;
     if (insn.address_width == 16) return reason_addr16;
     if (decode.hasAttr(insn, decode.attr_has_segment_fs) or decode.hasAttr(insn, decode.attr_has_segment_gs)) return reason_fs_gs;
-    if (decode.hasAttr(insn, decode.attr_has_segment_cs)) return reason_cs;
     if (decode.hasAttr(insn, decode.attr_has_segment_ss)) return reason_ss;
 
     // The class table comes before the prefix and operand checks, so a mandatory SSE prefix (F3 0F 10)
@@ -168,7 +167,6 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .reason = "16-bit address size" }, // mov eax, [bx+si]
         .{ .bytes = &.{ 0x64, 0xA1, 0, 0, 0, 0 }, .reason = "fs or gs segment (Phase 9 TEB)" }, // mov eax, fs:[0]
         .{ .bytes = &.{ 0x65, 0xA1, 0, 0, 0, 0 }, .reason = "fs or gs segment (Phase 9 TEB)" }, // mov eax, gs:[0]
-        .{ .bytes = &.{ 0x2E, 0x8B, 0x00 }, .reason = "segment override cs is not supported yet" }, // mov eax, cs:[eax]
         .{ .bytes = &.{ 0x36, 0x8B, 0x00 }, .reason = "segment override ss is not supported yet" }, // mov eax, ss:[eax]
         .{ .bytes = &.{ 0xF3, 0xC3 }, .reason = "rep prefix on a non-string instruction" }, // rep ret
         .{ .bytes = &.{ 0xF3, 0xF2, 0xA4 }, .reason = "rep and repne prefixes together" }, // rep and repne movsb
@@ -187,11 +185,15 @@ test "refuse: every class in the table refuses its form with its reason" {
 }
 
 test "refuse: the forms the lift covers are not refused" {
-    // es is flat memory, so it is not refused. ds is the flat default. A stack-relative load has no
-    // segment attribute, because Zydis reports SS only for an explicit prefix. Rep on a string and an
-    // integer add are lowered.
+    // es and cs are flat memory, so they are not refused (plan 06-07: the Linux host's CS base is 0).
+    // ds is the flat default. A stack-relative load has no segment attribute, because Zydis reports SS
+    // only for an explicit prefix. Rep on a string and an integer add are lowered.
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x26, 0x8B, 0x00 })); // mov eax, es:[eax]
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x3E, 0x8B, 0x00 })); // mov eax, ds:[eax]
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x2E, 0x8B, 0x00 })); // mov eax, cs:[eax]
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x2E, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00 })); // mov eax, cs:[0x00402010]
+    // ss stays refused: no check was run for it (plan 06-07, decision D-08).
+    try testing.expectEqualStrings("segment override ss is not supported yet", reason_ss);
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x01, 0xC8 })); // add eax, ecx
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xF3, 0xA5 })); // rep movsd
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xF2, 0xAE })); // repne scasb

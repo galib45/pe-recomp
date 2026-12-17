@@ -372,7 +372,9 @@ fn addrReg(ctx: *Ctx, zreg: u32) Error!Val {
 }
 
 /// The 32-bit effective address base + index*scale + disp, computed with wrapping add and mul
-/// and no flags. Always returns a temporary or a constant of i32.
+/// and no flags. Always returns a temporary or a constant of i32. A ds:, es: or cs: prefix changes
+/// nothing here: every memory operand is flat guest memory, and the Linux host's CS base is 0
+/// (plan 06-07). The prefix is not read, so no segment base is referenced.
 fn effectiveAddress(ctx: *Ctx, op: decode.PeOperand) Error!Val {
     var acc: ?Val = null;
     if (op.mem_base != decode.register_none) acc = try addrReg(ctx, op.mem_base);
