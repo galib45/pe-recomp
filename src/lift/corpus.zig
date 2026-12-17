@@ -949,14 +949,12 @@ test "lifted corpus output has no poison-generating keyword, and every ret publi
     }
     const text = w.text();
 
-    // SC4: the lifter never emits a keyword that makes guest arithmetic poison (Pitfall 1).
-    for ([_][]const u8{ "nsw", "nuw", "exact", "inbounds", "nneg", "disjoint", "samesign" }) |bad| {
-        if (hasWord(text, bad)) {
-            std.debug.print("lift corpus: banned keyword '{s}' in the lifted output\n", .{bad});
-            return error.PoisonKeyword;
-        }
+    // SC4: the lifter never emits a keyword that makes guest arithmetic poison (Pitfall 1), and
+    // no target triple or datalayout line (Pitfall 5). The rules are in `lintFinding`.
+    if (lintFinding(text)) |f| {
+        std.debug.print("lift corpus: lint: {s} on line {d} of the lifted output\n", .{ f.what, f.line });
+        return error.LintFailed;
     }
-    try testing.expect(std.mem.indexOf(u8, text, "target triple") == null);
 
     // Each function has at least one exit, and every `ret void` (an exit or a tail call) is
     // preceded by the flag publication. A function may have several exits or tails (plan 04-04).
@@ -1155,4 +1153,208 @@ test "lift corpus: fault cases end by a signal on the lifted harness and on the 
         };
         std.debug.print("lift corpus: {s}: lifted ended by {t}, native ended by {t}\n", .{ c.name, h_sig, o_sig });
     }
+}
+
+/// Words that make some guest arithmetic yield poison in LLVM (Pitfall 1). The lifter emits none.
+const banned_words = [_][]const u8{ "nsw", "nuw", "exact", "inbounds", "nneg", "disjoint", "samesign" };
+
+/// A lint finding: the banned word (or "target line") and the 1-based line it is on.
+const LintFinding = struct { what: []const u8, line: usize };
+
+/// Scan `text` one line at a time. A comment line (first non-space character `;`) is not scanned.
+/// A banned word is a whole-word match in any other line. A line whose first non-space text is
+/// `target triple` or `target datalayout` is a finding too (Pitfall 5: zig cc sets the target).
+/// Returns the first finding, or null.
+fn lintFinding(text: []const u8) ?LintFinding {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var line_no: usize = 0;
+    while (it.next()) |raw| {
+        line_no += 1;
+        const line = std.mem.trimStart(u8, raw, " \t");
+        if (line.len == 0 or line[0] == ';') continue;
+        if (std.mem.startsWith(u8, line, "target triple") or std.mem.startsWith(u8, line, "target datalayout")) {
+            return .{ .what = "target line", .line = line_no };
+        }
+        for (banned_words) |bad| {
+            if (hasWord(line, bad)) return .{ .what = bad, .line = line_no };
+        }
+    }
+    return null;
+}
+
+test "lift corpus: lint flags a banned word or a target line in code, and not in a comment" {
+    const bad = "define void @f() {\n  %a = add nsw i32 1, 2\n  ret void\n}\n";
+    const f1 = lintFinding(bad) orelse return error.LintMissed;
+    try testing.expectEqualStrings("nsw", f1.what);
+    try testing.expectEqual(@as(usize, 2), f1.line);
+
+    const f2 = lintFinding("target triple = \"x86_64-unknown-linux\"\n") orelse return error.LintMissed;
+    try testing.expectEqualStrings("target line", f2.what);
+    const f3 = lintFinding("  target datalayout = \"e\"\n") orelse return error.LintMissed;
+    try testing.expectEqualStrings("target line", f3.what);
+
+    try testing.expect(lintFinding("; nsw, exact and inbounds are banned in output\n  ret void\n") == null);
+}
+
+/// The corpus module text: every case lifted into one module, seeded as the corpus runner seeds it.
+/// The caller frees the returned slice.
+fn corpusModule(gpa: std.mem.Allocator) ![]u8 {
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+    var vas: [cases.len]u32 = undefined;
+    for (&vas, 0..) |*v, i| v.* = caseVa(i);
+    var built = try inputs.fromLayout(gpa, image, layout, .{ .seeds = &vas });
+    defer built.deinit(gpa);
+    var analysis = try discover.discover(gpa, built.inputs);
+    defer analysis.deinit(gpa);
+    const switches = try lift.switchesFrom(gpa, analysis.sites);
+    defer gpa.free(switches);
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, switches, &lift_err.writer)) {
+        std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+    return gpa.dupe(u8, w.text());
+}
+
+/// `zig cc -c -O2` on `ll_name` in `dir`, writing `obj_name` there. Returns the object's bytes.
+fn compileModuleObject(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, ll_name: []const u8, obj_name: []const u8) ![]u8 {
+    const ll = try joinPath(gpa, dir_path, ll_name);
+    defer gpa.free(ll);
+    const obj = try joinPath(gpa, dir_path, obj_name);
+    defer gpa.free(obj);
+    const argv = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll, "-o", obj };
+    try runChecked(gpa, io, &argv);
+    return dir.readFileAlloc(io, obj_name, gpa, .unlimited);
+}
+
+test "lift corpus: two runs give byte-identical module text and object file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const text_a = try corpusModule(gpa);
+    defer gpa.free(text_a);
+    const text_b = try corpusModule(gpa);
+    defer gpa.free(text_b);
+    try testing.expectEqualSlices(u8, text_a, text_b);
+    if (lintFinding(text_a)) |f| {
+        std.debug.print("lift corpus: lint: {s} on line {d} of the corpus module\n", .{ f.what, f.line });
+        return error.LintFailed;
+    }
+
+    var tmp_a = testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    var tmp_b = testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+    const dir_a = try tmp_a.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_a);
+    const dir_b = try tmp_b.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_b);
+    try tmp_a.dir.writeFile(io, .{ .sub_path = "module.ll", .data = text_a });
+    try tmp_b.dir.writeFile(io, .{ .sub_path = "module.ll", .data = text_b });
+
+    const obj_a = try compileModuleObject(gpa, io, tmp_a.dir, dir_a, "module.ll", "module.o");
+    defer gpa.free(obj_a);
+    const obj_b = try compileModuleObject(gpa, io, tmp_b.dir, dir_b, "module.ll", "module.o");
+    defer gpa.free(obj_b);
+    try testing.expect(obj_a.len > 0);
+    try testing.expectEqualSlices(u8, obj_a, obj_b);
+    std.debug.print("lift corpus: module text {d} bytes and object {d} bytes identical across two runs\n", .{ text_a.len, obj_a.len });
+}
+
+/// The lines of `git status --short`, or null when git is not available or this is not a repository.
+fn gitStatusLines(gpa: std.mem.Allocator) !?[]u8 {
+    const res = std.process.run(gpa, testing.io, .{ .argv = &.{ "git", "status", "--short" } }) catch return null;
+    defer gpa.free(res.stderr);
+    if (!exitedOk(res.term)) {
+        gpa.free(res.stdout);
+        return null;
+    }
+    return res.stdout;
+}
+
+/// The first line of `after` that `before` does not contain, or null.
+fn addedLine(before: []const u8, after: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, after, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.indexOf(u8, before, line) == null) return line;
+    }
+    return null;
+}
+
+test "lift corpus: two CLI runs give byte-identical sub_*.ll and manifest, and add no repository file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const before = try gitStatusLines(gpa);
+    defer if (before) |b| gpa.free(b);
+    if (before == null) std.debug.print("lift corpus: git is not available; the repository check is skipped\n", .{});
+
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    const exe = try joinPath(gpa, root, "in/game.exe");
+    defer gpa.free(exe);
+
+    // Case 0 is the entry, so the analysis reports it without a seed. Default base 0x10000000.
+    var man: [2][]u8 = undefined;
+    var ll: [2][]u8 = undefined;
+    for (0..2) |run| {
+        const out_name = if (run == 0) "out1" else "out2";
+        const out_dir = try joinPath(gpa, root, out_name);
+        defer gpa.free(out_dir);
+        const args = [_][]const u8{ exe, "--function", "0x00401000", "--out", out_dir };
+        var out_buf = std.Io.Writer.Allocating.init(gpa);
+        defer out_buf.deinit();
+        var err_buf = std.Io.Writer.Allocating.init(gpa);
+        defer err_buf.deinit();
+        const code = lift.runWith(io, gpa, &out_buf.writer, &err_buf.writer, &args);
+        if (code != 0) {
+            std.debug.print("lift corpus: CLI run {d} exited {d}: {s}", .{ run, code, err_buf.written() });
+            return error.LiftRefused;
+        }
+        const sub = try std.fs.path.join(gpa, &.{ out_dir, "sub_10001000.ll" });
+        defer gpa.free(sub);
+        ll[run] = try std.Io.Dir.cwd().readFileAlloc(io, sub, gpa, .unlimited);
+        const mpath = try std.fs.path.join(gpa, &.{ out_dir, "manifest.txt" });
+        defer gpa.free(mpath);
+        man[run] = try std.Io.Dir.cwd().readFileAlloc(io, mpath, gpa, .unlimited);
+    }
+    defer for (0..2) |run| {
+        gpa.free(ll[run]);
+        gpa.free(man[run]);
+    };
+    try testing.expectEqualSlices(u8, ll[0], ll[1]);
+    try testing.expectEqualSlices(u8, man[0], man[1]);
+    if (lintFinding(ll[0])) |f| {
+        std.debug.print("lift corpus: lint: {s} on line {d} of sub_10001000.ll\n", .{ f.what, f.line });
+        return error.LintFailed;
+    }
+    if (lintFinding(man[0])) |f| {
+        std.debug.print("lift corpus: lint: {s} on line {d} of manifest.txt\n", .{ f.what, f.line });
+        return error.LintFailed;
+    }
+
+    const after = try gitStatusLines(gpa);
+    defer if (after) |a| gpa.free(a);
+    if (before != null and after != null) {
+        if (addedLine(before.?, after.?)) |line| {
+            std.debug.print("lift corpus: the test run added a repository entry: {s}\n", .{line});
+            return error.RepositoryChanged;
+        }
+    }
+    std.debug.print("lift corpus: CLI sub_10001000.ll ({d} bytes) and manifest.txt identical across two runs\n", .{ll[0].len});
 }
