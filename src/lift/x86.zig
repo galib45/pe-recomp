@@ -263,6 +263,39 @@ pub fn lowerInsn(
         try lowerSignExt(&ctx, mnem);
         return .next;
     }
+    if (std.mem.eql(u8, mnem, "pushfd")) {
+        try lowerPushfd(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "popfd")) {
+        try lowerPopfd(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "pushad")) {
+        try lowerPushad(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "popad")) {
+        try lowerPopad(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "lahf")) {
+        try lowerLahf(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "sahf")) {
+        try lowerSahf(&ctx);
+        return .next;
+    }
+    if (flagOpOf(mnem)) |op| {
+        try lowerFlagOp(&ctx, op);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "leave")) {
+        try lowerLeave(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "enter")) return ctx.refuseText("enter (refused: Phase 4 has no use site)");
     return ctx.refuseBare();
 }
 
@@ -774,6 +807,145 @@ fn lowerSignExt(ctx: *Ctx, mnem: []const u8) Error!void {
     }
 }
 
+/// A 32-bit push: esp moves down 4, then the value is stored at the new esp (as `lowerPush` does).
+fn pushValue(ctx: *Ctx, v: Val) Error!void {
+    const old = try loadGpr(ctx.w, esp_index);
+    const new = try alu.binop(ctx.w, "sub", 32, old, .{ .konst = 4 });
+    const slot = try guestPtr(ctx.w, new);
+    try ctx.w.line("  store i32 {f}, ptr %t{d}, align 1", .{ v, slot });
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+}
+
+/// A 32-bit pop: the value is read at the old esp, then esp moves up 4. Returns the value.
+fn popValue(ctx: *Ctx) Error!Val {
+    const old = try loadGpr(ctx.w, esp_index);
+    const from = try guestPtr(ctx.w, old);
+    const t = ctx.w.tmp();
+    try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, from });
+    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 });
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+    return .{ .tmp = t };
+}
+
+/// pushfd: the packed flags with DF at bit 10 and the fixed bits, pushed as one dword.
+fn lowerPushfd(ctx: *Ctx) Error!void {
+    if (ctx.opsize16) return ctx.refuse("16-bit pushf is not supported yet");
+    try pushValue(ctx, try flags.packWordDf(ctx.w));
+}
+
+/// popfd: the dword at esp sets the status flags and DF; the fixed bits and the rest are ignored.
+fn lowerPopfd(ctx: *Ctx) Error!void {
+    if (ctx.opsize16) return ctx.refuse("16-bit popf is not supported yet");
+    const v = try popValue(ctx);
+    try flags.unpackWord(ctx.w, v);
+}
+
+/// The address of a dword at `base + off`, as a guest pointer.
+fn slotAt(w: *ir.Writer, base: Val, off: i64) !u32 {
+    if (off == 0) return guestPtr(w, base);
+    return guestPtr(w, try alu.binop(w, "add", 32, base, .{ .konst = off }));
+}
+
+/// The offset of each register in a pushad frame, indexed by encoding (eax = 0 ... edi = 7): edi is
+/// lowest, eax highest (Intel SDM pushad order). The esp slot holds the value before the push.
+const pushad_offsets = [8]i64{ 28, 24, 20, 16, 12, 8, 4, 0 };
+
+/// pushad: eight dwords below esp, the original esp included, and esp moves down 32. Every
+/// register is read before esp moves.
+fn lowerPushad(ctx: *Ctx) Error!void {
+    if (ctx.opsize16) return ctx.refuse("16-bit pushad is not supported yet");
+    var vals: [8]Val = undefined;
+    for (0..8) |i| vals[i] = try loadGpr(ctx.w, @intCast(i));
+    const old = vals[esp_index];
+    const new = try alu.binop(ctx.w, "sub", 32, old, .{ .konst = 32 });
+    for (0..8) |i| {
+        const slot = try slotAt(ctx.w, new, pushad_offsets[i]);
+        try ctx.w.line("  store i32 {f}, ptr %t{d}, align 1", .{ vals[i], slot });
+    }
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+}
+
+/// popad: edi, esi, ebp, the skipped esp slot, then ebx, edx, ecx and eax, each read at the old esp
+/// plus its offset. esp ends 32 higher; the popped esp value is discarded.
+fn lowerPopad(ctx: *Ctx) Error!void {
+    if (ctx.opsize16) return ctx.refuse("16-bit popa is not supported yet");
+    const old = try loadGpr(ctx.w, esp_index);
+    for (0..8) |i| {
+        if (i == esp_index) continue;
+        const from = try slotAt(ctx.w, old, pushad_offsets[i]);
+        const t = ctx.w.tmp();
+        try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, from });
+        try writeReg(ctx.w, .{ .gpr = @intCast(i), .width = 32 }, .{ .tmp = t });
+    }
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{try alu.binop(ctx.w, "add", 32, old, .{ .konst = 32 })});
+}
+
+/// lahf: AH = SF ZF 0 AF 0 PF 1 CF, from bit 7 down to bit 0. Bit 1 is always one.
+fn lowerLahf(ctx: *Ctx) Error!void {
+    const Bit = struct { f: flags.Flag, shift: u8 };
+    const bits = [_]Bit{ .{ .f = .cf, .shift = 0 }, .{ .f = .pf, .shift = 2 }, .{ .f = .af, .shift = 4 }, .{ .f = .zf, .shift = 6 }, .{ .f = .sf, .shift = 7 } };
+    var acc: Val = .{ .konst = 2 };
+    for (bits) |b| {
+        const z = try alu.zextI1(ctx.w, try flags.load(ctx.w, b.f), 8);
+        const term = if (b.shift == 0) z else try alu.binop(ctx.w, "shl", 8, z, .{ .konst = b.shift });
+        acc = try alu.binop(ctx.w, "or", 8, acc, term);
+    }
+    try writeReg(ctx.w, .{ .gpr = 0, .width = 8, .high = true }, acc);
+}
+
+/// sahf: SF ZF AF PF and CF from AH bits 7, 6, 4, 2 and 0. OF and the rest are unchanged.
+fn lowerSahf(ctx: *Ctx) Error!void {
+    const ah = try readReg(ctx.w, .{ .gpr = 0, .width = 8, .high = true });
+    const Bit = struct { f: flags.Flag, bit: u3 };
+    const bits = [_]Bit{ .{ .f = .cf, .bit = 0 }, .{ .f = .pf, .bit = 2 }, .{ .f = .af, .bit = 4 }, .{ .f = .zf, .bit = 6 }, .{ .f = .sf, .bit = 7 } };
+    for (bits) |b| {
+        const masked = try alu.binop(ctx.w, "and", 8, ah, .{ .konst = @as(i64, 1) << b.bit });
+        const t = ctx.w.tmp();
+        try ctx.w.line("  %t{d} = icmp ne i8 {f}, 0", .{ t, masked });
+        try flags.store(ctx.w, b.f, .{ .tmp = t });
+    }
+}
+
+/// clc, stc, cmc, cld and std: each writes its one flag and nothing else.
+const FlagOp = enum { clc, stc, cmc, cld, std };
+
+fn flagOpOf(mnem: []const u8) ?FlagOp {
+    const names = [_]struct { n: []const u8, op: FlagOp }{
+        .{ .n = "clc", .op = .clc }, .{ .n = "stc", .op = .stc }, .{ .n = "cmc", .op = .cmc },
+        .{ .n = "cld", .op = .cld }, .{ .n = "std", .op = .std },
+    };
+    for (names) |e| {
+        if (std.mem.eql(u8, e.n, mnem)) return e.op;
+    }
+    return null;
+}
+
+fn lowerFlagOp(ctx: *Ctx, op: FlagOp) Error!void {
+    switch (op) {
+        .clc => try flags.store(ctx.w, .cf, .{ .konst = 0 }),
+        .stc => try flags.store(ctx.w, .cf, .{ .konst = 1 }),
+        .cmc => {
+            const c = try flags.load(ctx.w, .cf);
+            const t = ctx.w.tmp();
+            try ctx.w.line("  %t{d} = xor i1 {f}, true", .{ t, c });
+            try flags.store(ctx.w, .cf, .{ .tmp = t });
+        },
+        .cld => try flags.storeDf(ctx.w, .{ .konst = 0 }),
+        .std => try flags.storeDf(ctx.w, .{ .konst = 1 }),
+    }
+}
+
+/// leave: esp = ebp, then pop ebp. The old ebp is read first, and esp ends 4 above it.
+fn lowerLeave(ctx: *Ctx) Error!void {
+    const old = try loadGpr(ctx.w, 5);
+    const from = try guestPtr(ctx.w, old);
+    const t = ctx.w.tmp();
+    try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, from });
+    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 });
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+    try ctx.w.line("  store i32 %t{d}, ptr %r_ebp, align 4", .{t});
+}
+
 /// add, adc, sub, sbb, cmp, neg, inc, dec, and, or, xor, test, not: one or two operands. Reads
 /// the operands at the destination's width, lowers the operation, and writes the destination
 /// unless the operation is cmp or test.
@@ -802,6 +974,18 @@ test "x86: 8-bit divide is refused by name (Phase 4 deferred)" {
     try testing.expect(d.ok);
     try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer));
     try testing.expect(std.mem.indexOf(u8, err_buf.written(), "8- and 16-bit divide (Phase 4 deferred)") != null);
+}
+
+test "x86: enter is refused by name (Phase 4 has no use site)" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    var err_buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer err_buf.deinit();
+    const bytes = [_]u8{ 0xC8, 0x08, 0x00, 0x00 }; // enter 8, 0
+    const d = decode.decodeOne(&bytes, 0x00401000);
+    try testing.expect(d.ok);
+    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer));
+    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "enter (refused: Phase 4 has no use site)") != null);
 }
 
 test "x86 register names map to encoding index and width" {

@@ -189,8 +189,37 @@ const fault_cases = [_]Case{
 /// The fault cases take the slots after the extra slots (unresolved target, switch arms and table).
 const fault_slot0: usize = extra_slot0 + 3;
 
+/// Flag-register and stack-frame forms (plan 04-06 task 3). clc, stc and cmc define CF only. pushfd
+/// pushes the flags with the fixed bits, and `and eax, 0x8DF` keeps the modelled bits: 0x8DF is
+/// 0x8D5 plus bits 1 and 3, which the CPU holds at one and zero, so IF and DF are dropped. The DF
+/// case keeps DF (0xCDF). Every case whose name has push or pop is also checked for a balanced esp.
+pub const mask_cf: u32 = 0x001;
+
+const flag_cases = [_]Case{
+    .{ .name = "stc_ret", .bytes = &.{ 0xF9, 0xC3 }, .flag_mask = mask_cf },
+    .{ .name = "clc_ret", .bytes = &.{ 0xF8, 0xC3 }, .flag_mask = mask_cf },
+    .{ .name = "cmc_ret", .bytes = &.{ 0xF5, 0xC3 }, .flag_mask = mask_cf },
+    .{ .name = "sahf_only", .bytes = &.{ 0x9E, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "lahf_only", .bytes = &.{ 0x9F, 0xC3 }, .flag_mask = mask_arith },
+    // sahf reads AH, lahf writes it back; and eax, 0xFF00 keeps AH for the register compare.
+    .{ .name = "sahf_lahf", .bytes = &.{ 0x9E, 0x9F, 0x25, 0x00, 0xFF, 0x00, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "pushfd_pop_eax", .bytes = &.{ 0x9C, 0x58, 0x25, 0xDF, 0x08, 0x00, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    // push 0x8D7; popfd sets the flags from it; pushfd and pop eax read them back.
+    .{ .name = "popfd_pushfd", .bytes = &.{ 0x68, 0xD7, 0x08, 0x00, 0x00, 0x9D, 0x9C, 0x58, 0x25, 0xDF, 0x08, 0x00, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "std_cld", .bytes = &.{ 0xFD, 0xFC, 0xC3 }, .flag_mask = mask_arith },
+    // std, then pushfd sees DF set (bit 10 of the pushed word); cld restores DF before the return.
+    .{ .name = "std_pushfd_df", .bytes = &.{ 0xFD, 0x9C, 0x58, 0x25, 0xDF, 0x0C, 0x00, 0x00, 0xFC, 0xC3 }, .flag_mask = mask_arith },
+    // pushad, then the registers change, then popad restores them (the esp slot is skipped).
+    .{ .name = "pushad_popad", .bytes = &.{ 0x60, 0xB8, 0x11, 0x11, 0x11, 0x11, 0xBB, 0x22, 0x22, 0x22, 0x22, 0x61, 0xC3 }, .flag_mask = mask_arith },
+    // push ebp; mov ebp, esp; lea esp, [esp-8]; mov [ebp-4], eax; leave; ret. The frame is reserved
+    // with lea, not sub: sub sets the flags from the stack address, and the harness stack and the
+    // native stack are at different addresses, so their flags would differ for a reason that is not
+    // the lifter. lea moves esp the same way and leaves every flag as it came in.
+    .{ .name = "leave_frame", .bytes = &.{ 0x55, 0x89, 0xE5, 0x8D, 0x64, 0x24, 0xF8, 0x89, 0x45, 0xFC, 0xC9, 0xC3 }, .flag_mask = mask_arith },
+};
+
 /// The full table: the base cases, then the forms added by plan 04-06.
-pub const cases = base_cases ++ shift_cases ++ muldiv_cases;
+pub const cases = base_cases ++ shift_cases ++ muldiv_cases ++ flag_cases;
 
 /// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
 /// displacement; the two indirect calls reach it through eax and through a dword in `.data`.

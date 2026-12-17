@@ -37,7 +37,10 @@ pub const fixed_bits: i64 = 0x202;
 /// The FK_EFLAGS kind word (recomp_types.h). Phase 4 accepts only this kind.
 pub const kind_eflags: i64 = 8;
 
-/// The six allocas, all in the entry block so mem2reg can promote them.
+/// The six status allocas and DF, all in the entry block so mem2reg can promote them. DF is not
+/// part of FK_EFLAGS (recomp32 keeps it out of the packed word), so it is not unpacked on entry
+/// and not published at exits. It starts clear on every function entry, and a function that sets
+/// it (std) does not hand it back: DF is assumed clear across guest calls (plan 04-06 assumption).
 pub fn emitAllocas(w: *ir.Writer) !void {
     try w.line("  %cf = alloca i1, align 1", .{});
     try w.line("  %pf = alloca i1, align 1", .{});
@@ -45,6 +48,73 @@ pub fn emitAllocas(w: *ir.Writer) !void {
     try w.line("  %zf = alloca i1, align 1", .{});
     try w.line("  %sf = alloca i1, align 1", .{});
     try w.line("  %of = alloca i1, align 1", .{});
+    try w.line("  %df = alloca i1, align 1", .{});
+    try w.line("  store i1 false, ptr %df, align 1", .{});
+}
+
+/// DF's bit in the EFLAGS word (EFLAGS bit 10).
+pub const df_bit: u5 = 10;
+
+/// Load DF's current `i1` value.
+pub fn loadDf(w: *ir.Writer) !Val {
+    const t = w.tmp();
+    try w.line("  %t{d} = load i1, ptr %df, align 1", .{t});
+    return .{ .tmp = t };
+}
+
+/// Store an `i1` value into DF.
+pub fn storeDf(w: *ir.Writer, v: Val) !void {
+    try w.line("  store i1 {f}, ptr %df, align 1", .{v});
+}
+
+/// The packed EFLAGS word of the six status flags over the fixed bits (`emitPublish` packs the same
+/// word for an exit). Returns a temporary.
+pub fn packWord(w: *ir.Writer) !Val {
+    var acc: Val = .{ .konst = fixed_bits };
+    for (all_flags) |f| {
+        const bit = try load(w, f);
+        const z = w.tmp();
+        try w.line("  %t{d} = zext i1 {f} to i32", .{ z, bit });
+        var term: Val = .{ .tmp = z };
+        if (bitOf(f) != 0) {
+            const shifted = w.tmp();
+            try w.line("  %t{d} = shl i32 {f}, {d}", .{ shifted, term, bitOf(f) });
+            term = .{ .tmp = shifted };
+        }
+        const merged = w.tmp();
+        try w.line("  %t{d} = or i32 {f}, {f}", .{ merged, acc, term });
+        acc = .{ .tmp = merged };
+    }
+    return acc;
+}
+
+/// The packed word with DF at bit 10: what pushfd pushes.
+pub fn packWordDf(w: *ir.Writer) !Val {
+    const word = try packWord(w);
+    const z = w.tmp();
+    try w.line("  %t{d} = zext i1 {f} to i32", .{ z, try loadDf(w) });
+    const shifted = w.tmp();
+    try w.line("  %t{d} = shl i32 %t{d}, {d}", .{ shifted, z, df_bit });
+    const merged = w.tmp();
+    try w.line("  %t{d} = or i32 {f}, %t{d}", .{ merged, word, shifted });
+    return .{ .tmp = merged };
+}
+
+/// Set the six status flags and DF from an EFLAGS word (popfd). Bits the lifter does not model
+/// (the fixed bits, IF and the rest) are ignored.
+pub fn unpackWord(w: *ir.Writer, word: Val) !void {
+    for (all_flags) |f| {
+        const masked = w.tmp();
+        try w.line("  %t{d} = and i32 {f}, {d}", .{ masked, word, @as(u32, 1) << bitOf(f) });
+        const bit = w.tmp();
+        try w.line("  %t{d} = icmp ne i32 %t{d}, 0", .{ bit, masked });
+        try store(w, f, .{ .tmp = bit });
+    }
+    const masked = w.tmp();
+    try w.line("  %t{d} = and i32 {f}, {d}", .{ masked, word, @as(u32, 1) << df_bit });
+    const bit = w.tmp();
+    try w.line("  %t{d} = icmp ne i32 %t{d}, 0", .{ bit, masked });
+    try storeDf(w, .{ .tmp = bit });
 }
 
 /// Entry block tail. Unpacks the flag word into the six allocas from `@g_flag_a`, then checks
@@ -170,7 +240,7 @@ fn lastTmp(text: []const u8) ?u32 {
     return std.fmt.parseInt(u32, last[pct + 2 .. end], 10) catch null;
 }
 
-test "flags emitAllocas declares six i1 allocas in the entry block" {
+test "flags emitAllocas declares six status allocas and DF, all in the entry block" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
     try emitAllocas(&w);
@@ -180,12 +250,34 @@ test "flags emitAllocas declares six i1 allocas in the entry block" {
     while (it.next()) |l| {
         if (std.mem.indexOf(u8, l, "alloca i1") != null) count += 1;
     }
-    try testing.expectEqual(@as(usize, 6), count);
+    try testing.expectEqual(@as(usize, 7), count);
     for (all_flags) |f| {
         var buf: [16]u8 = undefined;
         const want = try std.fmt.bufPrint(&buf, "%{s} = alloca i1", .{name(f)});
         try testing.expect(std.mem.indexOf(u8, t, want) != null);
     }
+    // DF starts clear and is not one of the six packed flags.
+    try testing.expect(std.mem.indexOf(u8, t, "%df = alloca i1") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "store i1 false, ptr %df") != null);
+}
+
+test "flags packWordDf packs DF at bit 10 over the fixed 514, and unpackWord reads it back" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    _ = try packWordDf(&w);
+    const p = w.text();
+    try testing.expect(std.mem.indexOf(u8, p, "load i1, ptr %df") != null);
+    try testing.expect(std.mem.indexOf(u8, p, "or i32 514, ") != null);
+    try testing.expect(std.mem.indexOf(u8, p, "shl i32 %t") != null);
+    try testing.expect(std.mem.indexOf(u8, p, ", 10\n") != null);
+
+    var u = ir.Writer.init(testing.allocator);
+    defer u.deinit();
+    try unpackWord(&u, .{ .tmp = 99 });
+    const t = u.text();
+    try testing.expect(std.mem.indexOf(u8, t, "and i32 %t99, 1024\n") != null); // DF is bit 10
+    try testing.expect(std.mem.indexOf(u8, t, "store i1 %t") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "ptr %df") != null);
 }
 
 test "flags entry unpack reads @g_flag_a, stores each flag bit, and traps any kind other than 8" {
