@@ -2048,7 +2048,7 @@ fn readUnit(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir) ![]u8 {
     return tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
 }
 
-test "whole: a refused instruction is a trap at its own VA; the prefix before it is lowered and nothing after it is" {
+test "whole: a refused instruction makes its function a fallback: a declare, no body, and the reason in fallback.txt" {
     const gpa = testing.allocator;
     const io = testing.io;
     // B8 00 00 00 00 = mov eax, 0 at 0x00401000; F4 = hlt at 0x00401005 (refused); C3 = ret at 0x00401006.
@@ -2060,23 +2060,20 @@ test "whole: a refused instruction is a trap at its own VA; the prefix before it
     const unit = try readUnit(gpa, io, &tmp);
     defer gpa.free(unit);
 
-    // The mov is lowered. The hlt is the trap: its VA is in the call, and its reason is the refuse.zig text.
-    try testing.expect(std.mem.indexOf(u8, unit, "  ; 0x00401000 mov\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "c\"trap instruction (Phase 6)\\00\"\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "declare void @pe_recomp_trap(i32, ptr) noreturn\n") != null);
-    // 0x00401005 is 4198405. The call never returns, so unreachable follows, then the function ends.
-    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198405, ptr @.trap.00401000.0)\n  unreachable\n}\n") != null);
-    // The hlt is not lowered, and the ret after it is not emitted.
-    try testing.expect(std.mem.indexOf(u8, unit, "0x00401005") == null);
-    try testing.expect(std.mem.indexOf(u8, unit, "ret void") == null);
-    // The entry kind guard traps through pe_recomp_trap in whole mode, with its own reason constant.
-    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 %t") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "ptr @.trap.00401000.kind)\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "c\"entry flag kind\\00\"\n") != null);
+    // The function is not lifted (plan 06-08b, D-18): its mov is not in the unit, and the unit has the declare.
+    try testing.expect(std.mem.indexOf(u8, unit, "  ; 0x00401000 mov\n") == null);
+    try testing.expect(std.mem.indexOf(u8, unit, "define void @sub_00401000()") == null);
+    try testing.expect(std.mem.indexOf(u8, unit, "declare void @sub_00401000()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "call void @pe_recomp_trap(i32 4198405") == null);
+    const fallback = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fallback);
+    try testing.expectEqualStrings("0x00401000 trap instruction (Phase 6)\n", fallback);
+    // The entry kind guard is part of a lifted function, so a fallback has none and the unit has no guard.
+    try testing.expect(std.mem.indexOf(u8, unit, "c\"entry flag kind\\00\"\n") == null);
     try testing.expect(std.mem.indexOf(u8, unit, "call void @llvm.trap()") == null);
 }
 
-test "whole: each refusal row becomes a trap whose constant carries the row's reason" {
+test "whole: each refusal row makes its function a fallback whose reason is the row's" {
     const gpa = testing.allocator;
     const io = testing.io;
     // Each row is one refused form placed after `mov eax, 0` (5 bytes), so the refused instruction is at
@@ -2135,15 +2132,19 @@ test "whole: each refusal row becomes a trap whose constant carries the row's re
         const unit = try readUnit(gpa, io, &tmp);
         defer gpa.free(unit);
 
-        var want_buf: [128]u8 = undefined;
-        const want = try std.fmt.bufPrint(&want_buf, "c\"{s}\\00\"\n", .{row.reason});
-        if (std.mem.indexOf(u8, unit, want) == null) {
-            std.debug.print("whole refusal row {x}: no trap constant {s}", .{ row.bytes, want });
-            return error.TestExpectedTrap;
+        // A refused instruction makes its function a fallback (plan 06-08b, D-18): the unit has the declare,
+        // and fallback.txt has the row's reason for 0x00401000.
+        if (std.mem.indexOf(u8, unit, "declare void @sub_00401000()\n") == null) {
+            std.debug.print("whole refusal row {x}: no fallback declare\n", .{row.bytes});
+            return error.TestExpectedFallback;
         }
-        if (std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198405, ptr @.trap.00401000.0)\n") == null) {
-            std.debug.print("whole refusal row {x}: no trap call at 0x00401005\n", .{row.bytes});
-            return error.TestExpectedTrap;
+        const fb = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+        defer gpa.free(fb);
+        var want_buf: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "0x00401000 {s}\n", .{row.reason});
+        if (!std.mem.eql(u8, fb, want)) {
+            std.debug.print("whole refusal row {x}: fallback.txt is {s}, want {s}", .{ row.bytes, fb, want });
+            return error.TestExpectedFallback;
         }
     }
 }
@@ -2207,10 +2208,11 @@ test "lift: ss: memory operand still refuses with reason_ss" {
     try testing.expectError(error.LiftRefused, liftTextFunction(gpa, image));
 }
 
-test "whole: an x87 instruction traps at its own VA, and the instructions before it are lowered" {
+test "whole: an x87 instruction makes its function a fallback with the x87 reason" {
     const gpa = testing.allocator;
     const io = testing.io;
     // B8 00 00 00 00 = mov eax, 0 at 0x00401000; D9 C0 = fld st0 at 0x00401005 (x87, refused); C3 = ret.
+    // The function has a trap, so it is not lifted (plan 06-08b, D-18): the unit has only the declare.
     const image = try buildTextImage(gpa, &.{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xD9, 0xC0, 0xC3 });
     defer gpa.free(image);
     var tmp = testing.tmpDir(.{});
@@ -2218,18 +2220,20 @@ test "whole: an x87 instruction traps at its own VA, and the instructions before
     try runWholeLift(gpa, io, &tmp, image);
     const unit = try readUnit(gpa, io, &tmp);
     defer gpa.free(unit);
-    try testing.expect(std.mem.indexOf(u8, unit, "  ; 0x00401000 mov\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "c\"x87 (Phase 5)\\00\"\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198405, ptr @.trap.00401000.0)\n  unreachable\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "  ; 0x00401000 mov\n") == null);
+    try testing.expect(std.mem.indexOf(u8, unit, "declare void @sub_00401000()\n") != null);
     try testing.expect(std.mem.indexOf(u8, unit, "0x00401005 fld") == null);
+    const fallback = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fallback);
+    try testing.expectEqualStrings("0x00401000 x87 (Phase 5)\n", fallback);
 }
 
-test "whole: a CFG refusal becomes a trap at the instruction it names, and the module still builds" {
+test "whole: a CFG refusal makes its function a fallback with the refusal's reason, and the module still builds" {
     const gpa = testing.allocator;
     const whole_mod = @import("whole.zig");
     // E8 00 00 00 00 at 0x00401000 calls 0x00401005. With only the entry as a start, the CFG refuses the
-    // call (CallTarget) at its own VA, so the call is the trap. analysis would have added 0x00401005 as a
-    // start from the call clue; the start list here is given directly, so the CFG refusal happens.
+    // call (CallTarget) at its own VA. That trap makes the function a fallback (plan 06-08b, D-18): its unit
+    // holds a declare, its body is dropped, and its trap is not in refusals.
     const image = try buildTextImage(gpa, &.{ 0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3 });
     defer gpa.free(image);
     var diag: pe32.Diag = .{};
@@ -2241,21 +2245,24 @@ test "whole: a CFG refusal becomes a trap at the instruction it names, and the m
     defer w.deinit();
     var traps: std.ArrayList(whole_mod.Trap) = .empty;
     defer traps.deinit(gpa);
+    var fallbacks: std.ArrayList(whole_mod.Fallback) = .empty;
+    defer fallbacks.deinit(gpa);
     var errw = std.Io.Writer.Allocating.init(gpa);
     defer errw.deinit();
     const vas = [_]u32{0x00401000};
     const starts = [_]u32{0x00401000};
-    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &starts, &.{}, 0, &.{}, false, &traps, &errw.writer));
-    try testing.expectEqual(@as(usize, 1), traps.items.len);
-    try testing.expectEqual(@as(u32, 0x00401000), traps.items[0].va);
-    try testing.expectEqual(@as(u32, 0), traps.items[0].unit);
-    try testing.expectEqualStrings("direct call to a non-function-start", traps.items[0].reason);
-    try testing.expect(std.mem.indexOf(u8, w.text(), "c\"direct call to a non-function-start\\00\"\n") != null);
-    try testing.expect(std.mem.indexOf(u8, w.text(), "  call void @pe_recomp_trap(i32 4198400, ptr @.trap.00401000.0)\n  unreachable\n}\n") != null);
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &starts, &.{}, 0, &.{}, false, &.{}, &traps, &fallbacks, &errw.writer));
+    try testing.expectEqual(@as(usize, 0), traps.items.len);
+    try testing.expectEqual(@as(usize, 1), fallbacks.items.len);
+    try testing.expectEqual(@as(u32, 0x00401000), fallbacks.items[0].va);
+    try testing.expectEqualStrings("direct call to a non-function-start", fallbacks.items[0].reason);
+    try testing.expect(std.mem.indexOf(u8, w.text(), "declare void @sub_00401000()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w.text(), "define ") == null);
+    try testing.expect(std.mem.indexOf(u8, w.text(), "call void @pe_recomp_trap") == null);
     try testing.expectEqualStrings("", errw.written());
 }
 
-test "whole: refusals.txt lists each trap with VA, unit and reason, and the manifest counts them" {
+test "whole: functions with traps are fallbacks: fallback.txt lists each with its first reason, and the manifest counts them" {
     const gpa = testing.allocator;
     const io = testing.io;
     // Two refused instructions in two functions. The entry calls 0x00401010 and 0x00401020.
@@ -2272,33 +2279,154 @@ test "whole: refusals.txt lists each trap with VA, unit and reason, and the mani
     defer tmp.cleanup();
     try runWholeLift(gpa, io, &tmp, image);
 
-    // The 0x00401025 is the `in`, at the byte after the mov.
+    // Both trapped functions are fallbacks (plan 06-08b, D-18). The 0x00401025 `in` is the trap in 0x00401020.
+    // refusals.txt covers lifted functions only, so it is empty.
     const refusals = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
     defer gpa.free(refusals);
+    try testing.expectEqualStrings("", refusals);
+    const fallback = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fallback);
     try testing.expectEqualStrings(
-        "0x00401010 unit_0000.ll trap instruction (Phase 6)\n0x00401025 unit_0000.ll port I/O\n",
-        refusals,
+        "0x00401010 trap instruction (Phase 6)\n0x00401020 port I/O\n",
+        fallback,
     );
     const manifest_text = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
     defer gpa.free(manifest_text);
-    try testing.expect(std.mem.indexOf(u8, manifest_text, "units=1\ntraps=2\ndispatch=recomp_dispatch.c\n") != null);
+    try testing.expect(std.mem.indexOf(u8, manifest_text, "units=1\ntraps=0\nfallback=2\ndispatch=recomp_dispatch.c\n") != null);
     const unit = try readUnit(gpa, io, &tmp);
     defer gpa.free(unit);
-    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198416, ptr @.trap.00401010.0)\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198437, ptr @.trap.00401020.0)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "declare void @sub_00401010()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "declare void @sub_00401020()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "define void @sub_00401010()") == null);
+    try testing.expect(std.mem.indexOf(u8, unit, "call void @pe_recomp_trap(i32 4198416") == null);
 }
 
-test "whole: a trapped instruction stops the host with status 4 and logs its VA and reason" {
+/// The text of one `define` block: from `header` to the closing `}` line, inclusive. Null when absent.
+fn defineBlock(unit: []const u8, header: []const u8) ?[]const u8 {
+    const start = std.mem.indexOf(u8, unit, header) orelse return null;
+    const rel_end = std.mem.indexOf(u8, unit[start..], "\n}\n") orelse return null;
+    return unit[start .. start + rel_end + 3];
+}
+
+test "whole: a fallback beside a clean function leaves the clean define byte-identical; the fallback is in the dispatch and fallback.txt (plan 06-08b)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Run A: the entry calls 0x00401010 (add eax, 17; ret). Run B adds 0x00401020 (fld st0; ret, x87) to the
+    // entry's calls. The entry is not compared: only the clean function's define block is.
+    var code_a: [0x20]u8 = @splat(0xCC);
+    code_a[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
+    code_a[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
+    var code_b: [0x30]u8 = @splat(0xCC);
+    code_b[0..11].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xE8, 0x16, 0x00, 0x00, 0x00, 0xC3 };
+    code_b[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
+    code_b[0x20..0x23].* = .{ 0xD9, 0xC0, 0xC3 };
+    const image_a = try buildTextImage(gpa, &code_a);
+    defer gpa.free(image_a);
+    const image_b = try buildTextImage(gpa, &code_b);
+    defer gpa.free(image_b);
+    var tmp_a = testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    var tmp_b = testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+    try runWholeLift(gpa, io, &tmp_a, image_a);
+    try runWholeLift(gpa, io, &tmp_b, image_b);
+
+    const unit_a = try readUnit(gpa, io, &tmp_a);
+    defer gpa.free(unit_a);
+    const unit_b = try readUnit(gpa, io, &tmp_b);
+    defer gpa.free(unit_b);
+    const header = "define void @sub_00401010() {\n";
+    const clean_a = defineBlock(unit_a, header) orelse return error.TestExpectedDefine;
+    const clean_b = defineBlock(unit_b, header) orelse return error.TestExpectedDefine;
+    try testing.expectEqualStrings(clean_a, clean_b);
+
+    // The x87 function is a declare in its unit, still in the dispatch table, and listed in fallback.txt.
+    try testing.expect(std.mem.indexOf(u8, unit_b, "declare void @sub_00401020()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit_b, "define void @sub_00401020()") == null);
+    const disp = try tmp_b.dir.readFileAlloc(io, "out/recomp_dispatch.c", gpa, .unlimited);
+    defer gpa.free(disp);
+    try testing.expect(std.mem.indexOf(u8, disp, "{ 0x00401020u, sub_00401020 },\n") != null);
+    const fb_b = try tmp_b.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fb_b);
+    try testing.expectEqualStrings("0x00401020 x87 (Phase 5)\n", fb_b);
+    const man_b = try tmp_b.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man_b);
+    try testing.expect(std.mem.indexOf(u8, man_b, "traps=0\nfallback=1\n") != null);
+
+    // Run A has no fallback: an empty fallback.txt and fallback=0.
+    const fb_a = try tmp_a.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fb_a);
+    try testing.expectEqualStrings("", fb_a);
+    const man_a = try tmp_a.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man_a);
+    try testing.expect(std.mem.indexOf(u8, man_a, "traps=0\nfallback=0\n") != null);
+}
+
+test "whole: [fallback] functions forces a clean function into fallback with the config reason" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var code: [0x20]u8 = @splat(0xCC);
+    code[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
+    code[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
+    const image = try buildTextImage(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, "[fallback]\nfunctions = [0x00401010]\n", "out"));
+
+    const unit = try readUnit(gpa, io, &tmp);
+    defer gpa.free(unit);
+    try testing.expect(std.mem.indexOf(u8, unit, "declare void @sub_00401010()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "define void @sub_00401010()") == null);
+    const fb = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fb);
+    try testing.expectEqualStrings("0x00401010 config [fallback] functions\n", fb);
+    const man = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man);
+    try testing.expect(std.mem.indexOf(u8, man, "traps=0\nfallback=1\n") != null);
+}
+
+test "whole: a [fallback] VA that is not a function start fails with the key named" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var code: [0x20]u8 = @splat(0xCC);
+    code[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
+    code[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
+    const image = try buildTextImage(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = "[fallback]\nfunctions = [0x00401030]\n" });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg_path);
+    const out_path = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_path);
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var err_w = std.Io.Writer.Allocating.init(gpa);
+    defer err_w.deinit();
+    const args = [_][]const u8{ exe, "--all", "--base", "0x00400000", "--config", cfg_path, "--out", out_path };
+    try testing.expectEqual(@as(u8, 1), lift.runWith(io, gpa, &out_w.writer, &err_w.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, err_w.written(), "fallback.functions: 0x00401030 is not a function start found by analyze") != null);
+}
+
+test "whole: a fallback entry is a declare the game defines: the host calls the game's body through the dispatch table" {
     const gpa = testing.allocator;
     const io = testing.io;
     // The link needs recomp_types.h (dispatch.c includes it), so the test needs the pinned header tree.
     const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
-        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the trap run did not run\n", .{});
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the fallback link run did not run\n", .{});
         return error.SkipZigTest;
     };
     const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
     defer gpa.free(inc);
-    // B8 00 00 00 00 = mov eax, 0; F4 = hlt at 0x00401005 (refused); C3 = ret.
+    // B8 00 00 00 00 = mov eax, 0; F4 = hlt at 0x00401005 (refused); C3 = ret. The hlt makes 0x00401000 a
+    // fallback (plan 06-08b, D-18): the unit has only a declare, so the game's body below is what runs.
     const image = try buildTextImage(gpa, &.{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xF4, 0xC3 });
     defer gpa.free(image);
     var tmp = testing.tmpDir(.{});
@@ -2319,24 +2447,36 @@ test "whole: a trapped instruction stops the host with status 4 and logs its VA 
     defer gpa.free(disp_o);
     const host_bin = try joinPath(gpa, dir_path, "whole_host");
     defer gpa.free(host_bin);
+    // The game's body for the fallback entry, written as the game would supply it: eax = 0x1234, then the
+    // recomp32 ret (it pops the return address that the host pushed, so esp ends where it started).
+    const body_c = try joinPath(gpa, dir_path, "game_body.c");
+    defer gpa.free(body_c);
+    const body_o = try joinPath(gpa, dir_path, "game_body.o");
+    defer gpa.free(body_o);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "game_body.c",
+        .data = "#include <stdint.h>\nextern uint32_t g_eax, g_esp;\nvoid sub_00401000(void) { g_eax = 0x1234u; g_esp += 4; }\n",
+    });
     const cc_unit = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", unit_ll, "-o", unit_o };
     try runChecked(gpa, io, &cc_unit);
     const cc_disp = [_][]const u8{ "zig", "cc", "-c", "-std=c11", inc, disp_c, "-o", disp_o };
     try runChecked(gpa, io, &cc_disp);
+    const cc_body = [_][]const u8{ "zig", "cc", "-c", "-std=c11", body_c, "-o", body_o };
+    try runChecked(gpa, io, &cc_body);
     const cc_host = [_][]const u8{
-        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", disp_o, unit_o, "-o", host_bin,
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", disp_o, unit_o, body_o, "-o", host_bin,
     };
     try runChecked(gpa, io, &cc_host);
 
     const image_path = try joinPath(gpa, dir_path, "image.exe");
     defer gpa.free(image_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
-    // One vector: the entry with its arguments. The first instruction runs, then the hlt traps.
-    const ran = try runTool(gpa, io, tmp.dir, host_bin, image_path, "00401000 ffffffff 0 0 0 0 0 0 0 0\n", "trap");
+    // One vector: the entry with its arguments. The dispatch table names the game's body, which sets eax.
+    const ran = try runTool(gpa, io, tmp.dir, host_bin, image_path, "00401000 ffffffff 0 0 0 0 0 0 0 0\n", "fallback");
     defer ran.deinit(gpa);
-    try testing.expect(!ran.exited_ok);
+    try testing.expect(ran.exited_ok);
     try testing.expect(ran.signal == null);
-    try testing.expectEqualStrings("trap 0x00401005 trap instruction (Phase 6)\n", ran.out);
+    try testing.expectEqualStrings("4660 0 0 0 0 0 0 0 0\n", ran.out);
 }
 
 test "whole: fixture output links and agrees with the native oracle" {
@@ -2538,7 +2678,7 @@ fn runAllConfigured(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, im
     return rc;
 }
 
-test "whole: four starts, one whose first jump leaves the code: four functions, and that one traps at its entry" {
+test "whole: four starts, one whose first jump leaves the code: four functions, and that one is a fallback" {
     const gpa = testing.allocator;
     const io = testing.io;
     // 0x401000 ret; 0x401010 jmp rel32 to 0x00600000, outside the code (a CFG refusal at the jump, which is
@@ -2562,12 +2702,17 @@ test "whole: four starts, one whose first jump leaves the code: four functions, 
 
     const unit = try tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
     defer gpa.free(unit);
-    try testing.expect(std.mem.indexOf(u8, unit, "define void @sub_00401010() {\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198416, ptr @.trap.00401010.0)\n  unreachable\n}\n") != null);
+    // The jump's trap makes 0x00401010 a fallback (plan 06-08b, D-18): a declare, no body, and no trap call.
+    try testing.expect(std.mem.indexOf(u8, unit, "declare void @sub_00401010()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "define void @sub_00401010() {\n") == null);
+    try testing.expect(std.mem.indexOf(u8, unit, "call void @pe_recomp_trap(i32 4198416") == null);
 
     const refusals = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
     defer gpa.free(refusals);
-    try testing.expectEqualStrings("0x00401010 unit_0000.ll jump target outside the code section\n", refusals);
+    try testing.expectEqualStrings("", refusals);
+    const fallback = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fallback);
+    try testing.expectEqualStrings("0x00401010 jump target outside the code section\n", fallback);
 
     // The same input and config: analyze reports the same four starts (criterion 1's count and VAs).
     const analyze_mod = @import("../analyze.zig");
@@ -2670,7 +2815,9 @@ test "whole: a start outside the file-backed code is a trap-stub at its entry; t
     defer errw.deinit();
     // 0x00900000 is outside the image: its code cannot be read, so it is a stub, not a module failure.
     const vas = [_]u32{ 0x00401000, 0x00900000 };
-    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &vas, &.{}, 0, &.{}, false, &traps, &errw.writer));
+    var fallbacks: std.ArrayList(whole_mod.Fallback) = .empty;
+    defer fallbacks.deinit(gpa);
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &vas, &.{}, 0, &.{}, false, &.{}, &traps, &fallbacks, &errw.writer));
     try testing.expectEqual(@as(usize, 1), traps.items.len);
     try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].va);
     try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].function_va);

@@ -22,6 +22,14 @@ pub const Trap = struct {
     unit: u32,
 };
 
+/// One fallback function (plan 06-08b, D-18): a function whose body is not lifted. Its unit holds only
+/// `declare void @sub_<VA8>()`, so the game supplies the body. `reason` is the first trap's reason in VA
+/// order, or `config [fallback] functions` when the config named it.
+pub const Fallback = struct {
+    va: u32,
+    reason: []const u8,
+};
+
 /// What `lift --all` writes. `vas` are the function starts, sorted ascending and unique (see
 /// `sortedUnique`). The dispatch table and the funcs header are both written from this one list, so
 /// they cannot disagree (threat T-06-01).
@@ -42,7 +50,24 @@ pub const Program = struct {
     /// `[wrap] functions` starts, sorted, in the emitted coordinates (plan 06-05). Each is called as
     /// `__wrap_sub_<VA8>` from the units that do not define it, and the dispatch table names it the same way.
     wrapped: []const u32 = &.{},
+    /// The fallback functions (plan 06-08b). Their VAs stay in `vas` (so the dispatch table and the funcs
+    /// header still name them), and their traps are not in `traps`. Written to `fallback.txt`.
+    fallbacks: []const Fallback = &.{},
 };
+
+/// `fallback.txt` (plan 06-08b): one line per fallback function, `0x<VA8> <reason>`, sorted by VA. An empty
+/// list writes no line. The VA is the function's entry, as the dispatch table names it.
+pub fn writeFallback(gpa: std.mem.Allocator, w: *std.Io.Writer, fallbacks: []const Fallback) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    const sorted = try gpa.dupe(Fallback, fallbacks);
+    defer gpa.free(sorted);
+    std.mem.sort(Fallback, sorted, {}, lessFallback);
+    var va_buf: [8]u8 = undefined;
+    for (sorted) |f| try w.print("0x{s} {s}\n", .{ ir.va8(&va_buf, f.va), f.reason });
+}
+
+fn lessFallback(_: void, a: Fallback, b: Fallback) bool {
+    return a.va < b.va;
+}
 
 /// The first wrapped VA that is not a function start of `vas`, or null when every one is (plan 06-05).
 /// Both lists are in the emitted coordinates.
@@ -135,10 +160,12 @@ pub fn writeManifest(w: *std.Io.Writer, p: Program) std.Io.Writer.Error!void {
     var n_funcs: [16]u8 = undefined;
     var n_units: [16]u8 = undefined;
     var n_traps: [16]u8 = undefined;
+    var n_fallback: [16]u8 = undefined;
     const highlow = std.fmt.bufPrint(&n_highlow, "{d}", .{p.rebased.highlow_applied}) catch unreachable;
     const funcs = std.fmt.bufPrint(&n_funcs, "{d}", .{p.vas.len}) catch unreachable;
     const units = std.fmt.bufPrint(&n_units, "{d}", .{p.units.len}) catch unreachable;
     const traps = std.fmt.bufPrint(&n_traps, "{d}", .{p.traps.len}) catch unreachable;
+    const fallback = std.fmt.bufPrint(&n_fallback, "{d}", .{p.fallbacks.len}) catch unreachable;
 
     const fields = [_]manifest.Field{
         .{ .key = "manifest_version", .value = "1" },
@@ -155,6 +182,7 @@ pub fn writeManifest(w: *std.Io.Writer, p: Program) std.Io.Writer.Error!void {
         .{ .key = "functions", .value = funcs },
         .{ .key = "units", .value = units },
         .{ .key = "traps", .value = traps },
+        .{ .key = "fallback", .value = fallback },
         .{ .key = "dispatch", .value = "recomp_dispatch.c" },
         .{ .key = "funcs", .value = "recomp_funcs.h" },
         .{ .key = "image_written", .value = if (p.rebased.delta != 0) "1" else "0" },
@@ -204,6 +232,15 @@ pub fn writeProgram(
     };
     if (!writeAtomic(io, out_dir, "refusals.txt", refusals.written(), err)) return false;
     out.print("lift: wrote {s}/refusals.txt ({d} traps)\n", .{ dir_name, p.traps.len }) catch {};
+
+    var fb_txt: std.Io.Writer.Allocating = .init(gpa);
+    defer fb_txt.deinit();
+    writeFallback(gpa, &fb_txt.writer, p.fallbacks) catch {
+        err.print("lift: cannot build fallback.txt\n", .{}) catch {};
+        return false;
+    };
+    if (!writeAtomic(io, out_dir, "fallback.txt", fb_txt.written(), err)) return false;
+    out.print("lift: wrote {s}/fallback.txt ({d} functions)\n", .{ dir_name, p.fallbacks.len }) catch {};
 
     var disp: std.Io.Writer.Allocating = .init(gpa);
     defer disp.deinit();
@@ -300,6 +337,22 @@ test "funcs header: extern names follow the function declarations, in config ord
             "\nextern const uint32_t recomp_entry_va;\n",
         out.written(),
     );
+}
+
+test "fallback.txt: one line per fallback, sorted by VA; an empty list writes nothing" {
+    const gpa = testing.allocator;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try writeFallback(gpa, &out.writer, &.{
+        .{ .va = 0x00402000, .reason = "port I/O" },
+        .{ .va = 0x00401000, .reason = "x87 (Phase 5)" },
+    });
+    try testing.expectEqualStrings("0x00401000 x87 (Phase 5)\n0x00402000 port I/O\n", out.written());
+
+    var empty = std.Io.Writer.Allocating.init(gpa);
+    defer empty.deinit();
+    try writeFallback(gpa, &empty.writer, &.{});
+    try testing.expectEqualStrings("", empty.written());
 }
 
 test "firstUnknownWrap: null when every wrapped VA is a start, else the first one that is not" {

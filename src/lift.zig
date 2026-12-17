@@ -176,7 +176,7 @@ pub fn runWith(
     defer analysis.deinit(gpa);
     if (opts.all) {
         const extern_names: []const []const u8 = if (cfg_holder) |*c| c.extern_functions else &.{};
-        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names, shifted.wrap);
+        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names, shifted.wrap, shifted.fallback);
     }
     var starts: std.ArrayList(u32) = .empty;
     defer starts.deinit(gpa);
@@ -258,6 +258,7 @@ fn liftAll(
     analysis: *const discover.Analysis,
     extern_names: []const []const u8,
     wrapped: []const u32,
+    forced_fallback: []const u32,
 ) u8 {
     const raw = gpa.alloc(u32, analysis.functions.len) catch {
         err.print("lift: out of memory\n", .{}) catch {};
@@ -282,6 +283,13 @@ fn liftAll(
         }) catch {};
         return 1;
     }
+    // The same check for `[fallback] functions` (plan 06-08b): a fallback VA must be a function start.
+    if (whole.firstUnknownWrap(vas, forced_fallback)) |bad| {
+        err.print("lift: config: {s}: fallback.functions: 0x{x:0>8} is not a function start found by analyze\n", .{
+            opts.config_path orelse "(no config)", bad -% rebased.delta,
+        }) catch {};
+        return 1;
+    }
 
     const switches = switchesFrom(gpa, analysis.sites) catch {
         err.print("lift: out of memory\n", .{}) catch {};
@@ -290,6 +298,8 @@ fn liftAll(
     defer gpa.free(switches);
     var traps: std.ArrayList(whole.Trap) = .empty;
     defer traps.deinit(gpa);
+    var fallbacks: std.ArrayList(whole.Fallback) = .empty;
+    defer fallbacks.deinit(gpa);
 
     // Units of `functions_per_unit` starts in ascending VA order. Every unit sees the full start list, so
     // a call into another unit is a declared external, not a missing function.
@@ -308,7 +318,7 @@ fn liftAll(
         const hi = @min(lo + whole.functions_per_unit, vas.len);
         var w = ir.Writer.init(gpa);
         defer w.deinit();
-        if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), wrapped, opts.trace_enter, &traps, err)) return 1;
+        if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), wrapped, opts.trace_enter, forced_fallback, &traps, &fallbacks, err)) return 1;
         unit_texts[made] = gpa.dupe(u8, w.text()) catch {
             err.print("lift: out of memory\n", .{}) catch {};
             return 1;
@@ -325,6 +335,7 @@ fn liftAll(
         .traps = traps.items,
         .extern_names = extern_names,
         .wrapped = wrapped,
+        .fallbacks = fallbacks.items,
     };
 
     std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
@@ -488,6 +499,10 @@ const Mode = struct {
     wrapped: []const u32 = &.{},
     /// `--trace-enter` (plan 06-06): one `recomp_trace_enter` call per function entry, declared once per unit.
     trace_enter: bool = false,
+    /// `[fallback] functions` (plan 06-08b, D-18), sorted, in the emitted coordinates. Whole-program only.
+    forced_fallback: []const u32 = &.{},
+    /// The fallback functions of this unit (plan 06-08b). Whole-program only; null in function mode.
+    fallbacks: ?*std.ArrayList(whole.Fallback) = null,
 };
 
 /// The resolved table-form jumps of an analysis, as the CFG wants them (plan 05). Unresolved sites
@@ -538,10 +553,20 @@ pub fn emitModuleWhole(
     unit: u32,
     wrapped: []const u32,
     trace_enter: bool,
+    forced_fallback: []const u32,
     traps: *std.ArrayList(whole.Trap),
+    fallbacks: *std.ArrayList(whole.Fallback),
     err: *std.Io.Writer,
 ) bool {
-    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{ .whole_program = true, .unit = unit, .traps = traps, .wrapped = wrapped, .trace_enter = trace_enter }, err);
+    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{
+        .whole_program = true,
+        .unit = unit,
+        .traps = traps,
+        .wrapped = wrapped,
+        .trace_enter = trace_enter,
+        .forced_fallback = forced_fallback,
+        .fallbacks = fallbacks,
+    }, err);
 }
 
 fn emitModuleMode(
@@ -614,6 +639,11 @@ fn emitOne(
     tails: *std.ArrayList(u32),
     err: *std.Io.Writer,
 ) EmitError!void {
+    // A function the config puts in `[fallback] functions` is a declare with no body (plan 06-08b, D-18).
+    // The decision needs no build, so it comes first.
+    if (mode.whole_program and std.mem.indexOfScalar(u32, mode.forced_fallback, va) != null) {
+        return emitFallback(gpa, w, va, reason_config_fallback, mode);
+    }
     var trapped: std.ArrayList(emit.Trap) = .empty;
     defer trapped.deinit(gpa);
     // The messages of a round that is thrown away go here (whole-program mode only).
@@ -666,6 +696,12 @@ fn emitOne(
             return e;
         };
 
+        // A function with any trap is a fallback (plan 06-08b, D-18): its body is replaced by a declare, so
+        // its text, its tail targets and its traps are dropped. The reason is the first trap in VA order.
+        if (mode.whole_program and trapped.items.len > 0) {
+            return emitFallback(gpa, w, va, firstTrapReason(trapped.items), mode);
+        }
+
         try w.append(round.text());
         try tails.appendSlice(gpa, round_tails.items);
         if (mode.traps) |list| {
@@ -684,6 +720,26 @@ fn emitOne(
 /// Reasons of a trap-stub (plan 06-04). The TooLarge reason comes from the CFG diagnostic.
 const stub_outside_code = "outside executable file-backed code";
 const stub_inconsistent = "control-flow graph is inconsistent";
+
+/// The fallback reason of a function the config names (plan 06-08b, D-18).
+const reason_config_fallback = "config [fallback] functions";
+
+/// Whole-program mode (plan 06-08b, D-18): the function at `va` is a fallback. The unit gets the declare in
+/// place of the body (`declare void @sub_<VA8>()`, the name the game defines), and the function goes to the
+/// fallback list. Its traps are not recorded, so refusals.txt covers lifted functions only.
+fn emitFallback(gpa: std.mem.Allocator, w: *ir.Writer, va: u32, reason: []const u8, mode: Mode) EmitError!void {
+    try profile.emitDeclare(w, va);
+    if (mode.fallbacks) |list| try list.append(gpa, .{ .va = va, .reason = reason });
+}
+
+/// The reason of the first trap in VA order. The caller has checked that there is at least one trap.
+fn firstTrapReason(traps: []const emit.Trap) []const u8 {
+    var best = traps[0];
+    for (traps[1..]) |t| {
+        if (t.va < best.va) best = t;
+    }
+    return best.reason;
+}
 
 /// Whole-program mode: the function at `va` is a trap-stub, a body of only the entry trap, and it is
 /// recorded in the trap list like any other trap (so refusals.txt and the manifest count it).
@@ -741,6 +797,8 @@ const ShiftedConfig = struct {
     skip: []config.Range,
     /// `[wrap] functions` (plan 06-05), shifted and sorted ascending: the order of the funcs header lines.
     wrap: []u32,
+    /// `[fallback] functions` (plan 06-08b), shifted and sorted ascending.
+    fallback: []u32,
 
     fn init(gpa: std.mem.Allocator, c: ?*const config.Config, delta: u32) std.mem.Allocator.Error!ShiftedConfig {
         const entry = try gpa.alloc(u32, if (c) |cc| cc.entry_points.len else 0);
@@ -750,14 +808,18 @@ const ShiftedConfig = struct {
         const skip = try gpa.alloc(config.Range, if (c) |cc| cc.skip_ranges.len else 0);
         errdefer gpa.free(skip);
         const wrap = try gpa.alloc(u32, if (c) |cc| cc.wrap_functions.len else 0);
+        errdefer gpa.free(wrap);
+        const fallback = try gpa.alloc(u32, if (c) |cc| cc.fallback_functions.len else 0);
         if (c) |cc| {
             for (cc.entry_points, entry) |v, *o| o.* = v +% delta;
             for (cc.seeds, seeds) |v, *o| o.* = v +% delta;
             for (cc.skip_ranges, skip) |r, *o| o.* = .{ .start = r.start +% delta, .end = r.end +% delta };
             for (cc.wrap_functions, wrap) |v, *o| o.* = v +% delta;
+            for (cc.fallback_functions, fallback) |v, *o| o.* = v +% delta;
         }
         std.mem.sort(u32, wrap, {}, std.sort.asc(u32));
-        return .{ .entry = entry, .seeds = seeds, .skip = skip, .wrap = wrap };
+        std.mem.sort(u32, fallback, {}, std.sort.asc(u32));
+        return .{ .entry = entry, .seeds = seeds, .skip = skip, .wrap = wrap, .fallback = fallback };
     }
 
     fn deinit(self: *ShiftedConfig, gpa: std.mem.Allocator) void {
@@ -765,6 +827,7 @@ const ShiftedConfig = struct {
         gpa.free(self.seeds);
         gpa.free(self.skip);
         gpa.free(self.wrap);
+        gpa.free(self.fallback);
     }
 };
 
@@ -1031,9 +1094,14 @@ test "lift --all: a refused instruction exits 0 and writes refusals.txt; --funct
     var errw = std.Io.Writer.Allocating.init(gpa);
     defer errw.deinit();
     try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out_w.writer, &errw.writer, &all_args));
+    // The function holds a trap, so it is a fallback (plan 06-08b, D-18): refusals.txt lists lifted functions
+    // only (empty here), and fallback.txt gives the function and its first trap's reason.
     const refusals = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
     defer gpa.free(refusals);
-    try testing.expectEqualStrings("0x00401005 unit_0000.ll trap instruction (Phase 6)\n", refusals);
+    try testing.expectEqualStrings("", refusals);
+    const fallback = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fallback);
+    try testing.expectEqualStrings("0x00401000 trap instruction (Phase 6)\n", fallback);
     _ = try tmp.dir.statFile(io, "out/units/unit_0000.ll", .{});
     try testing.expect(std.mem.indexOf(u8, out_w.written(), "lift: wrote ") != null);
 

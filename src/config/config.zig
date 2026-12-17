@@ -23,6 +23,9 @@ pub const Config = struct {
     /// `[wrap] functions` (plan 06-05): function VAs whose calls go through `__wrap_sub_<VA8>` in every unit
     /// that does not define them. Given in the input's coordinates; the lift shifts them by the rebase delta.
     wrap_functions: []const u32 = &.{},
+    /// `[fallback] functions` (plan 06-08b, D-18): function VAs whose bodies are not lifted under `lift --all`;
+    /// each becomes a declare. Given in the input's coordinates; the lift shifts them by the rebase delta.
+    fallback_functions: []const u32 = &.{},
     /// `[image] base`: the base the image is rebased to. Null when the key is absent.
     image_base: ?u32 = null,
 
@@ -147,7 +150,12 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
     } else if (std.mem.eql(u8, t.name, "wrap")) {
         for (t.entries) |e| {
             if (!std.mem.eql(u8, e.key, "functions")) return unknownKey(diag, t.name, e.key);
-            cfg.wrap_functions = try wrapList(a, diag, e.value);
+            cfg.wrap_functions = try functionList(a, diag, "wrap.functions", e.value);
+        }
+    } else if (std.mem.eql(u8, t.name, "fallback")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "functions")) return unknownKey(diag, t.name, e.key);
+            cfg.fallback_functions = try functionList(a, diag, "fallback.functions", e.value);
         }
     } else {
         return failKey(diag, t.name, "unknown table");
@@ -173,10 +181,9 @@ fn u32List(a: std.mem.Allocator, diag: *ConfigError, key: []const u8, value: tom
     }
 }
 
-/// `[wrap] functions`: a list of VAs, each named once. A repeated VA is an error, not a silent merge
-/// (plan 06-05): the wrap list is game data, and a duplicate means the file says two things.
-fn wrapList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure![]const u32 {
-    const key = "wrap.functions";
+/// `[wrap] functions` and `[fallback] functions`: a list of VAs, each named once. A repeated VA is an error,
+/// not a silent merge (plan 06-05): the lists are game data, and a duplicate means the file says two things.
+fn functionList(a: std.mem.Allocator, diag: *ConfigError, key: []const u8, value: toml.Value) Failure![]const u32 {
     const xs = try u32List(a, diag, key, value);
     for (xs, 0..) |x, i| {
         for (xs[0..i]) |y| {
@@ -602,4 +609,41 @@ test "config: a missing [wrap] table gives an empty wrap list" {
     var cfg = try parse(testing.allocator, "game.toml", "[entry]\npoints = [0x1000]\n", &diag);
     defer cfg.deinit();
     try testing.expectEqual(@as(usize, 0), cfg.wrap_functions.len);
+}
+
+// ==== Phase 6 plan 08b: [fallback] functions ====
+
+test "config: [fallback] functions parses as the list of VAs, in order" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "g.toml", "[fallback]\nfunctions = [0x00402000, 0x0058830D]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqualSlices(u32, &.{ 0x00402000, 0x0058830D }, cfg.fallback_functions);
+    try testing.expectEqual(@as(usize, 0), cfg.wrap_functions.len);
+}
+
+test "config: a repeated [fallback] VA fails at fallback.functions and is not merged" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "g.toml", "[fallback]\nfunctions = [0x00402000, 0x00402000]\n", &diag),
+    );
+    try testing.expectEqualStrings("fallback.functions", diag.key.?);
+    try testing.expectEqualStrings("duplicate function VA", diag.reason);
+}
+
+test "config: an unknown key in [fallback] names file and fallback.key" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[fallback]\nfunction = [0x00402000]\n", &diag),
+    );
+    try testing.expectEqualStrings("game.toml", diag.file);
+    try testing.expectEqualStrings("fallback.function", diag.key.?);
+}
+
+test "config: a missing [fallback] table gives an empty fallback list" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "game.toml", "[entry]\npoints = [0x1000]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg.fallback_functions.len);
 }
