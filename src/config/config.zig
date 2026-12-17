@@ -17,6 +17,9 @@ pub const Config = struct {
     skip_ranges: []const Range = &.{},
     stub_names: []const []const u8 = &.{},
     allow_writable_executable: []const []const u8 = &.{},
+    /// `[output] extern_functions`: C identifiers declared as `void NAME(void);` in recomp_funcs.h
+    /// (plan 06-04). Game-supplied, so the generator does not need to know them.
+    extern_functions: []const []const u8 = &.{},
     /// `[image] base`: the base the image is rebased to. Null when the key is absent.
     image_base: ?u32 = null,
 
@@ -133,6 +136,11 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
             if (!std.mem.eql(u8, e.key, "base")) return unknownKey(diag, t.name, e.key);
             cfg.image_base = try imageBase(diag, e.value);
         }
+    } else if (std.mem.eql(u8, t.name, "output")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "extern_functions")) return unknownKey(diag, t.name, e.key);
+            cfg.extern_functions = try externNameList(a, diag, e.value);
+        }
     } else {
         return failKey(diag, t.name, "unknown table");
     }
@@ -207,6 +215,32 @@ fn nameList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure
                 if (!validStubName(name)) {
                     return failKey(diag, key, "stub name must use only letters, digits and underscore");
                 }
+                out[i] = try a.dupe(u8, name);
+            }
+            return out;
+        },
+        else => return failKey(diag, key, "expected a string array"),
+    }
+}
+
+/// A C identifier: letters, digits and underscore, not starting with a digit. An extern name reaches
+/// generated C text, so it is checked here before any write (threat T-06-08).
+fn validCIdentifier(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn externNameList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure![]const []const u8 {
+    const key = "output.extern_functions";
+    switch (value) {
+        .empty_array => return &.{},
+        .string_array => |xs| {
+            const out = try a.alloc([]const u8, xs.len);
+            for (xs, 0..) |name, i| {
+                if (!validCIdentifier(name)) return failKey(diag, key, "extern name must be a C identifier");
                 out[i] = try a.dupe(u8, name);
             }
             return out;
@@ -460,6 +494,46 @@ test "config: an [image] base of zero fails at image.base" {
     );
     try testing.expectEqualStrings("image.base", diag.key.?);
     try testing.expectEqualStrings("base must not be zero", diag.reason);
+}
+
+test "config: [output] extern_functions parses as the list of names, in order" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "g.toml", "[output]\nextern_functions = [\"thotd_watcom_longjmp\", \"other_fn\"]\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 2), cfg.extern_functions.len);
+    try testing.expectEqualStrings("thotd_watcom_longjmp", cfg.extern_functions[0]);
+    try testing.expectEqualStrings("other_fn", cfg.extern_functions[1]);
+}
+
+test "config: a bad [output] extern name fails at output.extern_functions, with the file" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "g.toml", "[output]\nextern_functions = [\"bad name\"]\n", &diag),
+    );
+    try testing.expectEqualStrings("output.extern_functions", diag.key.?);
+    const text = try std.fmt.allocPrint(testing.allocator, "{f}", .{diag});
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("config: g.toml: output.extern_functions: extern name must be a C identifier", text);
+}
+
+test "config: an extern name that starts with a digit is refused" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "g.toml", "[output]\nextern_functions = [\"9lives\"]\n", &diag),
+    );
+    try testing.expectEqualStrings("output.extern_functions", diag.key.?);
+}
+
+test "config: an unknown key in [output] names file and output.key" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[output]\nextern_fns = [\"x\"]\n", &diag),
+    );
+    try testing.expectEqualStrings("game.toml", diag.file);
+    try testing.expectEqualStrings("output.extern_fns", diag.key.?);
 }
 
 test "config: an [image] base above u32 fails at image.base" {

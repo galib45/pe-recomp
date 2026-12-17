@@ -119,6 +119,22 @@ fn emitTrap(w: *ir.Writer, trap_va: u32, func_va: u32, k: u32) !void {
     try w.line("  unreachable", .{});
 }
 
+/// A trap-stub (plan 06-04): a whole-program function that cannot be built at all, so its body is only
+/// the entry trap and `unreachable`. The reason constant is module-level and written before the define,
+/// like a trap block's, and it is numbered 0 because a stub has no other trap.
+pub fn emitTrapStub(w: *ir.Writer, function_va: u32, reason: []const u8) !void {
+    var fbuf: [8]u8 = undefined;
+    const fva = ir.va8(&fbuf, function_va);
+    var name_buf: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, ".trap.{s}.0", .{fva}) catch unreachable;
+    try w.cStringConst(name, reason);
+    try w.line("; function 0x{X:0>8}", .{function_va});
+    try profile.emitFunctionHeader(w, function_va);
+    try w.line("entry:", .{});
+    try emitTrap(w, function_va, function_va, 0);
+    try profile.emitFunctionFooter(w);
+}
+
 /// One normal block: its instructions, then its terminator. A `ret` ends the block by the exit
 /// contract (the caller's `lowerInsn` reports it); a jump, a conditional branch, an indirect jump
 /// or a switch is the last instruction; a trap block ends with the trap call; any other block ends

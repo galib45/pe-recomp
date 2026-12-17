@@ -34,7 +34,12 @@ pub const Program = struct {
     rebased: rebase.Rebased,
     /// Every trap in the units, written to `refusals.txt` and counted in the manifest.
     traps: []const Trap,
+    /// `[output] extern_functions` names, declared `void NAME(void);` in recomp_funcs.h in this order.
+    extern_names: []const []const u8 = &.{},
 };
+
+/// Functions per unit (plan 06-04): the old lifter's SPLIT (run_lift.py:91). Units follow ascending VA.
+pub const functions_per_unit: usize = 400;
 
 /// The unit's file name: `unit_NNNN.ll`, the same name `writeProgram` gives it.
 pub fn unitName(buf: *[32]u8, index: u32) []const u8 {
@@ -85,12 +90,14 @@ pub fn writeDispatchC(w: *std.Io.Writer, vas: []const u32, entry_va: u32) std.Io
     try w.print("const uint32_t recomp_entry_va = 0x{x:0>8}u;\n", .{entry_va});
 }
 
-/// `recomp_funcs.h`: one `void sub_<VA8>(void);` per function, and the entry VA. It does not include
-/// recomp_types.h, so a unit or a host can include it alone.
-pub fn writeFuncsH(w: *std.Io.Writer, vas: []const u32) std.Io.Writer.Error!void {
+/// `recomp_funcs.h`: one `void sub_<VA8>(void);` per function, then the game's extern names in config
+/// order, then the entry VA. It does not include recomp_types.h, so a unit or a host can include it alone.
+/// The names are already checked as C identifiers by the config (threat T-06-08).
+pub fn writeFuncsH(w: *std.Io.Writer, vas: []const u32, externs: []const []const u8) std.Io.Writer.Error!void {
     try w.writeAll("#pragma once\n#include <stdint.h>\n\n");
     var buf: [8]u8 = undefined;
     for (vas) |va| try w.print("void sub_{s}(void);\n", .{ir.va8(&buf, va)});
+    for (externs) |name| try w.print("void {s}(void);\n", .{name});
     try w.writeAll("\nextern const uint32_t recomp_entry_va;\n");
 }
 
@@ -190,7 +197,7 @@ pub fn writeProgram(
 
     var funcs: std.Io.Writer.Allocating = .init(gpa);
     defer funcs.deinit();
-    writeFuncsH(&funcs.writer, p.vas) catch {
+    writeFuncsH(&funcs.writer, p.vas, p.extern_names) catch {
         err.print("lift: cannot build recomp_funcs.h\n", .{}) catch {};
         return false;
     };
@@ -248,10 +255,25 @@ test "funcs header: one declaration per VA, the entry extern, and no recomp_type
     const gpa = testing.allocator;
     var out = std.Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try writeFuncsH(&out.writer, &.{ 0x00401000, 0x00401010 });
+    try writeFuncsH(&out.writer, &.{ 0x00401000, 0x00401010 }, &.{});
     const t = out.written();
     try testing.expect(std.mem.startsWith(u8, t, "#pragma once\n"));
     try testing.expect(std.mem.indexOf(u8, t, "void sub_00401000(void);\nvoid sub_00401010(void);\n") != null);
     try testing.expect(std.mem.indexOf(u8, t, "extern const uint32_t recomp_entry_va;\n") != null);
     try testing.expect(std.mem.indexOf(u8, t, "recomp_types.h") == null);
+}
+
+test "funcs header: extern names follow the function declarations, in config order" {
+    const gpa = testing.allocator;
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try writeFuncsH(&out.writer, &.{0x00401000}, &.{ "thotd_watcom_longjmp", "second_fn" });
+    try testing.expectEqualStrings(
+        "#pragma once\n#include <stdint.h>\n\n" ++
+            "void sub_00401000(void);\n" ++
+            "void thotd_watcom_longjmp(void);\n" ++
+            "void second_fn(void);\n" ++
+            "\nextern const uint32_t recomp_entry_va;\n",
+        out.written(),
+    );
 }

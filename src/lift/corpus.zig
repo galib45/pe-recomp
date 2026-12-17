@@ -2397,6 +2397,230 @@ fn runInterop(gpa: std.mem.Allocator, io: std.Io, image: []const u8, continue_mo
     return .{ .stdout = out, .ll = ll_text, .code = code };
 }
 
+/// PE32 image whose `.text` is `code` at RVA 0x1000 (VA 0x00401000), entry at 0x00401000, no relocations.
+/// The caller frees the result.
+fn buildCodeFixture(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{.{
+            .name = ".text",
+            .virtual_size = @intCast(code.len),
+            .virtual_address = 0x1000,
+            .size_of_raw_data = @intCast(code.len),
+            .pointer_to_raw_data = 0x400,
+            .characteristics = 0x60000020,
+        }},
+        .file_len = 0x400 + code.len,
+        .image_base = image_base,
+        .entry_rva = 0x1000,
+    });
+    @memcpy(bytes[0x400 .. 0x400 + code.len], code);
+    return bytes;
+}
+
+/// Write `image` as in/game.exe and `cfg_text` as in/lift.toml under `tmp`, then run
+/// `lift <exe> --all --base 0x00400000 --config <cfg> --out <tmp>/<out_name>`. Returns the exit code.
+fn runAllConfigured(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []const u8, cfg_text: []const u8, out_name: []const u8) !u8 {
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.createDirPath(io, out_name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = cfg_text });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const cfg = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg);
+    const out_path = try tmp.dir.realPathFileAlloc(io, out_name, gpa);
+    defer gpa.free(out_path);
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var err_w = std.Io.Writer.Allocating.init(gpa);
+    defer err_w.deinit();
+    const args = [_][]const u8{ exe, "--all", "--base", "0x00400000", "--config", cfg, "--out", out_path };
+    const rc = lift.runWith(io, gpa, &out_w.writer, &err_w.writer, &args);
+    if (rc != 0) std.debug.print("lift corpus: lift --all exited {d}:\n{s}", .{ rc, err_w.written() });
+    return rc;
+}
+
+test "whole: four starts, one whose first jump leaves the code: four functions, and that one traps at its entry" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // 0x401000 ret; 0x401010 jmp rel32 to 0x00600000, outside the code (a CFG refusal at the jump, which is
+    // the function's first instruction); 0x401020 and 0x401030 ret. The starts come from the config seeds.
+    var code: [0x40]u8 = @splat(0xCC);
+    code[0x00] = 0xC3;
+    code[0x10..0x15].* = .{ 0xE9, 0xEB, 0xFE, 0x1F, 0x00 };
+    code[0x20] = 0xC3;
+    code[0x30] = 0xC3;
+    const image = try buildCodeFixture(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = "[seeds]\nfunctions = [0x00401010, 0x00401020, 0x00401030]\n";
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, cfg, "out"));
+
+    const disp = try tmp.dir.readFileAlloc(io, "out/recomp_dispatch.c", gpa, .unlimited);
+    defer gpa.free(disp);
+    try testing.expect(std.mem.indexOf(u8, disp, "{ 0x00401000u, sub_00401000 },\n  { 0x00401010u, sub_00401010 },\n  { 0x00401020u, sub_00401020 },\n  { 0x00401030u, sub_00401030 },\n") != null);
+    try testing.expect(std.mem.indexOf(u8, disp, "const uint32_t recomp_dispatch_count = 4;\n") != null);
+
+    const unit = try tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
+    defer gpa.free(unit);
+    try testing.expect(std.mem.indexOf(u8, unit, "define void @sub_00401010() {\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "  call void @pe_recomp_trap(i32 4198416, ptr @.trap.00401010.0)\n  unreachable\n}\n") != null);
+
+    const refusals = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
+    defer gpa.free(refusals);
+    try testing.expectEqualStrings("0x00401010 unit_0000.ll jump target outside the code section\n", refusals);
+
+    // The same input and config: analyze reports the same four starts (criterion 1's count and VAs).
+    const analyze_mod = @import("../analyze.zig");
+    const in_exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(in_exe);
+    const in_cfg = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(in_cfg);
+    var a_out = std.Io.Writer.Allocating.init(gpa);
+    defer a_out.deinit();
+    var a_err = std.Io.Writer.Allocating.init(gpa);
+    defer a_err.deinit();
+    const a_args = [_][]const u8{ in_exe, "--config", in_cfg };
+    try testing.expectEqual(@as(u8, 0), analyze_mod.runWith(io, gpa, &a_out.writer, &a_err.writer, &a_args));
+    const a_text = a_out.written();
+    try testing.expect(std.mem.indexOf(u8, a_text, "functions=4\n") != null);
+    for ([_][]const u8{ "0x00401000 ", "0x00401010 ", "0x00401020 ", "0x00401030 " }) |va| {
+        try testing.expect(std.mem.indexOf(u8, a_text, va) != null);
+    }
+}
+
+test "whole: 401 starts give units of 400 and 1, a cross-unit call is declared, and two runs are byte-identical" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // 0x401000 is `call 0x00401194`, a callee in the second unit; the other 400 functions are one-byte `ret`s
+    // at 0x00401005..0x00401194, each a start from the config seeds. 401 starts in all.
+    var code: [0x195]u8 = @splat(0xC3);
+    code[0] = 0xE8;
+    code[1..5].* = .{ 0x8F, 0x01, 0x00, 0x00 }; // rel32 = 0x00401194 - 0x00401005
+    const image = try buildCodeFixture(gpa, &code);
+    defer gpa.free(image);
+
+    var cfg_w = std.Io.Writer.Allocating.init(gpa);
+    defer cfg_w.deinit();
+    try cfg_w.writer.writeAll("[seeds]\nfunctions = [");
+    var va: u32 = 0x00401005;
+    while (va <= 0x00401194) : (va += 1) {
+        if (va != 0x00401005) try cfg_w.writer.writeAll(", ");
+        try cfg_w.writer.print("0x{x:0>8}", .{va});
+    }
+    try cfg_w.writer.writeAll("]\n");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, cfg_w.written(), "out1"));
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, cfg_w.written(), "out2"));
+
+    const unit_a = try tmp.dir.readFileAlloc(io, "out1/units/unit_0000.ll", gpa, .unlimited);
+    defer gpa.free(unit_a);
+    const unit_b = try tmp.dir.readFileAlloc(io, "out1/units/unit_0001.ll", gpa, .unlimited);
+    defer gpa.free(unit_b);
+    try testing.expectEqual(@as(usize, 400), std.mem.count(u8, unit_a, "define void @sub_"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, unit_b, "define void @sub_"));
+    try testing.expect(std.mem.indexOf(u8, unit_b, "define void @sub_00401194() {\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit_a, "declare void @sub_00401194()\n") != null);
+    try testing.expect(std.mem.indexOf(u8, unit_b, "define void @sub_00401000() {\n") == null);
+
+    // Byte-identical across the two runs: every unit and every file beside them.
+    const stems = [_][]const u8{ "units/unit_0000.ll", "units/unit_0001.ll", "recomp_dispatch.c", "recomp_funcs.h", "manifest.txt", "refusals.txt" };
+    for (stems) |stem| {
+        const p1 = try std.fmt.allocPrint(gpa, "out1/{s}", .{stem});
+        defer gpa.free(p1);
+        const p2 = try std.fmt.allocPrint(gpa, "out2/{s}", .{stem});
+        defer gpa.free(p2);
+        const b1 = try tmp.dir.readFileAlloc(io, p1, gpa, .unlimited);
+        defer gpa.free(b1);
+        const b2 = try tmp.dir.readFileAlloc(io, p2, gpa, .unlimited);
+        defer gpa.free(b2);
+        try testing.expectEqualSlices(u8, b1, b2);
+    }
+
+    // The manifest keys: base, entry, functions, units, traps, in that order.
+    const man = try tmp.dir.readFileAlloc(io, "out1/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man);
+    const order = [_][]const u8{ "\nlinked_image_base=", "\nentry=", "\nfunctions=401\n", "\nunits=2\n", "\ntraps=0\n", "\ndispatch=" };
+    var at: usize = 0;
+    for (order) |key| {
+        const pos = std.mem.indexOfPos(u8, man, at, key) orelse {
+            std.debug.print("manifest key out of order or missing: {s}\n{s}", .{ key, man });
+            return error.ManifestKeyOrder;
+        };
+        at = pos + 1;
+    }
+}
+
+test "whole: a start outside the file-backed code is a trap-stub at its entry; the module still builds" {
+    const gpa = testing.allocator;
+    const whole_mod = @import("whole.zig");
+    const image = try buildCodeFixture(gpa, &[_]u8{ 0xC3, 0xCC, 0xCC, 0xCC });
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var traps: std.ArrayList(whole_mod.Trap) = .empty;
+    defer traps.deinit(gpa);
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    // 0x00900000 is outside the image: its code cannot be read, so it is a stub, not a module failure.
+    const vas = [_]u32{ 0x00401000, 0x00900000 };
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &vas, &.{}, 0, &traps, &errw.writer));
+    try testing.expectEqual(@as(usize, 1), traps.items.len);
+    try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].va);
+    try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].function_va);
+    try testing.expectEqualStrings("outside executable file-backed code", traps.items[0].reason);
+    try testing.expect(std.mem.indexOf(u8, w.text(), "define void @sub_00900000() {\nentry:\n  call void @pe_recomp_trap(i32 9437184, ptr @.trap.00900000.0)\n  unreachable\n}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w.text(), "define void @sub_00401000() {\n") != null);
+    try testing.expectEqualStrings("", errw.written());
+}
+
+test "whole: [output] extern_functions are declared in recomp_funcs.h after the functions, in config order" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = "[output]\nextern_functions = [\"thotd_watcom_longjmp\", \"second_fn\"]\n";
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, cfg, "out"));
+    const h = try tmp.dir.readFileAlloc(io, "out/recomp_funcs.h", gpa, .unlimited);
+    defer gpa.free(h);
+    try testing.expect(std.mem.indexOf(u8, h, "void sub_00401010(void);\nvoid thotd_watcom_longjmp(void);\nvoid second_fn(void);\n") != null);
+}
+
+test "whole: --out inside the input folder is refused before any write" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const in_dir = try tmp.dir.realPathFileAlloc(io, "in", gpa);
+    defer gpa.free(in_dir);
+    const args = [_][]const u8{ exe, "--all", "--base", "0x00400000", "--out", in_dir };
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 1), lift.runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "inside the input file's folder") != null);
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "in/units", .{})));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "in/recomp_dispatch.c", .{})));
+    try testing.expectEqualStrings("", out_w.written());
+}
+
 test "interop: an unresolved indirect call logs its target and continues with eax zero" {
     const gpa = testing.allocator;
     // mov eax, 0x00402010; call eax; add eax, 5; ret. 0x00402010 is data: no dispatch entry and no

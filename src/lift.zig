@@ -171,7 +171,10 @@ pub fn runWith(
         return 1;
     };
     defer analysis.deinit(gpa);
-    if (opts.all) return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis);
+    if (opts.all) {
+        const extern_names: []const []const u8 = if (cfg_holder) |*c| c.extern_functions else &.{};
+        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names);
+    }
     var starts: std.ArrayList(u32) = .empty;
     defer starts.deinit(gpa);
     var is_start = false;
@@ -234,10 +237,11 @@ pub fn runWith(
     return 0;
 }
 
-/// `lift <exe> --all`: every function start analyze finds on the rebased copy goes into one unit,
-/// emitted in whole-program mode (`emitModuleWhole`: a refused instruction is a trap, plan 06-03), with
-/// the dispatch table, the funcs header, the refusals list and the manifest beside it (plans 01, 03).
-/// Nothing reaches disk until the emission succeeds.
+/// `lift <exe> --all`: every function start analyze finds on the rebased copy is emitted in whole-program
+/// mode (`emitModuleWhole`: a refused instruction is a trap, plan 06-03). The starts are split into units
+/// of `whole.functions_per_unit` in ascending VA order (plan 06-04), each unit a module of its own, with the
+/// dispatch table, the funcs header, the refusals list and the manifest beside them (plans 01, 03, 04).
+/// Nothing reaches disk until every unit has been emitted.
 fn liftAll(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -248,6 +252,7 @@ fn liftAll(
     rebased: rebase.Rebased,
     rlayout: pe32.Layout,
     analysis: *const discover.Analysis,
+    extern_names: []const []const u8,
 ) u8 {
     const raw = gpa.alloc(u32, analysis.functions.len) catch {
         err.print("lift: out of memory\n", .{}) catch {};
@@ -270,21 +275,42 @@ fn liftAll(
         return 1;
     };
     defer gpa.free(switches);
-    var w = ir.Writer.init(gpa);
-    defer w.deinit();
     var traps: std.ArrayList(whole.Trap) = .empty;
     defer traps.deinit(gpa);
-    if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas, vas, switches, 0, &traps, err)) return 1;
+
+    // Units of `functions_per_unit` starts in ascending VA order. Every unit sees the full start list, so
+    // a call into another unit is a declared external, not a missing function.
+    const unit_count = (vas.len + whole.functions_per_unit - 1) / whole.functions_per_unit;
+    const unit_texts = gpa.alloc([]const u8, unit_count) catch {
+        err.print("lift: out of memory\n", .{}) catch {};
+        return 1;
+    };
+    var made: usize = 0;
+    defer {
+        for (unit_texts[0..made]) |t| gpa.free(t);
+        gpa.free(unit_texts);
+    }
+    while (made < unit_count) : (made += 1) {
+        const lo = made * whole.functions_per_unit;
+        const hi = @min(lo + whole.functions_per_unit, vas.len);
+        var w = ir.Writer.init(gpa);
+        defer w.deinit();
+        if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), &traps, err)) return 1;
+        unit_texts[made] = gpa.dupe(u8, w.text()) catch {
+            err.print("lift: out of memory\n", .{}) catch {};
+            return 1;
+        };
+    }
 
     // The entry point of the rebased image: the function the host starts (recomp_entry_va).
-    const units = [_][]const u8{w.text()};
     const program: whole.Program = .{
-        .units = &units,
+        .units = unit_texts,
         .vas = vas,
         .entry_va = rlayout.image_base +% rlayout.entry_rva,
         .input = input,
         .rebased = rebased,
         .traps = traps.items,
+        .extern_names = extern_names,
     };
 
     std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
@@ -564,8 +590,13 @@ fn emitOne(
     // The messages of a round that is thrown away go here (whole-program mode only).
     var sink = std.Io.Writer.Allocating.init(gpa);
     defer sink.deinit();
+    // The code range depends only on the function start, so it is read once. A start outside the
+    // file-backed code is a trap-stub in whole-program mode (plan 06-04), not a module failure.
+    const range = codeRange(bytes, layout, va, if (mode.whole_program) &sink.writer else err) catch |e| {
+        if (!mode.whole_program) return e;
+        return emitStub(gpa, w, va, stub_outside_code, mode);
+    };
     while (true) {
-        const range = try codeRange(bytes, layout, va, err);
         const trap_vas = try gpa.alloc(u32, trapped.items.len);
         defer gpa.free(trap_vas);
         for (trapped.items, trap_vas) |t, *o| o.* = t.va;
@@ -578,6 +609,11 @@ fn emitOne(
             .switches = switches,
             .traps = trap_vas,
         }, &diag) catch |e| {
+            // A failure that is not a trap at one instruction makes the whole function a trap-stub (plan 06-04).
+            if (mode.whole_program and (e == error.TooLarge or e == error.Inconsistent)) {
+                const reason = if (e == error.TooLarge) diag.reason else stub_inconsistent;
+                return emitStub(gpa, w, va, reason, mode);
+            }
             if (mode.whole_program and trappable(e)) {
                 try addTrap(gpa, &trapped, diag.va, diag.reason, err);
                 continue;
@@ -612,6 +648,19 @@ fn emitOne(
             };
         }
         return;
+    }
+}
+
+/// Reasons of a trap-stub (plan 06-04). The TooLarge reason comes from the CFG diagnostic.
+const stub_outside_code = "outside executable file-backed code";
+const stub_inconsistent = "control-flow graph is inconsistent";
+
+/// Whole-program mode: the function at `va` is a trap-stub, a body of only the entry trap, and it is
+/// recorded in the trap list like any other trap (so refusals.txt and the manifest count it).
+fn emitStub(gpa: std.mem.Allocator, w: *ir.Writer, va: u32, reason: []const u8, mode: Mode) EmitError!void {
+    try emit.emitTrapStub(w, va, reason);
+    if (mode.traps) |list| {
+        try list.append(gpa, .{ .function_va = va, .va = va, .reason = reason, .unit = mode.unit });
     }
 }
 
