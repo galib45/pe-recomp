@@ -23,9 +23,23 @@ pub const retaddr_ir: i32 = @bitCast(@as(u32, 0xDEAD0000));
 pub const yield_every: u32 = 0x10000;
 
 /// Declarations every lifted module needs. Unused externals are harmless.
-/// `recomp_lookup`, `recomp_yield_hook` and `g_backedges` are recomp_types.h names.
-/// `pe_recomp_unresolved` is an interop addition (Phase 4 plan 05): recomp_types.h reports an
-/// unresolved ICALL and carries on, but recomp32 lowering must stop, so the host defines it.
+///
+/// Header provenance (checked against thotd's `third_party/pcrecomp/runtime/recomp32/recomp_types.h`
+/// by test/lift/interop_check.c when PE_RECOMP_RECOMP32_DIR is set, and by the extern-set test in
+/// corpus.zig). A Phase 6 change to any line below must re-check the header line named here:
+///   @g_eax .. @g_edi (eight registers, i32)   recomp_types.h: `extern RECOMP_HOSTDATA uint32_t g_eax, g_ecx, g_edx, g_esp;`
+///                                             and `g_ebx, g_esi, g_edi, g_ebp`
+///   @g_mem_base (i64)                         recomp_types.h: `extern RECOMP_HOSTDATA ptrdiff_t g_mem_base;`
+///   @g_flag_k, @g_flag_a, @g_flag_b, @g_flag_cf (i32)
+///                                             recomp_types.h: `RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;`
+///   @g_cur_func (i32)                         recomp_types.h: `extern RECOMP_HOSTDATA uint32_t g_cur_func;`
+///   @g_backedges (i32)                        recomp_types.h back-edge counter (RECOMP_BACKEDGE)
+///   @recomp_yield_hook (ptr)                  recomp_types.h yield hook (RECOMP_YIELD_EVERY = 0x10000)
+///   declare ptr @recomp_lookup(i32)           recomp_types.h: `recomp_func_t recomp_lookup(uint32_t va);`
+/// Interop additions, not in recomp_types.h (Phase 4 plan 05): `pe_recomp_unresolved` is needed
+/// because the header's RECOMP_ICALL prints `ICALL: unresolved` and carries on, while recomp32
+/// lowering must stop. The host defines it; Phase 6 confirms the name or picks the host's own.
+/// `declare void @llvm.trap()` (flag kind guard) is an LLVM intrinsic, not a host name.
 pub fn emitPrelude(w: *ir.Writer) !void {
     try w.line("; recomp32 profile: guest registers and host state are externals", .{});
     for (reg_names) |name| {

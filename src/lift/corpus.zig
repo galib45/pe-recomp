@@ -1750,3 +1750,104 @@ test "lift corpus: two CLI runs give byte-identical sub_*.ll and manifest, and a
     }
     std.debug.print("lift corpus: CLI sub_10001000.ll ({d} bytes) and manifest.txt identical across two runs\n", .{ll[0].len});
 }
+
+/// The externals the recomp32 profile declares, in emitter order. The eight registers, g_mem_base,
+/// the flag words and g_cur_func are recomp_types.h names (profile_recomp32.zig names each header);
+/// g_backedges, recomp_yield_hook, recomp_lookup and pe_recomp_unresolved are the interop names the
+/// Phase 4 plans added (plan 05 records them). A change to either list fails this test.
+const expected_externs = [_][]const u8{
+    "@g_eax = external global i32",
+    "@g_ecx = external global i32",
+    "@g_edx = external global i32",
+    "@g_ebx = external global i32",
+    "@g_esp = external global i32",
+    "@g_ebp = external global i32",
+    "@g_esi = external global i32",
+    "@g_edi = external global i32",
+    "@g_mem_base = external global i64",
+    "@g_flag_k = external global i32",
+    "@g_flag_a = external global i32",
+    "@g_flag_b = external global i32",
+    "@g_flag_cf = external global i32",
+    "@g_cur_func = external global i32",
+    "@g_backedges = external global i32",
+    "@recomp_yield_hook = external global ptr",
+    "declare ptr @recomp_lookup(i32)",
+    "declare void @pe_recomp_unresolved(i32)",
+};
+
+test "interop: the emitted externs are exactly the recomp32 list, and the function is void()" {
+    const gpa = testing.allocator;
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+
+    // One straight-line case (mov eax, imm32; ret), lifted alone: no analysis is needed.
+    const one = [_]u32{caseVa(0)};
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    if (!lift.emitModule(gpa, &w, image, layout, &one, &one, &.{}, &lift_err.writer)) {
+        std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+    const t = w.text();
+
+    // Every external and host declare line, in order, must equal the expected list; a missing line,
+    // an extra line or a changed type fails. LLVM intrinsic declares (`@llvm.`, used by the flag and
+    // ALU formulas) are not host interface, so they are skipped; the prelude's `llvm.trap` is one.
+    var k: usize = 0;
+    var lines = std.mem.splitScalar(u8, t, '\n');
+    while (lines.next()) |line| {
+        const is_extern = std.mem.indexOf(u8, line, " = external global ") != null;
+        const is_declare = std.mem.startsWith(u8, line, "declare ") and std.mem.indexOf(u8, line, "@llvm.") == null;
+        if (!is_extern and !is_declare) continue;
+        if (k >= expected_externs.len or !std.mem.eql(u8, line, expected_externs[k])) {
+            std.debug.print("lift corpus: extern #{d} is '{s}', expected '{s}'\n", .{
+                k,
+                line,
+                if (k < expected_externs.len) expected_externs[k] else "(none)",
+            });
+            return error.ExternSetMismatch;
+        }
+        k += 1;
+    }
+    if (k != expected_externs.len) {
+        std.debug.print("lift corpus: {d} externs emitted, {d} expected\n", .{ k, expected_externs.len });
+        return error.ExternSetMismatch;
+    }
+
+    // The function is defined as void() at its VA, with no parameters and no return value.
+    var def_buf: [64]u8 = undefined;
+    const def_line = try std.fmt.bufPrint(&def_buf, "define void @sub_{X:0>8}() {{", .{caseVa(0)});
+    try testing.expect(std.mem.indexOf(u8, t, def_line) != null);
+    std.debug.print("lift corpus: {d} recomp32 externs and declares match the header list\n", .{k});
+}
+
+test "interop: recomp_types.h compiles with the lifter's extern types (PE_RECOMP_RECOMP32_DIR)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the header compile check did not run\n", .{});
+        return;
+    };
+    const dir = std.mem.span(dir_ptr);
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{dir});
+    defer gpa.free(inc);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_path);
+    const obj = try joinPath(gpa, tmp_path, "interop.o");
+    defer gpa.free(obj);
+
+    // Compile only: the header and the static assertions must hold for this exact header.
+    const argv = [_][]const u8{ "zig", "cc", "-c", "-std=c11", inc, "test/lift/interop_check.c", "-o", obj };
+    try runChecked(gpa, io, &argv);
+    std.debug.print("lift corpus: interop_check.c compiled against {s}\n", .{dir});
+}
