@@ -14,8 +14,10 @@ pub const Error = error{
     JumpOutside,
     /// An instruction in the reachable set does not decode.
     Undecodable,
-    /// An indirect jump: a table or register target, which is plan 05's work.
-    IndirectBranch,
+    /// A direct `call` whose target is not a function start known to analysis.
+    CallTarget,
+    /// A resolved switch table whose entries are not all inside the code section.
+    SwitchTable,
     /// A reachable instruction or branch target lies in a config skip range.
     SkippedBytes,
     /// Internal: a successor VA the walk expected to be decoded was not. Never expected.
@@ -43,11 +45,24 @@ pub const Decoded = struct {
 
 /// How a block ends. `ret` is the function's exit (emitted by the caller). `jmp` and `cond` name
 /// leader VAs. A leader that is another function's start is a tail block (see `Block.tail`).
+/// `indirect` is a register or memory jump with no table: it dispatches at run time and has no
+/// successor in this function. `table` is a resolved switch: the owned, sorted list of the
+/// in-code entries and function starts it can reach (see `Switch`).
 pub const Term = union(enum) {
     ret,
     jmp: u32,
     cond: struct { taken: u32, fall: u32 },
     fall: u32,
+    indirect,
+    table: []u32,
+};
+
+/// A resolved table-form `jmp [table + idx*4]` from analysis: the jump's VA, the table's VA and
+/// its entry count. The entry VAs are read from the code bytes, so the table must lie in them.
+pub const Switch = struct {
+    jmp_va: u32,
+    table: u32,
+    entries: u32,
 };
 
 /// A basic block. A normal block holds one or more instructions and ends with `term`. A tail
@@ -70,19 +85,30 @@ pub const Cfg = struct {
     fall_tails: u32,
 
     pub fn deinit(self: *Cfg, gpa: std.mem.Allocator) void {
-        for (self.blocks) |b| gpa.free(b.insns);
+        for (self.blocks) |b| freeBlock(gpa, b);
         gpa.free(self.blocks);
     }
 };
+
+fn freeBlock(gpa: std.mem.Allocator, b: Block) void {
+    gpa.free(b.insns);
+    switch (b.term) {
+        .table => |t| gpa.free(t),
+        else => {},
+    }
+}
 
 pub const Options = struct {
     /// Code bytes of the executable section, starting at `code_va`.
     code: []const u8,
     code_va: u32,
     function_va: u32,
-    /// Every known function start (from `analyze`). A branch to one of these is a tail call.
+    /// Every known function start (from `analyze`). A branch to one of these is a tail call, and
+    /// a direct `call` must name one of these.
     starts: []const u32,
     skip: []const config.Range = &.{},
+    /// Resolved table-form jumps (from `analyze`), matched by the jump's VA.
+    switches: []const Switch = &.{},
     limit: u32 = max_instructions,
 };
 
@@ -138,6 +164,45 @@ const Build = struct {
         if (!self.map.contains(target)) try self.work.append(self.gpa, target);
     }
 
+    fn switchFor(self: *Build, va: u32) ?Switch {
+        for (self.opts.switches) |sw| {
+            if (sw.jmp_va == va) return sw;
+        }
+        return null;
+    }
+
+    /// The entries a switch can reach, read from its table in the code bytes: in-code VAs and
+    /// function starts, sorted and distinct. An entry that is neither is left out, so a switch to
+    /// it falls to the unresolved report. The caller frees the slice.
+    fn switchTargets(self: *Build, sw: Switch) Error![]u32 {
+        if (sw.table < self.opts.code_va) {
+            return self.refuse(sw.jmp_va, "switch table outside the code section", error.SwitchTable);
+        }
+        const off: u64 = @as(u64, sw.table) - self.opts.code_va;
+        if (off + 4 * @as(u64, sw.entries) > self.opts.code.len) {
+            return self.refuse(sw.jmp_va, "switch table outside the code section", error.SwitchTable);
+        }
+        var list: std.ArrayList(u32) = .empty;
+        errdefer list.deinit(self.gpa);
+        var i: u32 = 0;
+        while (i < sw.entries) : (i += 1) {
+            const at: usize = @intCast(off + 4 * @as(u64, i));
+            const v = std.mem.readInt(u32, self.opts.code[at..][0..4], .little);
+            if (!self.inCode(v) and !self.starts.contains(v)) continue;
+            try list.append(self.gpa, v);
+        }
+        std.mem.sort(u32, list.items, {}, std.sort.asc(u32));
+        var n: usize = 0;
+        for (list.items) |v| {
+            if (n == 0 or list.items[n - 1] != v) {
+                list.items[n] = v;
+                n += 1;
+            }
+        }
+        list.shrinkRetainingCapacity(n);
+        return list.toOwnedSlice(self.gpa);
+    }
+
     /// Decode from `start` until a terminator, a decoded VA, or a function start.
     fn run(self: *Build, start: u32) Error!void {
         var cur = start;
@@ -159,7 +224,12 @@ const Build = struct {
             @memcpy(d.raw[0..n], self.opts.code[off .. off + n]);
             try self.map.put(cur, d);
             switch (classify(&insn)) {
-                .plain => cur +%= @intCast(n),
+                .plain => {
+                    if (x86.isDirectCall(&insn) and !self.starts.contains(insn.branch_target)) {
+                        return self.refuse(cur, "direct call to a non-function-start", error.CallTarget);
+                    }
+                    cur +%= @intCast(n);
+                },
                 .ret => return,
                 .jmp => {
                     try self.enqueue(insn.branch_target, cur);
@@ -170,7 +240,14 @@ const Build = struct {
                     try self.enqueue(cur +% @as(u32, @intCast(n)), cur);
                     return;
                 },
-                .indirect => return self.refuse(cur, "indirect jump (Phase 4 plan 05)", error.IndirectBranch),
+                .indirect => {
+                    if (self.switchFor(cur)) |sw| {
+                        const targets = try self.switchTargets(sw);
+                        defer self.gpa.free(targets);
+                        for (targets) |t| try self.enqueue(t, cur);
+                    }
+                    return;
+                },
             }
         }
     }
@@ -228,7 +305,17 @@ pub fn build(gpa: std.mem.Allocator, opts: Options, diag: *Diag) Error!Cfg {
                 // The not-taken edge of a conditional branch is a fall-through into the next instruction.
                 if (b.isStart(next)) fall_tails += 1;
             },
-            .indirect => unreachable, // refused while decoding
+            .indirect => {
+                // A table switch leads to its entries: they are leaders like any jump target.
+                if (b.switchFor(d.va)) |sw| {
+                    const targets = try b.switchTargets(sw);
+                    defer gpa.free(targets);
+                    for (targets) |t| {
+                        try bump(&total, t);
+                        if (b.isStart(t)) jump_tails += 1;
+                    }
+                }
+            },
         }
     }
 
@@ -251,7 +338,7 @@ pub fn build(gpa: std.mem.Allocator, opts: Options, diag: *Diag) Error!Cfg {
 
     var blocks: std.ArrayList(Block) = .empty;
     errdefer {
-        for (blocks.items) |blk| gpa.free(blk.insns);
+        for (blocks.items) |blk| freeBlock(gpa, blk);
         blocks.deinit(gpa);
     }
     var lk = leaders.keyIterator();
@@ -291,9 +378,15 @@ fn walk(b: *Build, leaders: *std.AutoHashMap(u32, void), leader: u32) Error!Bloc
                 if (leaders.contains(next) or b.isStart(next)) return finish(b, list, leader, .{ .fall = next });
                 cur = next;
             },
-            .indirect => unreachable,
+            .indirect => return finish(b, list, leader, try indirectTerm(b, d.va)),
         }
     }
+}
+
+/// The terminator of an indirect jump: a resolved table, or a dispatch with no successor here.
+fn indirectTerm(b: *Build, va: u32) Error!Term {
+    const sw = b.switchFor(va) orelse return .indirect;
+    return .{ .table = try b.switchTargets(sw) };
 }
 
 fn finish(b: *Build, list: std.ArrayList(Decoded), leader: u32, term: Term) Error!Block {
@@ -399,11 +492,57 @@ test "cfg bound: more instructions than the limit is TooLarge" {
     try testing.expectError(error.TooLarge, build(gpa, .{ .code = &code, .code_va = 0x1000, .function_va = 0x1000, .starts = &.{0x1000}, .limit = 2 }, &diag));
 }
 
-test "cfg refuses an indirect jump, naming plan 05" {
+test "cfg: a register indirect jump ends its block with no successor" {
     const gpa = testing.allocator;
     // FF E0 = jmp eax.
     const code = [_]u8{ 0xFF, 0xE0 };
+    var cfg = try testStarts(gpa, &.{0x1000}, &code, 0x1000, 0x1000);
+    defer cfg.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), cfg.blocks.len);
+    try testing.expect(std.meta.activeTag(cfg.blocks[0].term) == .indirect);
+}
+
+test "cfg: a direct call to a non-start is refused by name; a call to a start is accepted" {
+    const gpa = testing.allocator;
+    // E8 00 00 00 00 = call 0x1005 (the next instruction, not a start); C3.
+    const code = [_]u8{ 0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3 };
     var diag: Diag = .{};
-    try testing.expectError(error.IndirectBranch, build(gpa, .{ .code = &code, .code_va = 0x1000, .function_va = 0x1000, .starts = &.{0x1000} }, &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.reason, "plan 05") != null);
+    try testing.expectError(error.CallTarget, build(gpa, .{ .code = &code, .code_va = 0x1000, .function_va = 0x1000, .starts = &.{0x1000} }, &diag));
+    try testing.expectEqual(@as(u32, 0x1000), diag.va);
+    var cfg = try testStarts(gpa, &.{ 0x1000, 0x1005 }, &code, 0x1000, 0x1000);
+    defer cfg.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), cfg.blocks.len);
+}
+
+test "cfg table switch: in-code entries are leaders, a start is a tail, an outside entry is left out" {
+    const gpa = testing.allocator;
+    // 0x1000: jmp [eax*4 + 0x1010] (FF 24 85 10 10 00 00). The table at 0x1010 holds 0x1020,
+    // 0x1030 (a function start) and 0x9000 (outside the code, so no case for it).
+    var code: [0x40]u8 = @splat(0xC3);
+    code[0] = 0xFF;
+    code[1] = 0x24;
+    code[2] = 0x85;
+    std.mem.writeInt(u32, code[3..7], 0x1010, .little);
+    std.mem.writeInt(u32, code[0x10..0x14], 0x1020, .little);
+    std.mem.writeInt(u32, code[0x14..0x18], 0x1030, .little);
+    std.mem.writeInt(u32, code[0x18..0x1C], 0x9000, .little);
+    var diag: Diag = .{};
+    var cfg = try build(gpa, .{
+        .code = &code,
+        .code_va = 0x1000,
+        .function_va = 0x1000,
+        .starts = &.{ 0x1000, 0x1030 },
+        .switches = &.{.{ .jmp_va = 0x1000, .table = 0x1010, .entries = 3 }},
+    }, &diag);
+    defer cfg.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), cfg.blocks.len);
+    try testing.expectEqual(@as(u32, 0x1020), cfg.blocks[1].start);
+    try testing.expect(!cfg.blocks[1].tail);
+    try testing.expectEqual(@as(u32, 0x1030), cfg.blocks[2].start);
+    try testing.expect(cfg.blocks[2].tail);
+    const targets = cfg.blocks[0].term.table;
+    try testing.expectEqual(@as(usize, 2), targets.len);
+    try testing.expectEqual(@as(u32, 0x1020), targets[0]);
+    try testing.expectEqual(@as(u32, 0x1030), targets[1]);
+    try testing.expectEqual(@as(u32, 1), cfg.jump_tails);
 }

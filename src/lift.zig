@@ -183,7 +183,12 @@ pub fn runWith(
     var w = ir.Writer.init(gpa);
     defer w.deinit();
     const vas = [_]u32{emitted_va};
-    if (!emitModule(gpa, &w, rebased.bytes, rlayout, &vas, starts.items, err)) return 1;
+    const switches = switchesFrom(gpa, analysis.sites) catch {
+        err.print("lift: out of memory\n", .{}) catch {};
+        return 1;
+    };
+    defer gpa.free(switches);
+    if (!emitModule(gpa, &w, rebased.bytes, rlayout, &vas, starts.items, switches, err)) return 1;
 
     var name_buf: [8]u8 = undefined;
     const va_text = ir.va8(&name_buf, emitted_va);
@@ -367,10 +372,24 @@ fn outInsideInputFolder(io: std.Io, gpa: std.mem.Allocator, exe: []const u8, out
 
 const EmitError = std.Io.Writer.Error || std.mem.Allocator.Error || error{Refused};
 
+/// The resolved table-form jumps of an analysis, as the CFG wants them (plan 05). Unresolved sites
+/// are not listed: a jump without a table lowers to the dispatch. The caller frees the slice.
+pub fn switchesFrom(gpa: std.mem.Allocator, sites: []const discover.Site) std.mem.Allocator.Error![]cfg_graph.Switch {
+    var out: std.ArrayList(cfg_graph.Switch) = .empty;
+    errdefer out.deinit(gpa);
+    for (sites) |s| {
+        if (!s.resolved) continue;
+        const t = s.table orelse continue;
+        try out.append(gpa, .{ .jmp_va = s.va, .table = t, .entries = s.entries });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 /// Emit one recomp32 module holding a `define` for each function VA in `vas`, after a
 /// single prelude. Used by the CLI (one VA) and by the corpus runner (many). `vas` are in the
-/// coordinates of `bytes` and `layout`. Returns false after printing a refusal to `err`; the
-/// caller then discards `w`.
+/// coordinates of `bytes` and `layout`; `starts` are the function starts and `switches` the
+/// resolved table-form jumps, both from analysis. Returns false after printing a refusal to `err`;
+/// the caller then discards `w`.
 pub fn emitModule(
     gpa: std.mem.Allocator,
     w: *ir.Writer,
@@ -378,9 +397,10 @@ pub fn emitModule(
     layout: pe32.Layout,
     vas: []const u32,
     starts: []const u32,
+    switches: []const cfg_graph.Switch,
     err: *std.Io.Writer,
 ) bool {
-    emitModuleBody(gpa, w, bytes, layout, vas, starts, err) catch |e| {
+    emitModuleBody(gpa, w, bytes, layout, vas, starts, switches, err) catch |e| {
         if (e != error.Refused) err.print("lift: cannot build the module text ({s})\n", .{@errorName(e)}) catch {};
         return false;
     };
@@ -388,7 +408,8 @@ pub fn emitModule(
 }
 
 /// Every function in `vas` is built as a CFG over `starts` (the function starts `analyze` found)
-/// and emitted in order. A tail target that no function of this module defines is declared once.
+/// and emitted in order. A tail target or direct callee that no function of this module defines
+/// is declared once.
 fn emitModuleBody(
     gpa: std.mem.Allocator,
     w: *ir.Writer,
@@ -396,6 +417,7 @@ fn emitModuleBody(
     layout: pe32.Layout,
     vas: []const u32,
     starts: []const u32,
+    switches: []const cfg_graph.Switch,
     err: *std.Io.Writer,
 ) EmitError!void {
     try w.comment("pe-recomp lift, profile recomp32, integer, flag and control-flow forms");
@@ -412,6 +434,7 @@ fn emitModuleBody(
             .code_va = range.va,
             .function_va = va,
             .starts = starts,
+            .switches = switches,
         }, &diag) catch |e| return reportCfg(err, va, e, diag);
         defer g.deinit(gpa);
         try emit.emitFunction(gpa, w, &g, &tails, err);

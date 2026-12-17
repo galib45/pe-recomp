@@ -119,12 +119,28 @@ static void load_image(const unsigned char *img, size_t n, unsigned char *guest)
     }
 }
 
-static recomp_func_t find_fn(uint32_t va) {
+/* The dispatch lookup a lifted indirect call or jump names (recomp_types.h recomp_lookup). */
+recomp_func_t recomp_lookup(uint32_t va) {
     for (unsigned i = 0; i < recomp_dispatch_count; i++) {
         if (recomp_dispatch_table[i].va == va) return recomp_dispatch_table[i].fn;
     }
     return NULL;
 }
+
+/* The back-edge counter and yield hook a lifted loop names (recomp_types.h). The hook is NULL
+ * until Task 2 installs a counting one. */
+uint32_t g_backedges;
+void (*recomp_yield_hook)(void) = NULL;
+
+/* An indirect transfer whose target is not a dispatch entry (plan 05): the run stops here with
+ * status 3 and the VA on stdout, rather than jumping anywhere. */
+void pe_recomp_unresolved(uint32_t va) {
+    printf("unresolved 0x%08X\n", va);
+    fflush(stdout);
+    exit(3);
+}
+
+static recomp_func_t find_fn(uint32_t va) { return recomp_lookup(va); }
 
 int main(int argc, char **argv) {
     if (argc != 2) {

@@ -144,6 +144,8 @@ const Ctx = struct {
     insn: *const decode.Insn,
     err: *std.Io.Writer,
     opsize16: bool,
+    /// VA of the function being lifted: a call restores g_cur_func to it.
+    func_va: u32 = 0,
 
     fn mnem(self: Ctx) []const u8 {
         return decode.mnemonic(self.insn);
@@ -177,12 +179,13 @@ const Ctx = struct {
 pub fn lowerInsn(
     w: *ir.Writer,
     va: u32,
+    func_va: u32,
     bytes: []const u8,
     insn: *const decode.Insn,
     err: *std.Io.Writer,
 ) Error!Step {
     const pre = scanPrefixes(bytes);
-    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = pre.opsize16 };
+    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = pre.opsize16, .func_va = func_va };
     const mnem = decode.mnemonic(insn);
     if (pre.problem) |why| return ctx.refuse(why);
 
@@ -194,8 +197,7 @@ pub fn lowerInsn(
 
     if (std.mem.eql(u8, mnem, "nop")) return .next;
     if (std.mem.eql(u8, mnem, "ret")) return lowerRet(&ctx);
-    // Calls are plan 05's work (direct, indirect and table-form). Named here so the refusal says so.
-    if (std.mem.eql(u8, mnem, "call")) return ctx.refuseText("call (Phase 4 plan 05)");
+    if (std.mem.eql(u8, mnem, "call")) return lowerCall(&ctx);
     if (std.mem.eql(u8, mnem, "mov")) {
         try lowerMov(&ctx);
         return .next;
@@ -411,6 +413,51 @@ fn lowerRet(ctx: *Ctx) Error!Step {
     const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 + extra });
     try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
     return .ret;
+}
+
+/// True for `call rel32`: the callee is the branch target, and the caller must check it is a start.
+pub fn isDirectCall(insn: *const decode.Insn) bool {
+    return std.mem.eql(u8, decode.mnemonic(insn), "call") and insn.has_branch_target != 0;
+}
+
+/// `call rel32` to a function start (profile.emitCall) or `call r/m32` through the dispatch lookup
+/// (profile.emitIndirectCall). The indirect target is read before esp moves.
+fn lowerCall(ctx: *Ctx) Error!Step {
+    if (ctx.opsize16) return ctx.refuse("16-bit call is not supported yet");
+    if (ctx.insn.has_branch_target != 0) {
+        try profile.emitCall(ctx.w, ctx.func_va, ctx.insn.branch_target);
+        return .next;
+    }
+    const t = try indirectValue(ctx);
+    try profile.emitIndirectCall(ctx.w, ctx.func_va, t);
+    return .next;
+}
+
+/// The 32-bit value of an indirect transfer's operand: a register, or a dword in guest memory.
+fn indirectValue(ctx: *Ctx) Error!Val {
+    const op = try ctx.operand(0);
+    if (op.type == decode.operand_immediate) return ctx.refuse("indirect target is an immediate");
+    const loc = try resolve(ctx, op);
+    return readLoc(ctx, loc, 32);
+}
+
+/// The target value of an indirect `jmp` that is not a table switch (profile.emitIndirectTail).
+pub fn indirectJumpTarget(w: *ir.Writer, va: u32, insn: *const decode.Insn, err: *std.Io.Writer) Error!Val {
+    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false };
+    return indirectValue(&ctx);
+}
+
+/// `jmp [table + idx*4]` with a resolved table (plan 05): read the target dword from guest memory
+/// at run time, then switch over `targets` (profile.emitSwitch). The address wraps at 32 bits.
+pub fn lowerSwitch(w: *ir.Writer, va: u32, insn: *const decode.Insn, targets: []const u32, err: *std.Io.Writer) Error!void {
+    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false };
+    const op = try ctx.operand(0);
+    if (op.type != decode.operand_memory) return ctx.refuse("table switch needs a memory operand");
+    const ea = try effectiveAddress(&ctx, op);
+    const p = try guestPtr(w, ea);
+    const t = w.tmp();
+    try w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, p });
+    try profile.emitSwitch(w, .{ .tmp = t }, targets);
 }
 
 /// The unsigned 16-bit immediate of `ret imm16`, or 0 for a plain ret. The first immediate

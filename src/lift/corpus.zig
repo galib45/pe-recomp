@@ -314,7 +314,7 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
     defer w.deinit();
     var lift_err = std.Io.Writer.Allocating.init(gpa);
     defer lift_err.deinit();
-    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &lift_err.writer)) {
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &.{}, &lift_err.writer)) {
         std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
         return error.LiftRefused;
     }
@@ -487,7 +487,7 @@ test "lifted corpus output has no poison-generating keyword, and every ret publi
     defer w.deinit();
     var lift_err = std.Io.Writer.Allocating.init(gpa);
     defer lift_err.deinit();
-    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &lift_err.writer)) {
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &.{}, &lift_err.writer)) {
         std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
         return error.LiftRefused;
     }
