@@ -6,12 +6,14 @@ const protect = @import("pe/protect.zig");
 const rebase = @import("pe/rebase.zig");
 const relocs = @import("pe/relocs.zig");
 const config = @import("config/config.zig");
-const decode = @import("x86/decode.zig");
 const ir = @import("lift/ir.zig");
 const manifest = @import("lift/manifest.zig");
 const profile = @import("lift/profile_recomp32.zig");
 const alu = @import("lift/alu.zig");
-const x86 = @import("lift/x86.zig");
+const cfg_graph = @import("lift/cfg.zig");
+const emit = @import("lift/emit.zig");
+const inputs = @import("analyze/inputs.zig");
+const discover = @import("analyze/discover.zig");
 
 /// Usage line shared by every refusal of `lift`.
 pub const usage = "usage: pe-recomp lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--out <dir>]";
@@ -141,10 +143,47 @@ pub fn runWith(
     // The function VA is given in the input's coordinates; the code is emitted at VA + delta.
     const emitted_va = opts.function_va +% rebased.delta;
 
+    // The function must be a start that `analyze` reports on the rebased copy (plan 04-04).
+    // The config names VAs in the input's coordinates, so its lists move by the same delta.
+    var shifted = ShiftedConfig.init(gpa, if (cfg_holder) |*c| c else null, rebased.delta) catch {
+        err.print("lift: out of memory\n", .{}) catch {};
+        return 1;
+    };
+    defer shifted.deinit(gpa);
+    var built = inputs.fromLayout(gpa, rebased.bytes, rlayout, .{
+        .entry_points = shifted.entry,
+        .seeds = shifted.seeds,
+        .skip_ranges = shifted.skip,
+    }) catch |e| {
+        err.print("lift: {s}: rejected: analysis inputs ({s})\n", .{ opts.path, @errorName(e) }) catch {};
+        return 1;
+    };
+    defer built.deinit(gpa);
+    var analysis = discover.discover(gpa, built.inputs) catch |e| {
+        err.print("lift: {s}: discovery failed: {s}\n", .{ opts.path, @errorName(e) }) catch {};
+        return 1;
+    };
+    defer analysis.deinit(gpa);
+    var starts: std.ArrayList(u32) = .empty;
+    defer starts.deinit(gpa);
+    var is_start = false;
+    for (analysis.functions) |f| {
+        starts.append(gpa, f.va) catch {
+            err.print("lift: out of memory\n", .{}) catch {};
+            return 1;
+        };
+        if (f.va == emitted_va) is_start = true;
+    }
+    if (!is_start) {
+        err.print("lift: 0x{x:0>8}: not a function start found by analyze\n", .{opts.function_va}) catch {};
+        return 1;
+    }
+
     // Emit the module in memory. Nothing reaches disk until the whole lift succeeds.
     var w = ir.Writer.init(gpa);
     defer w.deinit();
-    if (!emitModule(&w, rebased.bytes, rlayout, &.{emitted_va}, err)) return 1;
+    const vas = [_]u32{emitted_va};
+    if (!emitModule(gpa, &w, rebased.bytes, rlayout, &vas, starts.items, err)) return 1;
 
     var name_buf: [8]u8 = undefined;
     const va_text = ir.va8(&name_buf, emitted_va);
@@ -326,101 +365,128 @@ fn outInsideInputFolder(io: std.Io, gpa: std.mem.Allocator, exe: []const u8, out
         std.fs.path.isSep(out_abs[in_dir.len]);
 }
 
-const EmitError = std.Io.Writer.Error || error{Refused};
+const EmitError = std.Io.Writer.Error || std.mem.Allocator.Error || error{Refused};
 
 /// Emit one recomp32 module holding a `define` for each function VA in `vas`, after a
 /// single prelude. Used by the CLI (one VA) and by the corpus runner (many). `vas` are in the
 /// coordinates of `bytes` and `layout`. Returns false after printing a refusal to `err`; the
 /// caller then discards `w`.
 pub fn emitModule(
+    gpa: std.mem.Allocator,
     w: *ir.Writer,
     bytes: []const u8,
     layout: pe32.Layout,
     vas: []const u32,
+    starts: []const u32,
     err: *std.Io.Writer,
 ) bool {
-    emitModuleBody(w, bytes, layout, vas, err) catch |e| {
+    emitModuleBody(gpa, w, bytes, layout, vas, starts, err) catch |e| {
         if (e != error.Refused) err.print("lift: cannot build the module text ({s})\n", .{@errorName(e)}) catch {};
         return false;
     };
     return true;
 }
 
+/// Every function in `vas` is built as a CFG over `starts` (the function starts `analyze` found)
+/// and emitted in order. A tail target that no function of this module defines is declared once.
 fn emitModuleBody(
+    gpa: std.mem.Allocator,
     w: *ir.Writer,
     bytes: []const u8,
     layout: pe32.Layout,
     vas: []const u32,
+    starts: []const u32,
     err: *std.Io.Writer,
 ) EmitError!void {
-    try w.comment("pe-recomp lift, profile recomp32, straight-line integer form");
+    try w.comment("pe-recomp lift, profile recomp32, integer, flag and control-flow forms");
     try profile.emitPrelude(w);
     try alu.emitDeclares(w);
+    var tails: std.ArrayList(u32) = .empty;
+    defer tails.deinit(gpa);
     for (vas) |va| {
         w.next_tmp = 0;
         const range = try codeRange(bytes, layout, va, err);
-        try emitFunction(w, bytes, range.start, range.end, va, err);
+        var diag: cfg_graph.Diag = .{};
+        var g = cfg_graph.build(gpa, .{
+            .code = range.bytes,
+            .code_va = range.va,
+            .function_va = va,
+            .starts = starts,
+        }, &diag) catch |e| return reportCfg(err, va, e, diag);
+        defer g.deinit(gpa);
+        try emit.emitFunction(gpa, w, &g, &tails, err);
+    }
+    std.mem.sort(u32, tails.items, {}, std.sort.asc(u32));
+    var last: ?u32 = null;
+    for (tails.items) |t| {
+        if (last != null and last.? == t) continue;
+        last = t;
+        if (std.mem.indexOfScalar(u32, vas, t) != null) continue;
+        try profile.emitDeclare(w, t);
     }
 }
 
-const CodeRange = struct { start: usize, end: usize };
+/// Print the one-line reason for a CFG refusal and return the refused error.
+fn reportCfg(err: *std.Io.Writer, function_va: u32, e: cfg_graph.Error, diag: cfg_graph.Diag) EmitError {
+    switch (e) {
+        error.OutOfMemory => err.print("lift: out of memory\n", .{}) catch {},
+        error.TooLarge => err.print("lift: 0x{x:0>8}: function has more than {d} reachable instructions\n", .{ function_va, cfg_graph.max_instructions }) catch {},
+        error.Inconsistent => err.print("lift: 0x{x:0>8}: internal: control-flow graph is inconsistent\n", .{function_va}) catch {},
+        else => err.print("lift: 0x{x:0>8}: {s}\n", .{ diag.va, diag.reason }) catch {},
+    }
+    return error.Refused;
+}
 
-/// File-offset range of the executable, file-backed section that holds `va`.
+/// The config lists, shifted from the input's coordinates to the rebased copy's. Owned copies, so
+/// the analysis never reads a config slice after a shift is needed.
+const ShiftedConfig = struct {
+    entry: []u32,
+    seeds: []u32,
+    skip: []config.Range,
+
+    fn init(gpa: std.mem.Allocator, c: ?*const config.Config, delta: u32) std.mem.Allocator.Error!ShiftedConfig {
+        const entry = try gpa.alloc(u32, if (c) |cc| cc.entry_points.len else 0);
+        errdefer gpa.free(entry);
+        const seeds = try gpa.alloc(u32, if (c) |cc| cc.seeds.len else 0);
+        errdefer gpa.free(seeds);
+        const skip = try gpa.alloc(config.Range, if (c) |cc| cc.skip_ranges.len else 0);
+        if (c) |cc| {
+            for (cc.entry_points, entry) |v, *o| o.* = v +% delta;
+            for (cc.seeds, seeds) |v, *o| o.* = v +% delta;
+            for (cc.skip_ranges, skip) |r, *o| o.* = .{ .start = r.start +% delta, .end = r.end +% delta };
+        }
+        return .{ .entry = entry, .seeds = seeds, .skip = skip };
+    }
+
+    fn deinit(self: *ShiftedConfig, gpa: std.mem.Allocator) void {
+        gpa.free(self.entry);
+        gpa.free(self.seeds);
+        gpa.free(self.skip);
+    }
+};
+
+/// The file-backed code of the executable section that holds `va`: the same clamp `analyze` uses
+/// (virtual size, raw size and the file length), and the VA of its first byte. The CFG reads only
+/// these bytes, so a branch outside them is refused.
+const CodeRange = struct { bytes: []const u8, va: u32 };
+
 fn codeRange(bytes: []const u8, layout: pe32.Layout, va: u32, err: *std.Io.Writer) error{Refused}!CodeRange {
     if (va < layout.image_base) return refuseOutside(err, va);
     const rva = va - layout.image_base;
     const idx = pe32.sectionForRva(layout.sections, rva) orelse return refuseOutside(err, va);
     const sec = layout.sections[idx];
     if (!pe32.isExecutable(sec.characteristics) or !pe32.hasFileBytes(sec)) return refuseOutside(err, va);
-    const start_u32 = pe32.rvaToOffset(layout.sections, rva) orelse return refuseOutside(err, va);
-    const sec_end: u64 = @as(u64, sec.pointer_to_raw_data) + sec.size_of_raw_data;
-    const bytes_end: u64 = bytes.len;
-    const file_end: u64 = @min(sec_end, bytes_end);
-    return .{ .start = @as(usize, start_u32), .end = @intCast(file_end) };
+    const file_off: usize = sec.pointer_to_raw_data;
+    const code_len = @min(
+        @as(usize, pe32.effectiveSectionSize(sec)),
+        @min(@as(usize, sec.size_of_raw_data), bytes.len -| file_off),
+    );
+    return .{ .bytes = bytes[file_off .. file_off + code_len], .va = layout.image_base +% sec.virtual_address };
 }
 
 fn refuseOutside(err: *std.Io.Writer, va: u32) error{Refused} {
     err.print("lift: 0x{x:0>8}: outside executable file-backed code\n", .{va}) catch {};
     return error.Refused;
-}
-
-/// Decode the straight-line function at file range [start_off, file_end) and emit it.
-fn emitFunction(
-    w: *ir.Writer,
-    bytes: []const u8,
-    start_off: usize,
-    file_end: usize,
-    va: u32,
-    err: *std.Io.Writer,
-) EmitError!void {
-    try w.line("; function 0x{X:0>8}", .{va});
-    try profile.emitFunctionHeader(w, va);
-    try profile.emitEntry(w, va);
-    try profile.emitBlockLabel(w, va);
-
-    var cur_va = va;
-    var off: usize = start_off;
-    while (true) {
-        if (off >= file_end) {
-            err.print("lift: 0x{x:0>8}: runs past the end of its section before a ret\n", .{cur_va}) catch {};
-            return error.Refused;
-        }
-        const result = decode.decodeOne(bytes[off..file_end], cur_va);
-        if (!result.ok) {
-            err.print("lift: 0x{x:0>8}: undecodable, status 0x{x}\n", .{ cur_va, result.insn.status }) catch {};
-            return error.Refused;
-        }
-        const insn = result.insn;
-        const len: usize = insn.length;
-        const step = try x86.lowerInsn(w, cur_va, bytes[off .. off + len], &insn, err);
-        if (step == .ret) {
-            try profile.emitExit(w);
-            try profile.emitFunctionFooter(w);
-            return;
-        }
-        cur_va += @intCast(len);
-        off += len;
-    }
 }
 
 /// True when any line starts with `target triple` or `target datalayout`.

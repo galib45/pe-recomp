@@ -5,6 +5,7 @@ const protect = @import("pe/protect.zig");
 const relocs = @import("pe/relocs.zig");
 const config = @import("config/config.zig");
 const discover = @import("analyze/discover.zig");
+const inputs = @import("analyze/inputs.zig");
 
 /// `analyze <exe> [--config <file>]`: find the functions in the executable's code
 /// section, from the entry point, direct calls, relocation-marked data words and the
@@ -130,75 +131,37 @@ fn analyzeBytes(
         skip_ranges = c.skip_ranges;
     }
 
-    // The code section is the executable section that contains the entry point.
-    const idx = pe32.sectionForRva(layout.sections, layout.entry_rva) orelse {
-        err.print("analyze: {s}: rejected: entry point outside .text\n", .{path}) catch {};
-        return 1;
-    };
-    const sec = layout.sections[idx];
-    if (!pe32.isExecutable(sec.characteristics)) {
-        err.print("analyze: {s}: rejected: entry point outside .text\n", .{path}) catch {};
-        return 1;
-    }
-    if (!pe32.hasFileBytes(sec)) {
-        err.print("analyze: {s}: rejected: code section {s} has no file bytes\n", .{ path, sec.name }) catch {};
-        return 1;
-    }
-
-    // Code bytes: the section's file bytes, clamped to the virtual size, the raw size
-    // and the file length. Bytes past the raw data are not in the file.
-    const file_off: usize = sec.pointer_to_raw_data;
-    const code_len = @min(
-        @as(usize, pe32.effectiveSectionSize(sec)),
-        @min(@as(usize, sec.size_of_raw_data), bytes.len -| file_off),
-    );
-    const code = bytes[file_off .. file_off + code_len];
-    const code_va = layout.image_base +% sec.virtual_address;
-    const entry_va = layout.image_base +% layout.entry_rva;
-
-    // IAT range (data directory 12) for import-slot detection.
-    // If directory 12 is not present, fall back to the .idata section range.
-    const iat_dir = pe32.directory(layout.dirs, 12);
-    var iat_va_start: u32 = 0;
-    var iat_va_end: u32 = 0;
-    if (iat_dir.rva != 0 and iat_dir.size != 0) {
-        iat_va_start = layout.image_base +% iat_dir.rva;
-        iat_va_end = layout.image_base +% iat_dir.rva + iat_dir.size;
-    } else {
-        // Fall back to .idata section if present
-        for (layout.sections) |s| {
-            if (std.mem.eql(u8, s.name, ".idata") and pe32.hasFileBytes(s)) {
-                iat_va_start = layout.image_base +% s.virtual_address;
-                iat_va_end = iat_va_start + pe32.effectiveSectionSize(s);
-                break;
-            }
-        }
-    }
-
-    // Every HIGHLOW site, sorted. A malformed relocation block is a rejection, not a
-    // silent skip: the relocation table is untrusted input.
-    const sites = relocs.highlowSites(gpa, bytes, layout) catch |e| {
-        err.print("analyze: {s}: rejected: {s}\n", .{ path, relocs.reason(e) }) catch {};
-        return 1;
-    };
-    defer gpa.free(sites);
-
-    var analysis = discover.discover(gpa, .{
-        .code = code,
-        .code_va = code_va,
-        .image_base = layout.image_base,
-        .entry_va = entry_va,
-        .file = bytes,
-        .sections = layout.sections,
-        .highlow_sites = sites,
+    // Code section, code bytes, IAT range and HIGHLOW sites: built by the shared helper, which
+    // `lift` also uses. Its refusals keep the messages analyze has always printed.
+    var built = inputs.fromLayout(gpa, bytes, layout, .{
         .entry_points = entry_points,
         .seeds = seeds,
         .skip_ranges = skip_ranges,
-        .iat_va_start = iat_va_start,
-        .iat_va_end = iat_va_end,
-    }) catch |e| {
+    }) catch |e| switch (e) {
+        error.EntryOutsideText => {
+            err.print("analyze: {s}: rejected: entry point outside .text\n", .{path}) catch {};
+            return 1;
+        },
+        error.CodeNoFileBytes => {
+            const idx = pe32.sectionForRva(layout.sections, layout.entry_rva).?;
+            err.print("analyze: {s}: rejected: code section {s} has no file bytes\n", .{ path, layout.sections[idx].name }) catch {};
+            return 1;
+        },
+        error.OutOfMemory => {
+            err.print("analyze: {s}: rejected: {s}\n", .{ path, relocs.reason(error.OutOfMemory) }) catch {};
+            return 1;
+        },
+        error.BlockInvalid => {
+            err.print("analyze: {s}: rejected: {s}\n", .{ path, relocs.reason(error.BlockInvalid) }) catch {};
+            return 1;
+        },
+    };
+    defer built.deinit(gpa);
+
+    var analysis = discover.discover(gpa, built.inputs) catch |e| {
         if (e == error.EntryOutsideCode) {
-            err.print("analyze: {s}: rejected: entry point is past the file bytes of section {s}\n", .{ path, sec.name }) catch {};
+            const idx = pe32.sectionForRva(layout.sections, layout.entry_rva).?;
+            err.print("analyze: {s}: rejected: entry point is past the file bytes of section {s}\n", .{ path, layout.sections[idx].name }) catch {};
             return 1;
         }
         err.print("analyze: {s}: discovery failed: {s}\n", .{ path, @errorName(e) }) catch {};

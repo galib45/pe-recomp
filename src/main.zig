@@ -55,6 +55,8 @@ test {
     _ = @import("lift/x86.zig");
     _ = @import("lift/manifest.zig");
     _ = @import("lift/profile_recomp32.zig");
+    _ = @import("lift/cfg.zig");
+    _ = @import("lift/emit.zig");
     _ = @import("lift/corpus.zig");
     _ = @import("pe/pe32.zig");
     _ = @import("pe/imports.zig");
@@ -65,6 +67,7 @@ test {
     _ = @import("disasm.zig");
     _ = @import("analyze.zig");
     _ = @import("analyze/discover.zig");
+    _ = @import("analyze/inputs.zig");
     _ = @import("analyze/tables.zig");
     _ = @import("analyze/probe.zig");
     _ = @import("analyze/probe_test.zig");

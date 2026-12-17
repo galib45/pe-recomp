@@ -58,16 +58,38 @@ pub fn emitEntry(w: *ir.Writer, start_va: u32) !void {
     try flags.emitEntryUnpack(w, start_va);
 }
 
-/// Exit: store every register back to its global, publish the flags, then `ret void`.
-/// The caller closes the function with `emitFunctionFooter`.
-pub fn emitExit(w: *ir.Writer) !void {
+/// Store every register from its alloca to its global, the first half of every exit and tail.
+fn emitStoreRegs(w: *ir.Writer) !void {
     for (reg_names) |name| {
         const t = w.tmp();
         try w.line("  %t{d} = load i32, ptr %r_{s}, align 4", .{ t, name });
         try w.line("  store i32 %t{d}, ptr @g_{s}, align 4", .{ t, name });
     }
+}
+
+/// Exit: store every register back to its global, publish the flags, then `ret void`.
+/// The caller closes the function with `emitFunctionFooter`.
+pub fn emitExit(w: *ir.Writer) !void {
+    try emitStoreRegs(w);
     try flags.emitPublish(w);
     try w.line("  ret void", .{});
+}
+
+/// Tail call to another function start: the same publication as an exit (registers, then the
+/// flags), then `musttail` to `sub_<target>` and `ret void`. The callee reads the state from the
+/// globals on its own entry, so nothing else crosses the call.
+pub fn emitTail(w: *ir.Writer, target: u32) !void {
+    try emitStoreRegs(w);
+    try flags.emitPublish(w);
+    var buf: [8]u8 = undefined;
+    try w.line("  musttail call void @sub_{s}()", .{ir.va8(&buf, target)});
+    try w.line("  ret void", .{});
+}
+
+/// `declare void @sub_<VA8>()` for a tail target this module does not define.
+pub fn emitDeclare(w: *ir.Writer, target: u32) !void {
+    var buf: [8]u8 = undefined;
+    try w.line("declare void @sub_{s}()", .{ir.va8(&buf, target)});
 }
 
 pub fn emitFunctionFooter(w: *ir.Writer) !void {

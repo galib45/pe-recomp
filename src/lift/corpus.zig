@@ -80,7 +80,71 @@ pub const cases = [_]Case{
     .{ .name = "seta_cl", .bytes = &.{ 0x0F, 0x97, 0xC1, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "setl_dl", .bytes = &.{ 0x0F, 0x9C, 0xC2, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "nop_ret", .bytes = &.{ 0x90, 0xC3 }, .flag_mask = mask_arith },
+    // Control flow (plan 04-04). Each case's index in `cases` is the number the jump displacements
+    // below name; `control_first` is the index of the first control case (checked after the table).
+    .{ .name = "diamond_cmp_jg", .bytes = &diamond_bytes, .flag_mask = mask_arith },
+    .{ .name = "loop_sum_jz_jnz", .bytes = &loop_sum_bytes, .flag_mask = mask_logic },
+    .{ .name = "loop_insn_jecxz", .bytes = &loop_insn_bytes, .flag_mask = mask_logic },
+    .{ .name = "jecxz_skip_inc", .bytes = &jecxz_skip_bytes, .flag_mask = mask_logic },
+    .{ .name = "ret_imm16_8", .bytes = &.{ 0xC2, 0x08, 0x00 }, .flag_mask = mask_arith },
+    .{ .name = "tail_jmp_add11", .bytes = &tail_jmp_bytes, .flag_mask = mask_arith },
+    .{ .name = "fall_tail_inc16", .bytes = &fall_tail_bytes, .flag_mask = mask_arith },
+    .{ .name = "add_11_ret", .bytes = &.{ 0x83, 0xC0, 0x11, 0xC3 }, .flag_mask = mask_arith },
+} ++ cond_cases;
+
+/// Index of the first control-flow case in `cases`.
+const control_first: usize = 47;
+
+comptime {
+    std.debug.assert(cases.len == control_first + 8 + 18);
+}
+
+/// Conditional branches (plan 04-04): one case per jcc condition code (the sixteen names in x86
+/// order), then loope and loopne. Each compares eax with ecx (or sets the flags with `inc`), skips
+/// or runs one `inc eax` on the branch, and returns. The loop forms OR the counter with 1 first, so
+/// the count is 1..7 and never 2^32.
+const cond_names = [16][]const u8{ "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja", "js", "jns", "jp", "jnp", "jl", "jge", "jle", "jg" };
+const cond_bytes: [16][6]u8 = blk: {
+    var b: [16][6]u8 = undefined;
+    for (0..16) |cc| b[cc] = .{ 0x39, 0xC8, @as(u8, 0x70) + @as(u8, @intCast(cc)), 0x01, 0x40, 0xC3 };
+    break :blk b;
 };
+const loope_bytes = [_]u8{ 0x83, 0xE1, 0x07, 0x83, 0xC9, 0x01, 0x40, 0xE1, 0xFD, 0xC3 };
+const loopne_bytes = [_]u8{ 0x83, 0xE1, 0x07, 0x83, 0xC9, 0x01, 0x40, 0xE0, 0xFD, 0xC3 };
+const cond_cases = blk: {
+    var out: [18]Case = undefined;
+    for (0..16) |cc| out[cc] = .{ .name = cond_names[cc], .bytes = &cond_bytes[cc], .flag_mask = mask_arith };
+    out[16] = .{ .name = "loope_body", .bytes = &loope_bytes, .flag_mask = mask_arith };
+    out[17] = .{ .name = "loopne_body", .bytes = &loopne_bytes, .flag_mask = mask_arith };
+    break :blk out;
+};
+
+/// Image VA of the case at index `k`: the same placement as `caseVa`, usable at comptime.
+fn caseVaAt(comptime k: usize) u32 {
+    return image_base + text_rva + case_stride * @as(u32, k);
+}
+
+/// `E9 rel32` from the case at index `from` to the case at index `to` (a near jump with the
+/// displacement measured from the end of the five-byte instruction).
+fn jmpRel32(comptime from: usize, comptime to: usize) [5]u8 {
+    const rel: u32 = caseVaAt(to) -% (caseVaAt(from) + 5);
+    return .{ 0xE9, @truncate(rel), @truncate(rel >> 8), @truncate(rel >> 16), @truncate(rel >> 24) };
+}
+
+// Diamond: cmp eax, ecx; jg taken; mov dl, 1; jmp join; taken: mov dl, 2; join: ret.
+const diamond_bytes = [_]u8{ 0x39, 0xC8, 0x7F, 0x04, 0xB2, 0x01, 0xEB, 0x02, 0xB2, 0x02, 0xC3 };
+// Bounded loop: the counter is masked to 0..63 first, and a test guards the first iteration.
+// and ecx, 0x3f; xor eax, eax; test ecx, ecx; jz done; body: add eax, ecx; dec ecx; jnz body; done: ret.
+// Mask logic: the jz path ends with test (AF undefined), so AF is left out of the compare.
+const loop_sum_bytes = [_]u8{ 0x83, 0xE1, 0x3F, 0x31, 0xC0, 0x85, 0xC9, 0x74, 0x05, 0x01, 0xC8, 0x49, 0x75, 0xFB, 0xC3 };
+// loop form: and ecx, 0x1f; xor eax, eax; jecxz done; body: inc eax; loop body; done: ret.
+const loop_insn_bytes = [_]u8{ 0x83, 0xE1, 0x1F, 0x31, 0xC0, 0xE3, 0x03, 0x40, 0xE2, 0xFD, 0xC3 };
+// jecxz skip: and ecx, 0x1f; jecxz over the inc; inc eax; ret.
+const jecxz_skip_bytes = [_]u8{ 0x83, 0xE1, 0x1F, 0xE3, 0x01, 0x40, 0xC3 };
+// Tail jump to the add_11_ret case (index control_first + 7); the jump is the whole function.
+const tail_jmp_bytes = jmpRel32(control_first + 5, control_first + 7);
+// Fall-through tail: sixteen inc eax fill the slot, so the last one falls into the next case.
+const fall_tail_bytes: [16]u8 = @splat(0x40);
 
 /// Writable `.data` section that the memory cases read and write: RVA 0x2000, so its linked VA
 /// is 0x00402000. The case bytes above name addresses 0x00402010 and 0x00402012 directly.
@@ -250,7 +314,7 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
     defer w.deinit();
     var lift_err = std.Io.Writer.Allocating.init(gpa);
     defer lift_err.deinit();
-    if (!lift.emitModule(&w, image, layout, &vas, &lift_err.writer)) {
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &lift_err.writer)) {
         std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
         return error.LiftRefused;
     }
@@ -356,6 +420,11 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
             std.debug.print("lift corpus: esp not balanced in case {s} vector {d}: {s}\n", .{ cases[ci].name, index % vectors_per_case, la });
             return error.StackUnbalanced;
         }
+        // ret 8 pops its return address and 8 bytes more, so esp ends 8 bytes above where it started.
+        if (std.mem.eql(u8, cases[ci].name, "ret_imm16_8") and espDelta(la) != 8) {
+            std.debug.print("lift corpus: ret 8 esp_delta is not 8 in vector {d}: {s}\n", .{ index % vectors_per_case, la });
+            return error.RetImmediateWrong;
+        }
         index += 1;
     }
     const expected = vectors_per_case * cases.len;
@@ -373,12 +442,17 @@ fn isStackCase(name: []const u8) bool {
 
 /// True when the result line's esp_delta (the eighth field) is 0.
 fn espBalanced(line: []const u8) bool {
+    return espDelta(line) == 0;
+}
+
+/// The result line's esp_delta (the eighth field), signed decimal; null when the line has no such field.
+fn espDelta(line: []const u8) ?i64 {
     var it = std.mem.tokenizeScalar(u8, line, ' ');
     var field: usize = 0;
     while (it.next()) |tok| : (field += 1) {
-        if (field == 7) return std.mem.eql(u8, tok, "0");
+        if (field == 7) return std.fmt.parseInt(i64, tok, 10) catch null;
     }
-    return false;
+    return null;
 }
 
 fn isIdentByte(c: u8) bool {
@@ -413,7 +487,7 @@ test "lifted corpus output has no poison-generating keyword, and every ret publi
     defer w.deinit();
     var lift_err = std.Io.Writer.Allocating.init(gpa);
     defer lift_err.deinit();
-    if (!lift.emitModule(&w, image, layout, &vas, &lift_err.writer)) {
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &lift_err.writer)) {
         std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
         return error.LiftRefused;
     }
@@ -428,10 +502,11 @@ test "lifted corpus output has no poison-generating keyword, and every ret publi
     }
     try testing.expect(std.mem.indexOf(u8, text, "target triple") == null);
 
-    // Each function has one ret, and it publishes the flags before returning.
+    // Each function has at least one exit, and every `ret void` (an exit or a tail call) is
+    // preceded by the flag publication. A function may have several exits or tails (plan 04-04).
     const rets = std.mem.count(u8, text, "  ret void\n");
     const publishes = std.mem.count(u8, text, "store i32 8, ptr @g_flag_k, align 4\n");
-    try testing.expectEqual(vas.len, rets);
+    try testing.expect(rets >= vas.len);
     try testing.expectEqual(rets, publishes);
 }
 

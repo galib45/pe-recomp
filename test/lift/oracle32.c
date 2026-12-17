@@ -66,6 +66,10 @@ __asm__(
     "  movl %esp, guest_esp_before\n"
     "  call *guest_target\n"
     "  movl %esp, guest_esp_after\n"
+    /* A callee that pops its arguments (ret imm16) leaves esp moved. Restore it to the value it had
+     * before the call, so the saved registers below are read from the right slots. For a balanced
+     * callee this is a no-op. */
+    "  movl guest_esp_before, %esp\n"
     "  pushfl\n"
     "  popl guest_out+28\n"
     "  movl %eax, guest_out+0\n"

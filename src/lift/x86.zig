@@ -88,12 +88,12 @@ fn aluOf(mnem: []const u8) ?alu.Op {
 
 /// Legacy prefixes in front of one instruction. `problem` names the first prefix this plan
 /// does not lower. 0x66 (operand size) is read through `opsize16`; 0x3E (ds) is the flat default.
-const Prefixes = struct {
+pub const Prefixes = struct {
     opsize16: bool = false,
     problem: ?[]const u8 = null,
 };
 
-fn scanPrefixes(bytes: []const u8) Prefixes {
+pub fn scanPrefixes(bytes: []const u8) Prefixes {
     var out: Prefixes = .{};
     for (bytes) |b| {
         switch (b) {
@@ -160,6 +160,12 @@ const Ctx = struct {
         return error.Refused;
     }
 
+    /// Refuse with a fixed text that already names the form (for example `call (Phase 4 plan 05)`).
+    fn refuseText(self: Ctx, text: []const u8) Error {
+        self.err.print("lift: 0x{x:0>8}: unsupported {s}\n", .{ self.va, text }) catch {};
+        return error.Refused;
+    }
+
     fn operand(self: Ctx, i: usize) Error!decode.PeOperand {
         return decode.operand(self.insn, i) orelse self.refuse("missing operand");
     }
@@ -188,6 +194,8 @@ pub fn lowerInsn(
 
     if (std.mem.eql(u8, mnem, "nop")) return .next;
     if (std.mem.eql(u8, mnem, "ret")) return lowerRet(&ctx);
+    // Calls are plan 05's work (direct, indirect and table-form). Named here so the refusal says so.
+    if (std.mem.eql(u8, mnem, "call")) return ctx.refuseText("call (Phase 4 plan 05)");
     if (std.mem.eql(u8, mnem, "mov")) {
         try lowerMov(&ctx);
         return .next;
@@ -394,14 +402,85 @@ fn writeLoc(ctx: *Ctx, loc: Loc, width: u8, v: Val) Error!void {
     }
 }
 
-/// ret pops the return address: esp = esp + 4 (a plain add, no wrap flags). A ret with an
-/// immediate is a later plan's form.
+/// ret pops the return address and, for `ret imm16`, the immediate too: esp = esp + 4 + imm16
+/// (plain adds, no wrap flags; the immediate is unsigned, so it is masked to 16 bits).
 fn lowerRet(ctx: *Ctx) Error!Step {
-    if (ctx.insn.operand_count_visible != 0) return ctx.refuse("ret with an immediate is not supported yet");
+    const extra = try retImmediate(ctx.insn);
     const old = try loadGpr(ctx.w, esp_index);
-    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 });
+    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 + extra });
     try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
     return .ret;
+}
+
+/// The unsigned 16-bit immediate of `ret imm16`, or 0 for a plain ret. The first immediate
+/// operand is the one Zydis reports; hidden implicit operands (esp, eip) are skipped.
+fn retImmediate(insn: *const decode.Insn) Error!i64 {
+    var i: usize = 0;
+    while (decode.operand(insn, i)) |op| : (i += 1) {
+        if (op.type == decode.operand_immediate) return @intCast(op.imm & 0xFFFF);
+    }
+    return 0;
+}
+
+/// The mnemonic's condition code when it is a jcc (`j` plus a SETcc suffix: jz, jnle, jb ...).
+/// `jmp`, `jecxz`, `jcxz` and the loop family are not jcc forms; see `branchCc`.
+pub fn branchCc(mnem: []const u8) ?u4 {
+    if (mnem.len < 2 or mnem[0] != 'j') return null;
+    const suffix = mnem[1..];
+    if (std.mem.eql(u8, suffix, "mp") or std.mem.eql(u8, suffix, "ecxz") or std.mem.eql(u8, suffix, "cxz")) return null;
+    for (setcc_names) |e| {
+        if (std.mem.eql(u8, e.name[3..], suffix)) return e.cc;
+    }
+    return null;
+}
+
+/// True for every conditional branch form this plan lowers: the 16 jcc forms, the loop family and
+/// jecxz. `jmp` is unconditional and is not in this set.
+pub fn isCondBranch(mnem: []const u8) bool {
+    if (branchCc(mnem) != null) return true;
+    return std.mem.eql(u8, mnem, "loop") or std.mem.eql(u8, mnem, "loope") or
+        std.mem.eql(u8, mnem, "loopne") or std.mem.eql(u8, mnem, "jecxz");
+}
+
+/// Emit the i1 condition of a conditional branch (not the branch itself). jcc reads the flags.
+/// The loop family first decrements ecx, stored with no flag change; jecxz reads ecx unchanged.
+/// loope and loopne also test ZF; loopne tests !ZF.
+pub fn lowerBranchCond(w: *ir.Writer, va: u32, insn: *const decode.Insn, err: *std.Io.Writer) Error!Val {
+    const mnem = decode.mnemonic(insn);
+    const ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false };
+    if (branchCc(mnem)) |cc| return flags.cond(w, cc);
+    if (std.mem.eql(u8, mnem, "jecxz")) {
+        const ecx = try loadGpr(w, 1);
+        const t = w.tmp();
+        try w.line("  %t{d} = icmp eq i32 {f}, 0", .{ t, ecx });
+        return .{ .tmp = t };
+    }
+    if (std.mem.eql(u8, mnem, "loop") or std.mem.eql(u8, mnem, "loope") or std.mem.eql(u8, mnem, "loopne")) {
+        const ecx = try loadGpr(w, 1);
+        const dec = try alu.binop(w, "sub", 32, ecx, .{ .konst = 1 });
+        try w.line("  store i32 {f}, ptr %r_ecx, align 4", .{dec});
+        const nz = w.tmp();
+        try w.line("  %t{d} = icmp ne i32 {f}, 0", .{ nz, dec });
+        if (std.mem.eql(u8, mnem, "loop")) return .{ .tmp = nz };
+        const zf = try flags.load(w, .zf);
+        const t = w.tmp();
+        if (std.mem.eql(u8, mnem, "loope")) {
+            try w.line("  %t{d} = and i1 %t{d}, {f}", .{ t, nz, zf });
+        } else {
+            const nzf = w.tmp();
+            try w.line("  %t{d} = xor i1 {f}, true", .{ nzf, zf });
+            try w.line("  %t{d} = and i1 %t{d}, %t{d}", .{ t, nz, nzf });
+        }
+        return .{ .tmp = t };
+    }
+    return ctx.refuseBare();
+}
+
+/// The comment line that starts an instruction in the IR: its VA and mnemonic.
+pub fn noteInsn(w: *ir.Writer, va: u32, insn: *const decode.Insn) !void {
+    var note_buf: [64]u8 = undefined;
+    const note = std.fmt.bufPrint(&note_buf, "0x{X:0>8} {s}", .{ va, decode.mnemonic(insn) }) catch "";
+    try w.comment(note);
 }
 
 fn lowerMov(ctx: *Ctx) Error!void {
@@ -591,4 +670,19 @@ test "immediates are sign-extended from their encoded size" {
     op.size_bits = 8;
     op.imm = 0x80;
     try testing.expectEqual(@as(i64, -128), immVal(op, 8).konst);
+}
+
+test "branch mnemonics: jcc maps to its condition code, jmp and call are not conditional, the loop family is" {
+    try testing.expectEqual(@as(?u4, 4), branchCc("jz"));
+    try testing.expectEqual(@as(?u4, 4), branchCc("je"));
+    try testing.expectEqual(@as(?u4, 15), branchCc("jnle"));
+    try testing.expectEqual(@as(?u4, 0), branchCc("jo"));
+    try testing.expectEqual(@as(?u4, null), branchCc("jmp"));
+    try testing.expectEqual(@as(?u4, null), branchCc("jecxz"));
+    try testing.expectEqual(@as(?u4, null), branchCc("call"));
+    try testing.expect(isCondBranch("jg"));
+    try testing.expect(isCondBranch("loopne"));
+    try testing.expect(isCondBranch("jecxz"));
+    try testing.expect(!isCondBranch("jmp"));
+    try testing.expect(!isCondBranch("ret"));
 }
