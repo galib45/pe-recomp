@@ -2820,3 +2820,185 @@ test "interop: an import call reaches its host shim through the resolve chain" {
     try testing.expectEqual(@as(?i64, 0), espDelta(run.stdout[0..line_end]));
     std.debug.print("lift corpus: import call 0x7F000010 reached its shim: eax=0x11223344, esp delta 0\n", .{});
 }
+
+// ---- Runtime reports (plan 06-06): runtime/pe_recomp_rt.c, driven by test/lift/rt_driver.c ----
+
+/// What a child printed and how it ended. `out` and `err` are owned by the caller (see deinit).
+const Captured = struct {
+    out: []u8,
+    err: []u8,
+    term: std.process.Child.Term,
+
+    fn deinit(self: Captured, gpa: std.mem.Allocator) void {
+        gpa.free(self.out);
+        gpa.free(self.err);
+    }
+};
+
+/// Run `argv` to its end with stdout and stderr captured. `env` replaces the child's environment when set.
+fn runCaptured(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, env: ?*const std.process.Environ.Map) !Captured {
+    const res = try std.process.run(gpa, io, .{ .argv = argv, .environ_map = env });
+    return .{ .out = res.stdout, .err = res.stderr, .term = res.term };
+}
+
+/// Build test/lift/rt_driver.c with runtime/pe_recomp_rt.c against the pinned header into `dir_path`.
+/// Returns the driver's path (owned by the caller). `inc` is the `-I<recomp32 dir>` argument.
+fn buildRuntimeDriver(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, inc: []const u8) ![]u8 {
+    const bin = try joinPath(gpa, dir_path, "rt_driver");
+    errdefer gpa.free(bin);
+    const argv = [_][]const u8{ "zig", "cc", "-std=c11", inc, "test/lift/rt_driver.c", "runtime/pe_recomp_rt.c", "-o", bin };
+    try runChecked(gpa, io, &argv);
+    return bin;
+}
+
+test "runtime: the first miss per target logs its target and caller, later misses count, and the summary follows" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the runtime driver did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const bin = try buildRuntimeDriver(gpa, io, dir_path, inc);
+    defer gpa.free(bin);
+
+    const argv = [_][]const u8{ bin, "miss" };
+    const run = try runCaptured(gpa, io, &argv, null);
+    defer run.deinit(gpa);
+    try testing.expect(run.term == .exited);
+    try testing.expectEqual(@as(u8, 0), run.term.exited);
+    // Two misses on 0x00402000 and one on 0x00402004: one line per target, then the summary at exit.
+    try testing.expectEqualStrings(
+        "pe_recomp_unresolved: target 0x00402000 from 0x00401010\n" ++
+            "pe_recomp_unresolved: target 0x00402004 from 0x00401010\n" ++
+            "pe_recomp_unresolved: 3 misses, 2 distinct targets\n",
+        run.err,
+    );
+}
+
+test "runtime: more targets than the table holds are counted in an overflow line, not printed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the runtime overflow case did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const bin = try buildRuntimeDriver(gpa, io, dir_path, inc);
+    defer gpa.free(bin);
+
+    const argv = [_][]const u8{ bin, "overflow" };
+    const run = try runCaptured(gpa, io, &argv, null);
+    defer run.deinit(gpa);
+    try testing.expect(run.term == .exited);
+    try testing.expectEqual(@as(u8, 0), run.term.exited);
+    // 4096 distinct targets fill the table and each prints once; the 5 that follow are overflow misses.
+    try testing.expectEqual(@as(usize, 4096), std.mem.count(u8, run.err, "pe_recomp_unresolved: target 0x"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        run.err,
+        "pe_recomp_unresolved: 4101 misses, 4096 distinct targets\n" ++
+            "pe_recomp_unresolved: 5 misses on targets past the 4096-slot table (not counted per target)\n",
+    ));
+}
+
+test "runtime: PE_RECOMP_STRICT_UNRESOLVED exits 3 at the first miss, after its line" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the strict runtime case did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const bin = try buildRuntimeDriver(gpa, io, dir_path, inc);
+    defer gpa.free(bin);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PE_RECOMP_STRICT_UNRESOLVED", "1");
+    const argv = [_][]const u8{ bin, "miss" };
+    const run = try runCaptured(gpa, io, &argv, &env);
+    defer run.deinit(gpa);
+    try testing.expect(run.term == .exited);
+    try testing.expectEqual(@as(u8, 3), run.term.exited);
+    try testing.expectEqualStrings(
+        "pe_recomp_unresolved: target 0x00402000 from 0x00401010\n" ++
+            "pe_recomp_unresolved: 1 misses, 1 distinct targets\n",
+        run.err,
+    );
+}
+
+test "runtime: pe_recomp_trap logs its VA and reason and exits 4" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the runtime trap case did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const bin = try buildRuntimeDriver(gpa, io, dir_path, inc);
+    defer gpa.free(bin);
+
+    const argv = [_][]const u8{ bin, "trap" };
+    const run = try runCaptured(gpa, io, &argv, null);
+    defer run.deinit(gpa);
+    try testing.expect(run.term == .exited);
+    try testing.expectEqual(@as(u8, 4), run.term.exited);
+    try testing.expectEqualStrings("pe_recomp_trap: 0x00401005: trap instruction (Phase 6)\n", run.err);
+    try testing.expectEqualStrings("", run.out);
+}
+
+test "whole: the output folder carries runtime/pe_recomp_rt.c with the same bytes as the repository file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+
+    const copy = try tmp.dir.readFileAlloc(io, "out/pe_recomp_rt.c", gpa, .unlimited);
+    defer gpa.free(copy);
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, "runtime/pe_recomp_rt.c", gpa, .unlimited);
+    defer gpa.free(source);
+    try testing.expectEqualSlices(u8, source, copy);
+}
+
+test "runtime: pe_recomp_rt.c compiles with zig cc -std=c11 -Wall -Werror against the pinned header" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the runtime compile check did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const obj = try joinPath(gpa, dir_path, "pe_recomp_rt.o");
+    defer gpa.free(obj);
+    const argv = [_][]const u8{ "zig", "cc", "-c", "-std=c11", "-Wall", "-Werror", inc, "runtime/pe_recomp_rt.c", "-o", obj };
+    try runChecked(gpa, io, &argv);
+}

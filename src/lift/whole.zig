@@ -10,6 +10,8 @@ const ir = @import("ir.zig");
 const callee = @import("callee.zig");
 const manifest = @import("manifest.zig");
 const rebase = @import("../pe/rebase.zig");
+/// `runtime/pe_recomp_rt.c`, embedded at build time (build.zig). Every output folder gets this copy (plan 06-06).
+const runtime = @import("pe_recomp_rt");
 
 /// One trap of the whole-program output (plan 06-03): the function it is in, the trapped instruction's
 /// VA, the fixed reason, and the index of the unit that holds it.
@@ -220,6 +222,11 @@ pub fn writeProgram(
     };
     if (!writeAtomic(io, out_dir, "recomp_funcs.h", funcs.written(), err)) return false;
     out.print("lift: wrote {s}/recomp_funcs.h\n", .{dir_name}) catch {};
+
+    // The generic host reports (pe_recomp_unresolved, pe_recomp_trap), so the output builds without the
+    // pe-recomp tree. The bytes are the embedded file's, the same on every run (research T-06-13).
+    if (!writeAtomic(io, out_dir, "pe_recomp_rt.c", runtime.source, err)) return false;
+    out.print("lift: wrote {s}/pe_recomp_rt.c\n", .{dir_name}) catch {};
 
     var man: std.Io.Writer.Allocating = .init(gpa);
     defer man.deinit();

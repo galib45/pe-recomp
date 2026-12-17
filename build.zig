@@ -15,6 +15,14 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // The runtime file that `lift --all` copies into every output folder (plan 06-06). @embedFile cannot
+    // reach runtime/ from src/, so the file and a one-line wrapper are copied into one generated folder,
+    // where the wrapper's @embedFile stays inside its own package. The bytes are the file's, unchanged.
+    const rt_files = b.addWriteFiles();
+    _ = rt_files.addCopyFile(b.path("runtime/pe_recomp_rt.c"), "pe_recomp_rt.c");
+    const rt_embed = rt_files.add("pe_recomp_rt_embed.zig", "pub const source = @embedFile(\"pe_recomp_rt.c\");\n");
+    root_module.addAnonymousImport("pe_recomp_rt", .{ .root_source_file = rt_embed });
+
     // Add include paths for Zydis and Zycore.
     root_module.addIncludePath(b.path("third_party/zydis/include"));
     root_module.addIncludePath(b.path("third_party/zydis/src"));
