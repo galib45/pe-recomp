@@ -27,6 +27,8 @@ pub const Trap = struct {
 /// turns a refusal into a trap (`traps`, read here for the reason of each trap block).
 pub const Options = struct {
     whole: bool = false,
+    /// `lift --all --trace-enter` (plan 06-06): one `recomp_trace_enter` call per function entry.
+    trace_enter: bool = false,
     traps: []const Trap = &.{},
     /// Set when lowering refuses: the VA and fixed reason of the refused instruction (or of the
     /// branch). Read by the caller in whole mode.
@@ -84,7 +86,7 @@ pub fn emitFunctionWith(
 
     try w.line("; function 0x{X:0>8}", .{g.function_va});
     try profile.emitFunctionHeader(w, g.function_va);
-    try profile.emitEntry(w, g.function_va, opts.whole);
+    try profile.emitEntry(w, g.function_va, opts.whole, opts.trace_enter);
     var k: u32 = 0;
     for (g.blocks) |blk| {
         try profile.emitBlockLabel(w, blk.start);

@@ -2172,7 +2172,7 @@ test "whole: a CFG refusal becomes a trap at the instruction it names, and the m
     defer errw.deinit();
     const vas = [_]u32{0x00401000};
     const starts = [_]u32{0x00401000};
-    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &starts, &.{}, 0, &.{}, &traps, &errw.writer));
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &starts, &.{}, 0, &.{}, false, &traps, &errw.writer));
     try testing.expectEqual(@as(usize, 1), traps.items.len);
     try testing.expectEqual(@as(u32, 0x00401000), traps.items[0].va);
     try testing.expectEqual(@as(u32, 0), traps.items[0].unit);
@@ -2597,7 +2597,7 @@ test "whole: a start outside the file-backed code is a trap-stub at its entry; t
     defer errw.deinit();
     // 0x00900000 is outside the image: its code cannot be read, so it is a stub, not a module failure.
     const vas = [_]u32{ 0x00401000, 0x00900000 };
-    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &vas, &.{}, 0, &.{}, &traps, &errw.writer));
+    try testing.expect(lift.emitModuleWhole(gpa, &w, image, layout, &vas, &vas, &.{}, 0, &.{}, false, &traps, &errw.writer));
     try testing.expectEqual(@as(usize, 1), traps.items.len);
     try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].va);
     try testing.expectEqual(@as(u32, 0x00900000), traps.items[0].function_va);
@@ -3001,4 +3001,140 @@ test "runtime: pe_recomp_rt.c compiles with zig cc -std=c11 -Wall -Werror agains
     defer gpa.free(obj);
     const argv = [_][]const u8{ "zig", "cc", "-c", "-std=c11", "-Wall", "-Werror", inc, "runtime/pe_recomp_rt.c", "-o", obj };
     try runChecked(gpa, io, &argv);
+}
+
+// ---- --trace-enter (plan 06-06) ----
+
+/// `runWholeLift` with `extra` appended to the `lift --all` arguments.
+fn runWholeLiftWith(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []const u8, extra: []const []const u8) !void {
+    try tmp.dir.createDir(io, "in", .default_dir);
+    try tmp.dir.createDir(io, "out", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const out_path = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_path);
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var err_w = std.Io.Writer.Allocating.init(gpa);
+    defer err_w.deinit();
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(gpa);
+    try args.appendSlice(gpa, &.{ exe, "--all", "--base", "0x00400000", "--out", out_path });
+    try args.appendSlice(gpa, extra);
+    const rc = lift.runWith(io, gpa, &out_w.writer, &err_w.writer, args.items);
+    if (rc != 0) {
+        std.debug.print("lift corpus: lift --all {any} exited {d}:\n{s}", .{ extra, rc, err_w.written() });
+        return error.LiftFailed;
+    }
+}
+
+/// Plan 06-05's unit text for the two-function fixture, from the commit before plan 06-06 (fffb6cc, the
+/// same tree as 78803c6): 14135 bytes, SHA-256 below. Without --trace-enter the output must not change.
+const whole_plan05_unit_len: usize = 14135;
+const whole_plan05_unit_sha256 = "37de9b54a08f48f0dcef9e6019a125df72ee3199e6f2183580a2d39569046a6f";
+
+test "whole: without --trace-enter the unit is byte-identical to the plan 05 output" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+    const unit = try tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
+    defer gpa.free(unit);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(unit, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    try testing.expectEqual(whole_plan05_unit_len, unit.len);
+    try testing.expectEqualStrings(whole_plan05_unit_sha256, &hex);
+    try testing.expect(std.mem.indexOf(u8, unit, "recomp_trace_enter") == null);
+}
+
+/// The index just after the first occurrence of `needle` in `text`, or a test failure.
+fn indexAfter(text: []const u8, needle: []const u8) !usize {
+    const at = std.mem.indexOf(u8, text, needle) orelse return error.MissingLine;
+    return at + needle.len;
+}
+
+test "whole: --trace-enter calls recomp_trace_enter once per entry, after g_cur_func and the flag read-in, and declares it once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLiftWith(gpa, io, &tmp, image, &.{"--trace-enter"});
+    const unit = try tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
+    defer gpa.free(unit);
+
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, unit, "declare void @recomp_trace_enter(i32)\n"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, unit, "  call void @recomp_trace_enter(i32 "));
+    for ([_]u32{ 0x00401000, 0x00401010 }) |va| {
+        var buf_store: [128]u8 = undefined;
+        var buf_call: [128]u8 = undefined;
+        var buf_block: [256]u8 = undefined;
+        const va_dec: i32 = @bitCast(va);
+        const cur_store = try std.fmt.bufPrint(&buf_store, "  store i32 {d}, ptr @g_cur_func, align 4\n", .{va_dec});
+        const at_store = try indexAfter(unit, cur_store);
+        const trace_call = try std.fmt.bufPrint(&buf_call, "  call void @recomp_trace_enter(i32 {d})\n", .{va_dec});
+        const at_call = try indexAfter(unit, trace_call) - trace_call.len;
+        try testing.expect(at_store < at_call);
+        // The trace block: its own label, the call, and the branch on to the start block.
+        const block = try std.fmt.bufPrint(&buf_block, "trace_{x:0>8}:\n{s}  br label %b_{x:0>8}\n", .{ va, trace_call, va });
+        try testing.expect(std.mem.indexOf(u8, unit, block) != null);
+        // The flags are read in between the g_cur_func store and the call, and no host global is stored there.
+        const seg = unit[at_store..at_call];
+        try testing.expect(std.mem.indexOf(u8, seg, "load i32, ptr @g_flag_a") != null);
+        var lines = std.mem.splitScalar(u8, seg, '\n');
+        while (lines.next()) |raw| {
+            const l = std.mem.trim(u8, raw, " ");
+            if (std.mem.startsWith(u8, l, "store ") and std.mem.indexOf(u8, l, "ptr @g_") != null) {
+                std.debug.print("lift corpus: a host global is stored before recomp_trace_enter: {s}\n", .{l});
+                return error.PublishBeforeTrace;
+            }
+        }
+    }
+}
+
+test "trace: the trace call follows the g_cur_func store and the flag read-in in the order RECOMP_ENTER gives" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the RECOMP_ENTER order check did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const header = try joinPath(gpa, std.mem.span(dir_ptr), "recomp_types.h");
+    defer gpa.free(header);
+    const hdr_text = try std.Io.Dir.cwd().readFileAlloc(io, header, gpa, .unlimited);
+    defer gpa.free(hdr_text);
+    // The macro this emission copies (recomp_types.h:1551, RECOMP_TRACE build): the order is the test's source.
+    try testing.expect(std.mem.indexOf(u8, hdr_text, "#define RECOMP_ENTER(va) do { g_cur_func = (va); RECOMP_FLAGS_IN(); recomp_trace_enter(va); } while (0)") != null);
+
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLiftWith(gpa, io, &tmp, image, &.{"--trace-enter"});
+    const unit = try tmp.dir.readFileAlloc(io, "out/units/unit_0000.ll", gpa, .unlimited);
+    defer gpa.free(unit);
+    const at_cur = try indexAfter(unit, "  store i32 4198400, ptr @g_cur_func, align 4\n");
+    const at_flag_read = try indexAfter(unit, "load i32, ptr @g_flag_a, align 4\n");
+    const at_trace = try indexAfter(unit, "  call void @recomp_trace_enter(i32 4198400)\n");
+    try testing.expect(at_cur < at_flag_read);
+    try testing.expect(at_flag_read < at_trace);
+}
+
+test "lift: --trace-enter needs --all" {
+    const io = testing.io;
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    var errw = std.Io.Writer.Allocating.init(testing.allocator);
+    defer errw.deinit();
+    const args = [_][]const u8{ "x.exe", "--function", "0x00401000", "--trace-enter" };
+    try testing.expectEqual(@as(u8, 2), lift.runWith(io, testing.allocator, &out.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "--trace-enter needs --all") != null);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
 }

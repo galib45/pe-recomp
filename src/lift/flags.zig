@@ -127,7 +127,11 @@ pub const entry_kind_reason = "entry flag kind";
 /// silently. The trap block follows the entry block and ends the function's entry phase.
 /// Function mode calls `llvm.trap` (Phase 4 harness sees SIGILL). Whole mode calls
 /// `pe_recomp_trap(kind, reason)` (plan 06-03), which logs the kind and exits.
-pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32, whole: bool) !void {
+/// `trace` (plan 06-06, `lift --all --trace-enter`) adds a block between the kind check and the start
+/// block: `call void @recomp_trace_enter(i32 <va>)`, then the branch on to `b_<VA8>`. It sits there so it runs
+/// once per entry and not on a back edge to the start block. RECOMP_ENTER (recomp_types.h:1551) orders
+/// `g_cur_func = va; RECOMP_FLAGS_IN(); recomp_trace_enter(va);`, and this block follows the same order.
+pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32, whole: bool, trace: bool) !void {
     var buf: [8]u8 = undefined;
     const va = ir.va8(&buf, start_va);
 
@@ -145,7 +149,8 @@ pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32, whole: bool) !void {
 
     const bad = w.tmp();
     try w.line("  %t{d} = icmp ne i32 %t{d}, {d}", .{ bad, kind, kind_eflags });
-    try w.line("  br i1 %t{d}, label %badkind_{s}, label %b_{s}", .{ bad, va, va });
+    const next: []const u8 = if (trace) "trace" else "b";
+    try w.line("  br i1 %t{d}, label %badkind_{s}, label %{s}_{s}", .{ bad, va, next, va });
     try w.line("badkind_{s}:", .{va});
     if (whole) {
         // The constant @.trap.<VA8>.kind is module-level, written before the define (emit.zig).
@@ -154,6 +159,11 @@ pub fn emitEntryUnpack(w: *ir.Writer, start_va: u32, whole: bool) !void {
         try w.line("  call void @llvm.trap()", .{});
     }
     try w.line("  unreachable", .{});
+    if (trace) {
+        try w.line("trace_{s}:", .{va});
+        try w.line("  call void @recomp_trace_enter(i32 {d})", .{@as(i32, @bitCast(start_va))});
+        try w.line("  br label %b_{s}", .{va});
+    }
 }
 
 /// Load a flag's current `i1` value from its alloca.
@@ -294,7 +304,7 @@ test "flags packWordDf packs DF at bit 10 over the fixed 514, and unpackWord rea
 test "flags entry unpack reads @g_flag_a, stores each flag bit, and traps any kind other than 8" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
-    try emitEntryUnpack(&w, 0x00401000, false);
+    try emitEntryUnpack(&w, 0x00401000, false, false);
     const t = w.text();
     try testing.expect(std.mem.indexOf(u8, t, "load i32, ptr @g_flag_a") != null);
     try testing.expect(std.mem.indexOf(u8, t, "and i32 %t1, 1\n") != null); // CF is bit 0

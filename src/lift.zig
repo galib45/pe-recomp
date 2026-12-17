@@ -18,7 +18,8 @@ const inputs = @import("analyze/inputs.zig");
 const discover = @import("analyze/discover.zig");
 
 /// Usage line shared by every refusal of `lift`.
-pub const usage = "usage: pe-recomp lift <exe> (--function <hexVA> | --all) [--base <hexVA>] [--config <file>] [--out <dir>]";
+/// `--trace-enter` (with `--all` only) needs the game's trace build (RECOMP_TRACE, calltrace.c) to link.
+pub const usage = "usage: pe-recomp lift <exe> (--function <hexVA> | --all) [--base <hexVA>] [--config <file>] [--out <dir>] [--trace-enter]";
 
 /// Same-directory helper for the single-function path; the whole-program path uses it too.
 const writeAtomic = whole.writeAtomic;
@@ -37,6 +38,8 @@ const Options = struct {
     out_dir: []const u8 = default_out_dir,
     base: ?u32 = null,
     config_path: ?[]const u8 = null,
+    /// `--trace-enter` (plan 06-06): a `recomp_trace_enter` call at each function entry. Needs `--all`.
+    trace_enter: bool = false,
 };
 
 /// `lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--out <dir>]`: rebase
@@ -305,7 +308,7 @@ fn liftAll(
         const hi = @min(lo + whole.functions_per_unit, vas.len);
         var w = ir.Writer.init(gpa);
         defer w.deinit();
-        if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), wrapped, &traps, err)) return 1;
+        if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), wrapped, opts.trace_enter, &traps, err)) return 1;
         unit_texts[made] = gpa.dupe(u8, w.text()) catch {
             err.print("lift: out of memory\n", .{}) catch {};
             return 1;
@@ -400,6 +403,9 @@ fn parseArgs(err: *std.Io.Writer, args: []const []const u8, opts: *Options) ?u8 
         } else if (std.mem.eql(u8, arg, "--all")) {
             if (opts.all) return usageError(err, "--all given more than once");
             opts.all = true;
+        } else if (std.mem.eql(u8, arg, "--trace-enter")) {
+            if (opts.trace_enter) return usageError(err, "--trace-enter given more than once");
+            opts.trace_enter = true;
         } else if (std.mem.eql(u8, arg, "--out")) {
             if (out_given) return usageError(err, "--out given more than once");
             opts.out_dir = takeValue(args, &i) orelse return usageError(err, "--out needs a directory");
@@ -429,6 +435,7 @@ fn parseArgs(err: *std.Io.Writer, args: []const []const u8, opts: *Options) ?u8 
     opts.path = path_opt orelse return usageError(err, "missing executable path");
     if (function_given and opts.all) return usageError(err, "--function and --all are exclusive");
     if (!function_given and !opts.all) return usageError(err, "--function or --all is required");
+    if (opts.trace_enter and !opts.all) return usageError(err, "--trace-enter needs --all");
     return null;
 }
 
@@ -479,6 +486,8 @@ const Mode = struct {
     traps: ?*std.ArrayList(whole.Trap) = null,
     /// Wrapped function starts (plan 06-05), sorted, in the emitted coordinates. Whole-program only.
     wrapped: []const u32 = &.{},
+    /// `--trace-enter` (plan 06-06): one `recomp_trace_enter` call per function entry, declared once per unit.
+    trace_enter: bool = false,
 };
 
 /// The resolved table-form jumps of an analysis, as the CFG wants them (plan 05). Unresolved sites
@@ -528,10 +537,11 @@ pub fn emitModuleWhole(
     switches: []const cfg_graph.Switch,
     unit: u32,
     wrapped: []const u32,
+    trace_enter: bool,
     traps: *std.ArrayList(whole.Trap),
     err: *std.Io.Writer,
 ) bool {
-    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{ .whole_program = true, .unit = unit, .traps = traps, .wrapped = wrapped }, err);
+    return emitModuleMode(gpa, w, bytes, layout, vas, starts, switches, .{ .whole_program = true, .unit = unit, .traps = traps, .wrapped = wrapped, .trace_enter = trace_enter }, err);
 }
 
 fn emitModuleMode(
@@ -571,6 +581,7 @@ fn emitModuleBody(
     try w.comment("pe-recomp lift, profile recomp32, integer, flag and control-flow forms");
     try profile.emitPrelude(w);
     if (mode.whole_program) try profile.emitTrapDeclare(w);
+    if (mode.trace_enter) try profile.emitTraceDeclare(w);
     try alu.emitDeclares(w);
     try shifts.emitDeclares(w);
     var tails: std.ArrayList(u32) = .empty;
@@ -645,7 +656,7 @@ fn emitOne(
         round.callees = w.callees;
         var round_tails: std.ArrayList(u32) = .empty;
         defer round_tails.deinit(gpa);
-        var opts: emit.Options = .{ .whole = mode.whole_program, .traps = trapped.items };
+        var opts: emit.Options = .{ .whole = mode.whole_program, .trace_enter = mode.trace_enter, .traps = trapped.items };
         const round_err: *std.Io.Writer = if (mode.whole_program) &sink.writer else err;
         emit.emitFunctionWith(gpa, &round, &g, &round_tails, round_err, &opts) catch |e| {
             if (e == error.Refused and mode.whole_program) {

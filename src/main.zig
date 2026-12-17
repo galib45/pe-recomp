@@ -29,7 +29,7 @@ const commands = [_]Command{
     .{ .name = "lift", .handler = liftHandler },
 };
 
-const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> [--config <file>] | lift <exe> (--function <hexVA> | --all) [--base <hexVA>] [--config <file>] [--out <dir>] | --version\n";
+const usage_line = "usage: pe-recomp inspect <exe> | disasm <hexVA> --len <n> <exe> | analyze <exe> [--config <file>] | lift <exe> (--function <hexVA> | --all) [--base <hexVA>] [--config <file>] [--out <dir>] [--trace-enter] | --version\n";
 
 fn inspectHandler(ctx: Ctx, args: []const []const u8) u8 {
     return inspect.runWith(ctx.io, ctx.gpa, ctx.out, ctx.err, args);
