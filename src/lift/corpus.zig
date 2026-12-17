@@ -1851,3 +1851,171 @@ test "interop: recomp_types.h compiles with the lifter's extern types (PE_RECOMP
     try runChecked(gpa, io, &argv);
     std.debug.print("lift corpus: interop_check.c compiled against {s}\n", .{dir});
 }
+
+// ---- Whole-program output (plan 06-01): `lift --all` on the two-function fixture ----
+
+/// `add_11_ret` (the corpus case of that name) at 0x00401000, and `call_direct_add11` (the corpus case
+/// of that name) at 0x00401010: a `call rel32` to the callee, then `add eax, 1; ret`. The caller is the
+/// entry point, so analysis finds the callee through the call clue.
+const whole_callee_va: u32 = 0x00401000;
+const whole_entry_va: u32 = 0x00401010;
+const whole_callee_bytes = [_]u8{ 0x83, 0xC0, 0x11, 0xC3 };
+const whole_caller_bytes = callRel32Va(whole_entry_va, whole_callee_va) ++ [_]u8{ 0x83, 0xC0, 0x01, 0xC3 };
+
+/// PE32 image of the two functions: `.text` at RVA 0x1000 (VA 0x00401000), the callee at its start and
+/// the caller at 0x00401010, which is the entry point. No relocations. The caller frees the result.
+fn buildWholeFixture(gpa: std.mem.Allocator) ![]u8 {
+    var code: [0x20]u8 = @splat(0xCC);
+    @memcpy(code[0..whole_callee_bytes.len], &whole_callee_bytes);
+    @memcpy(code[0x10 .. 0x10 + whole_caller_bytes.len], &whole_caller_bytes);
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{.{
+            .name = ".text",
+            .virtual_size = code.len,
+            .virtual_address = 0x1000,
+            .size_of_raw_data = code.len,
+            .pointer_to_raw_data = 0x400,
+            .characteristics = 0x60000020,
+        }},
+        .file_len = 0x400 + code.len,
+        .image_base = image_base,
+        .entry_rva = 0x1010,
+    });
+    @memcpy(bytes[0x400 .. 0x400 + code.len], &code);
+    return bytes;
+}
+
+/// Write `image` as `in/game.exe` in `tmp`, then run `lift <exe> --all --base 0x00400000 --out <tmp>/out`.
+/// The base is the image's own, so the output has no image.exe and the host loads the original bytes.
+fn runWholeLift(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []const u8) !void {
+    try tmp.dir.createDir(io, "in", .default_dir);
+    try tmp.dir.createDir(io, "out", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    defer gpa.free(exe);
+    const out_path = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_path);
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var err_w = std.Io.Writer.Allocating.init(gpa);
+    defer err_w.deinit();
+    const args = [_][]const u8{ exe, "--all", "--base", "0x00400000", "--out", out_path };
+    const rc = lift.runWith(io, gpa, &out_w.writer, &err_w.writer, &args);
+    if (rc != 0) {
+        std.debug.print("lift corpus: lift --all exited {d}:\n{s}", .{ rc, err_w.written() });
+        return error.LiftFailed;
+    }
+}
+
+fn parseHex32(s: []const u8) !u32 {
+    return std.fmt.parseInt(u32, s, 16);
+}
+
+test "whole: dispatch sorted, unique, equal to the declared set" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+
+    for ([_][]const u8{ "out/units/unit_0000.ll", "out/recomp_dispatch.c", "out/recomp_funcs.h", "out/manifest.txt" }) |name| {
+        _ = try tmp.dir.statFile(io, name, .{});
+    }
+    const disp = try tmp.dir.readFileAlloc(io, "out/recomp_dispatch.c", gpa, .unlimited);
+    defer gpa.free(disp);
+    const funcs = try tmp.dir.readFileAlloc(io, "out/recomp_funcs.h", gpa, .unlimited);
+    defer gpa.free(funcs);
+
+    // Table entries: `  { 0x<VA>u, sub_<VA> },`. The name must carry the same VA as the address.
+    var table: std.ArrayList(u32) = .empty;
+    defer table.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, disp, '\n');
+    while (lines.next()) |raw| {
+        const l = std.mem.trim(u8, raw, " ");
+        if (!std.mem.startsWith(u8, l, "{ 0x")) continue;
+        const end = std.mem.indexOfScalar(u8, l, 'u') orelse return error.MalformedDispatch;
+        const hex = l[4..end];
+        var want_buf: [32]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "sub_{s} }},", .{hex});
+        if (std.mem.indexOf(u8, l, want) == null) return error.DispatchNameMismatch;
+        try table.append(gpa, try parseHex32(hex));
+    }
+
+    // Declarations: `void sub_<VA>(void);`, one per function, in the same order as the table.
+    var declared: std.ArrayList(u32) = .empty;
+    defer declared.deinit(gpa);
+    var hlines = std.mem.splitScalar(u8, funcs, '\n');
+    while (hlines.next()) |raw| {
+        if (!std.mem.startsWith(u8, raw, "void sub_")) continue;
+        const rest = raw["void sub_".len..];
+        const close = std.mem.indexOf(u8, rest, "(void);") orelse return error.MalformedFuncs;
+        try declared.append(gpa, try parseHex32(rest[0..close]));
+    }
+
+    try testing.expectEqualSlices(u32, &.{ whole_callee_va, whole_entry_va }, table.items);
+    for (table.items[1..], 0..) |v, i| try testing.expect(v > table.items[i]);
+    try testing.expectEqualSlices(u32, table.items, declared.items);
+    try testing.expect(std.mem.indexOf(u8, disp, "const uint32_t recomp_dispatch_count = 2;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, disp, "const uint32_t recomp_entry_va = 0x00401010u;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, funcs, "extern const uint32_t recomp_entry_va;\n") != null);
+}
+
+test "whole: fixture output links and agrees with the native oracle" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The link needs recomp_types.h (dispatch.c includes it), so the test needs the pinned header tree.
+    const dir_ptr = std.c.getenv("PE_RECOMP_RECOMP32_DIR") orelse {
+        std.debug.print("skipped: PE_RECOMP_RECOMP32_DIR not set; the whole-program link check did not run\n", .{});
+        return error.SkipZigTest;
+    };
+    const inc = try std.fmt.allocPrint(gpa, "-I{s}", .{std.mem.span(dir_ptr)});
+    defer gpa.free(inc);
+
+    const image = try buildWholeFixture(gpa);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const out_dir = try joinPath(gpa, dir_path, "out");
+    defer gpa.free(out_dir);
+    const unit_ll = try joinPath(gpa, out_dir, "units/unit_0000.ll");
+    defer gpa.free(unit_ll);
+    const disp_c = try joinPath(gpa, out_dir, "recomp_dispatch.c");
+    defer gpa.free(disp_c);
+    const unit_o = try joinPath(gpa, dir_path, "unit_0000.o");
+    defer gpa.free(unit_o);
+    const disp_o = try joinPath(gpa, dir_path, "dispatch.o");
+    defer gpa.free(disp_o);
+    const host_bin = try joinPath(gpa, dir_path, "whole_host");
+    defer gpa.free(host_bin);
+
+    // Each unit with zig cc -c, the dispatch with the header's include path, then the host link.
+    const cc_unit = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", unit_ll, "-o", unit_o };
+    try runChecked(gpa, io, &cc_unit);
+    const cc_disp = [_][]const u8{ "zig", "cc", "-c", "-std=c11", inc, disp_c, "-o", disp_o };
+    try runChecked(gpa, io, &cc_disp);
+    const cc_host = [_][]const u8{
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "test/lift/whole_host.c", disp_o, unit_o, "-o", host_bin,
+    };
+    try runChecked(gpa, io, &cc_host);
+
+    // The same input through the native oracle and the lifted host: one vector set for the entry.
+    const image_path = try joinPath(gpa, dir_path, "image.exe");
+    defer gpa.free(image_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
+    const oracle_bin = try buildOracle(gpa, io, dir_path);
+    defer gpa.free(oracle_bin);
+    const vectors = try vectorText(gpa, whole_entry_va, mask_arith, null);
+    defer gpa.free(vectors);
+    var native = try runTool(gpa, io, tmp.dir, oracle_bin, image_path, vectors, "native");
+    defer native.deinit(gpa);
+    var lifted = try runTool(gpa, io, tmp.dir, host_bin, image_path, vectors, "whole");
+    defer lifted.deinit(gpa);
+    try requireAgree("whole: entry 0x00401010", lifted, native);
+    std.debug.print("lift corpus: whole-program fixture links; entry agrees with the native oracle on {d} vectors\n", .{vectors_per_case});
+}
