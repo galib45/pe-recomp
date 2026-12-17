@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 04-03-PLAN.md
-last_updated: "2026-12-17T13:12:24.000Z"
+stopped_at: Completed 04-04-PLAN.md
+last_updated: "2026-12-17T13:36:33.000Z"
 last_activity: 2026-12-17
-last_activity_desc: Completed 04-03 — flag model, ALU group, moves/stack/lea/xchg/setcc; 47-case native-oracle corpus matches on 12408 vectors
-state_head: b68e2529f36660389a94c17026c0243dbe9eebb8
+last_activity_desc: Completed 04-04 — shared analysis inputs, per-function CFG, jcc/jmp/ret/ret imm16/loop family, tail calls; 73-case native-oracle corpus matches on 19272 vectors
+state_head: 629aa89fda3c36305b734f429fcc6ddecc39c245
 progress:
   total_phases: 11
   completed_phases: 3
   total_plans: 26
-  completed_plans: 19
-  percent: 73
+  completed_plans: 20
+  percent: 77
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 ## Current Position
 
 Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 9
-Status: Ready to execute (plan 04-04)
-Last activity: 2026-12-17 - Completed 04-03: eager i1 flags, ALU group, moves/stack/lea/xchg/setcc, 47-case corpus
+Status: Ready to execute (plan 04-05)
+Last activity: 2026-12-17 - Completed 04-04: per-function CFG, jcc/jmp/ret/ret imm16, loop family, tail calls, 73-case corpus
 
-Progress: [███████░░░] 73%
+Progress: [████████░░] 77%
 
 ## Performance Metrics
 
@@ -64,6 +64,7 @@ Progress: [███████░░░] 73%
 | Phase 3 P06 | ~50 min | 3 tasks | 3 files |
 | Phase 4 P01 | unknown | 2 tasks | 7 files |
 | Phase 4 P03 | unknown | 3 tasks | 8 files |
+| Phase 4 P04 | unknown | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -105,6 +106,11 @@ Progress: [███████░░░] 73%
 - [Phase 4 P03]: Flags are eager i1 allocas; FK_EFLAGS (kind 8) is the only accepted entry kind, other kinds trap (llvm.trap) until Phase 6 adds them
 - [Phase 4 P03]: inc and dec compare CF (mask 0x8D5), since CF is defined as unchanged; the plan's 0x8D4 dropped that check
 - [Phase 4 P03]: The decoder sign-extends imm8 into the 64-bit imm field (measured: add eax, -1 gives size_bits 8, imm 0xffffffffffffffff); lowering sign-extends from the encoded size either way
+- [Phase 4 P04]: Leaders come from incoming-edge counts after decoding (a VA is a leader unless its one incoming edge is a plain fall-through); overlapping decodes split correctly
+- [Phase 4 P04]: A branch or fall-through into another function start is a tail block (b_<start>: publish, musttail, ret void); one rule for jmp, jcc and fall-through
+- [Phase 4 P04]: lift --function must be a start analyze reports on the rebased copy; config VA lists (entry, seeds, skip) shift by the rebase delta
+- [Phase 4 P04]: Loop masks in the corpus use 0x8C5 (AF undefined on the jz path after test); the oracle restores esp after the call so ret imm16 callees work
+- [Phase 4 P04]: Calls, indirect jumps and table switches refuse by name until plan 05; 16-bit ret, push, pop refuse by name
 
 ### Pending Todos
 
@@ -122,6 +128,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-17T13:12:24.000Z
-Stopped at: Completed 04-03-PLAN.md
+Last session: 2026-12-17T13:36:33.000Z
+Stopped at: Completed 04-04-PLAN.md
 Resume file: None
