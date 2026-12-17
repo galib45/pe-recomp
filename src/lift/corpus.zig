@@ -9,14 +9,47 @@ const ir = @import("ir.zig");
 /// committed; no game bytes are in this file.
 pub const Case = struct {
     name: []const u8,
-    /// At most 16 bytes. Each case starts at its own 16-byte-aligned VA.
+    /// At most 16 bytes, ending in `ret`. Each case starts at its own 16-byte-aligned VA.
     bytes: []const u8,
-    /// EFLAGS bits compared after the call. 0 for the tracer: flags are not published yet.
+    /// EFLAGS bits compared after the call (the defined flags of this instruction).
     flag_mask: u32,
 };
 
+/// Defined-flag masks, EFLAGS bits (CF 0, PF 2, AF 4, ZF 6, SF 7, OF 11). The mask lives in the
+/// corpus entry, not in the lifter, so the oracle decides what is compared.
+/// Arithmetic (add, sub, adc, sbb, cmp, neg, inc, dec) and every form that writes no flag
+/// (mov, lea, movzx, xchg, push, pop, not, setcc, nop) compare all six. A form that writes no
+/// flag passes the input flags through, so the mask also checks the pass-through.
+pub const mask_arith: u32 = 0x8D5;
+/// Logic (and, or, xor, test): AF is undefined on hardware, so it is left out.
+pub const mask_logic: u32 = 0x8C5;
+
 pub const cases = [_]Case{
-    .{ .name = "mov_eax_imm32", .bytes = &.{ 0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3 }, .flag_mask = 0 },
+    .{ .name = "mov_eax_imm32", .bytes = &.{ 0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "add_eax_ecx", .bytes = &.{ 0x01, 0xC8, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "sub_al_7f", .bytes = &.{ 0x2C, 0x7F, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "sub_eax_ecx", .bytes = &.{ 0x29, 0xC8, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "adc_edx_ebx", .bytes = &.{ 0x11, 0xDA, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "adc_eax_imm8", .bytes = &.{ 0x83, 0xD0, 0x05, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "sbb_ah_cl", .bytes = &.{ 0x18, 0xCC, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "cmp_esi_edi", .bytes = &.{ 0x39, 0xFE, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "cmp_al_80", .bytes = &.{ 0x3C, 0x80, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "neg_eax", .bytes = &.{ 0xF7, 0xD8, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "neg_al", .bytes = &.{ 0xF6, 0xD8, 0xC3 }, .flag_mask = mask_arith },
+    // inc and dec leave CF unchanged. That is defined behaviour, so CF stays in the mask and
+    // the corpus checks that it is preserved.
+    .{ .name = "inc_ecx", .bytes = &.{ 0x41, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "inc_eax", .bytes = &.{ 0x40, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "dec_eax", .bytes = &.{ 0x48, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "and_eax_f0f0f0f0", .bytes = &.{ 0x25, 0xF0, 0xF0, 0xF0, 0xF0, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "and_cl_dl", .bytes = &.{ 0x20, 0xD1, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "or_ebx_80000000", .bytes = &.{ 0x81, 0xCB, 0x00, 0x00, 0x00, 0x80, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "or_al_ah", .bytes = &.{ 0x08, 0xE0, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "xor_edi_edi", .bytes = &.{ 0x31, 0xFF, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "test_al_80", .bytes = &.{ 0xA8, 0x80, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "test_ecx_edx", .bytes = &.{ 0x85, 0xD1, 0xC3 }, .flag_mask = mask_logic },
+    .{ .name = "not_ecx", .bytes = &.{ 0xF7, 0xD1, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "add_eax_neg1", .bytes = &.{ 0x83, 0xC0, 0xFF, 0xC3 }, .flag_mask = mask_arith },
 };
 
 /// Linked image base of the fixture. The recomp32 profile uses the linked base (OD-1).
@@ -275,7 +308,61 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
         std.debug.print("lift corpus: expected {d} result lines, got {d}\n", .{ expected, index });
         return error.WrongLineCount;
     }
-    std.debug.print("lift corpus: {d} vectors, harness and native oracle agree\n", .{index});
+    std.debug.print("lift corpus: {d} cases, {d} vectors, harness and native oracle agree\n", .{ cases.len, index });
+}
+
+fn isIdentByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '.';
+}
+
+/// True when `word` occurs in `text` as a whole word, not inside a longer name.
+fn hasWord(text: []const u8, word: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, word)) |at| {
+        const end = at + word.len;
+        const left_ok = at == 0 or !isIdentByte(text[at - 1]);
+        const right_ok = end >= text.len or !isIdentByte(text[end]);
+        if (left_ok and right_ok) return true;
+        from = at + 1;
+    }
+    return false;
+}
+
+test "lifted corpus output has no poison-generating keyword, and every ret publishes the flags" {
+    const gpa = testing.allocator;
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+    var vas: [cases.len]u32 = undefined;
+    for (&vas, 0..) |*v, i| v.* = caseVa(i);
+
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    if (!lift.emitModule(&w, image, layout, &vas, &lift_err.writer)) {
+        std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+    const text = w.text();
+
+    // SC4: the lifter never emits a keyword that makes guest arithmetic poison (Pitfall 1).
+    for ([_][]const u8{ "nsw", "nuw", "exact", "inbounds", "nneg", "disjoint", "samesign" }) |bad| {
+        if (hasWord(text, bad)) {
+            std.debug.print("lift corpus: banned keyword '{s}' in the lifted output\n", .{bad});
+            return error.PoisonKeyword;
+        }
+    }
+    try testing.expect(std.mem.indexOf(u8, text, "target triple") == null);
+
+    // Each function has one ret, and it publishes the flags before returning.
+    const rets = std.mem.count(u8, text, "  ret void\n");
+    const publishes = std.mem.count(u8, text, "store i32 8, ptr @g_flag_k, align 4\n");
+    try testing.expectEqual(vas.len, rets);
+    try testing.expectEqual(rets, publishes);
 }
 
 test "dispatch.c declares each function and the table has one entry per VA" {

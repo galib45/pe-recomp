@@ -10,6 +10,8 @@ const decode = @import("x86/decode.zig");
 const ir = @import("lift/ir.zig");
 const manifest = @import("lift/manifest.zig");
 const profile = @import("lift/profile_recomp32.zig");
+const alu = @import("lift/alu.zig");
+const x86 = @import("lift/x86.zig");
 
 /// Usage line shared by every refusal of `lift`.
 pub const usage = "usage: pe-recomp lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--out <dir>]";
@@ -351,8 +353,9 @@ fn emitModuleBody(
     vas: []const u32,
     err: *std.Io.Writer,
 ) EmitError!void {
-    try w.comment("pe-recomp lift, profile recomp32, tracer form");
+    try w.comment("pe-recomp lift, profile recomp32, straight-line integer form");
     try profile.emitPrelude(w);
+    try alu.emitDeclares(w);
     for (vas) |va| {
         w.next_tmp = 0;
         const range = try codeRange(bytes, layout, va, err);
@@ -409,28 +412,11 @@ fn emitFunction(
         }
         const insn = result.insn;
         const len: usize = insn.length;
-        const opcode = bytes[off];
-        const mnem = decode.mnemonic(&insn);
-
-        if (len == 5 and opcode >= 0xB8 and opcode <= 0xBF and std.mem.eql(u8, mnem, "mov")) {
-            const reg = profile.reg_names[opcode - 0xB8];
-            const imm: u32 = std.mem.readInt(u32, bytes[off + 1 ..][0..4], .little);
-            const signed: i32 = @bitCast(imm);
-            try w.line("  ; 0x{X:0>8} mov {s}, imm32", .{ cur_va, reg });
-            try w.line("  store i32 {d}, ptr %r_{s}, align 4", .{ signed, reg });
-        } else if (len == 1 and opcode == 0xC3 and std.mem.eql(u8, mnem, "ret")) {
-            // ret pops the return address: esp = esp + 4 (a plain add, no wrap flags).
-            const t_old = w.tmp();
-            const t_new = w.tmp();
-            try w.line("  %t{d} = load i32, ptr %r_esp, align 4", .{t_old});
-            try w.line("  %t{d} = add i32 %t{d}, 4", .{ t_new, t_old });
-            try w.line("  store i32 %t{d}, ptr %r_esp, align 4", .{t_new});
+        const step = try x86.lowerInsn(w, cur_va, bytes[off .. off + len], &insn, err);
+        if (step == .ret) {
             try profile.emitExit(w);
             try profile.emitFunctionFooter(w);
             return;
-        } else {
-            err.print("lift: 0x{x:0>8}: unsupported {s}\n", .{ cur_va, mnem }) catch {};
-            return error.Refused;
         }
         cur_va += @intCast(len);
         off += len;
@@ -574,11 +560,11 @@ test "lift tracer: mov imm32 then ret writes a deterministic sub_00401000.ll tha
     }
 }
 
-test "lift refuses an instruction outside the tracer shapes: names the VA and mnemonic, writes no file" {
+test "lift refuses an instruction outside the supported forms: names the VA and mnemonic, writes no file" {
     const gpa = testing.allocator;
     const io = testing.io;
-    // B8 00 00 00 00 = mov eax, 0; 90 = nop (refused); C3 = ret.
-    const code = [_]u8{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0x90, 0xC3 };
+    // B8 00 00 00 00 = mov eax, 0; F4 = hlt (a privileged form, refused); C3 = ret.
+    const code = [_]u8{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xF4, 0xC3 };
     const image = try buildTextPe(gpa, &code);
     defer gpa.free(image);
 
@@ -594,7 +580,7 @@ test "lift refuses an instruction outside the tracer shapes: names the VA and mn
     var errw = std.Io.Writer.Allocating.init(gpa);
     defer errw.deinit();
     try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
-    try testing.expect(std.mem.indexOf(u8, errw.written(), "lift: 0x00401005: unsupported nop\n") != null);
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "lift: 0x00401005: unsupported hlt\n") != null);
     try testing.expectEqual(@as(usize, 0), out_w.written().len);
     try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_00401000.ll", .{})));
 }

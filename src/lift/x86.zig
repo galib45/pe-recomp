@@ -1,0 +1,584 @@
+const std = @import("std");
+const testing = std.testing;
+const decode = @import("../x86/decode.zig");
+const ir = @import("ir.zig");
+const flags = @import("flags.zig");
+const alu = @import("alu.zig");
+const profile = @import("profile_recomp32.zig");
+const Val = ir.Val;
+
+/// Errors of lowering one instruction: a write failure, or a refusal already printed to `err`.
+pub const Error = std.Io.Writer.Error || error{Refused};
+
+/// What the caller does after an instruction: continue with the next one, or the function
+/// has returned (the caller emits the exit contract).
+pub const Step = enum { next, ret };
+
+/// Index of esp in `profile.reg_names` (eax ecx edx ebx esp ebp esi edi).
+const esp_index: u3 = 4;
+
+/// A general-purpose register as Zydis names it: the encoding index (eax = 0 ... edi = 7), the
+/// width in bits, and for the byte registers ah, ch, dh and bh whether it is the high byte.
+/// Zydis values: AL=1..BH=8, AX=21..DI=28, EAX=37..EDI=44 (EnumRegister.h).
+const RegRef = struct {
+    gpr: u3,
+    width: u8,
+    high: bool = false,
+};
+
+fn regRef(zreg: u32) ?RegRef {
+    return switch (zreg) {
+        1...4 => .{ .gpr = @intCast(zreg - 1), .width = 8 },
+        5...8 => .{ .gpr = @intCast(zreg - 5), .width = 8, .high = true },
+        21...28 => .{ .gpr = @intCast(zreg - 21), .width = 16 },
+        37...44 => .{ .gpr = @intCast(zreg - 37), .width = 32 },
+        else => null,
+    };
+}
+
+/// Mnemonic to ALU operation. Anything not listed here is not an ALU form.
+const alu_names = [_]struct { name: []const u8, op: alu.Op }{
+    .{ .name = "add", .op = .add },
+    .{ .name = "adc", .op = .adc },
+    .{ .name = "sub", .op = .sub },
+    .{ .name = "sbb", .op = .sbb },
+    .{ .name = "cmp", .op = .cmp },
+    .{ .name = "neg", .op = .neg },
+    .{ .name = "inc", .op = .inc },
+    .{ .name = "dec", .op = .dec },
+    .{ .name = "and", .op = .and_ },
+    .{ .name = "or", .op = .or_ },
+    .{ .name = "xor", .op = .xor },
+    .{ .name = "test", .op = .test_ },
+    .{ .name = "not", .op = .not },
+};
+
+/// SETcc mnemonics with their condition code (the low nibble of the opcode). Each code lists its
+/// canonical spelling and the aliases a disassembler may print.
+const setcc_names = [_]struct { name: []const u8, cc: u4 }{
+    .{ .name = "seto", .cc = 0 },   .{ .name = "setno", .cc = 1 },
+    .{ .name = "setb", .cc = 2 },   .{ .name = "setc", .cc = 2 },   .{ .name = "setnae", .cc = 2 },
+    .{ .name = "setae", .cc = 3 },  .{ .name = "setnb", .cc = 3 },  .{ .name = "setnc", .cc = 3 },
+    .{ .name = "sete", .cc = 4 },   .{ .name = "setz", .cc = 4 },
+    .{ .name = "setne", .cc = 5 },  .{ .name = "setnz", .cc = 5 },
+    .{ .name = "setbe", .cc = 6 },  .{ .name = "setna", .cc = 6 },
+    .{ .name = "seta", .cc = 7 },   .{ .name = "setnbe", .cc = 7 },
+    .{ .name = "sets", .cc = 8 },   .{ .name = "setns", .cc = 9 },
+    .{ .name = "setp", .cc = 10 },  .{ .name = "setpe", .cc = 10 },
+    .{ .name = "setnp", .cc = 11 }, .{ .name = "setpo", .cc = 11 },
+    .{ .name = "setl", .cc = 12 },  .{ .name = "setnge", .cc = 12 },
+    .{ .name = "setge", .cc = 13 }, .{ .name = "setnl", .cc = 13 },
+    .{ .name = "setle", .cc = 14 }, .{ .name = "setng", .cc = 14 },
+    .{ .name = "setg", .cc = 15 },  .{ .name = "setnle", .cc = 15 },
+};
+
+fn setccCode(mnem: []const u8) ?u4 {
+    for (setcc_names) |e| {
+        if (std.mem.eql(u8, e.name, mnem)) return e.cc;
+    }
+    return null;
+}
+
+fn aluOf(mnem: []const u8) ?alu.Op {
+    for (alu_names) |e| {
+        if (std.mem.eql(u8, e.name, mnem)) return e.op;
+    }
+    return null;
+}
+
+/// Legacy prefixes in front of one instruction. `problem` names the first prefix this plan
+/// does not lower. 0x66 (operand size) is read through `opsize16`; 0x3E (ds) is the flat default.
+const Prefixes = struct {
+    opsize16: bool = false,
+    problem: ?[]const u8 = null,
+};
+
+fn scanPrefixes(bytes: []const u8) Prefixes {
+    var out: Prefixes = .{};
+    for (bytes) |b| {
+        switch (b) {
+            0x66 => out.opsize16 = true,
+            0x3E => {},
+            0x26 => {
+                out.problem = "segment override es is not supported yet";
+                return out;
+            },
+            0x2E => {
+                out.problem = "segment override cs is not supported yet";
+                return out;
+            },
+            0x36 => {
+                out.problem = "segment override ss is not supported yet";
+                return out;
+            },
+            0x64 => {
+                out.problem = "segment override fs is not supported yet";
+                return out;
+            },
+            0x65 => {
+                out.problem = "segment override gs is not supported yet";
+                return out;
+            },
+            0x67 => {
+                out.problem = "16-bit address size is not supported yet";
+                return out;
+            },
+            0xF0 => {
+                out.problem = "lock prefix is not supported yet";
+                return out;
+            },
+            0xF2, 0xF3 => {
+                out.problem = "rep prefix is not supported yet";
+                return out;
+            },
+            else => return out, // the first non-prefix byte is the opcode
+        }
+    }
+    return out;
+}
+
+/// Per-instruction state: the writer, the instruction, and where a refusal is reported.
+const Ctx = struct {
+    w: *ir.Writer,
+    va: u32,
+    insn: *const decode.Insn,
+    err: *std.Io.Writer,
+    opsize16: bool,
+
+    fn mnem(self: Ctx) []const u8 {
+        return decode.mnemonic(self.insn);
+    }
+
+    /// Refuse with a reason. Nothing is written to the module; the caller discards it.
+    fn refuse(self: Ctx, reason: []const u8) Error {
+        self.err.print("lift: 0x{x:0>8}: unsupported {s}: {s}\n", .{ self.va, self.mnem(), reason }) catch {};
+        return error.Refused;
+    }
+
+    fn refuseBare(self: Ctx) Error {
+        self.err.print("lift: 0x{x:0>8}: unsupported {s}\n", .{ self.va, self.mnem() }) catch {};
+        return error.Refused;
+    }
+
+    fn operand(self: Ctx, i: usize) Error!decode.PeOperand {
+        return decode.operand(self.insn, i) orelse self.refuse("missing operand");
+    }
+};
+
+/// Lower one decoded instruction at `va` into the current block. `bytes` are the instruction's
+/// own bytes. Returns `.ret` when the instruction ends the function, `.next` otherwise. An
+/// instruction outside this plan's forms is refused with the VA and mnemonic, and nothing is kept.
+pub fn lowerInsn(
+    w: *ir.Writer,
+    va: u32,
+    bytes: []const u8,
+    insn: *const decode.Insn,
+    err: *std.Io.Writer,
+) Error!Step {
+    const pre = scanPrefixes(bytes);
+    var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = pre.opsize16 };
+    const mnem = decode.mnemonic(insn);
+    if (pre.problem) |why| return ctx.refuse(why);
+
+    // One comment per instruction with its VA and mnemonic. Both are fixed tokens; the writer
+    // sanitises them anyway.
+    var note_buf: [64]u8 = undefined;
+    const note = std.fmt.bufPrint(&note_buf, "0x{X:0>8} {s}", .{ va, mnem }) catch "";
+    try w.comment(note);
+
+    if (std.mem.eql(u8, mnem, "nop")) return .next;
+    if (std.mem.eql(u8, mnem, "ret")) return lowerRet(&ctx);
+    if (std.mem.eql(u8, mnem, "mov")) {
+        try lowerMov(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "movzx")) {
+        try lowerExtend(&ctx, false);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "movsx")) {
+        try lowerExtend(&ctx, true);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "lea")) {
+        try lowerLea(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "xchg")) {
+        try lowerXchg(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "push")) {
+        try lowerPush(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "pop")) {
+        try lowerPop(&ctx);
+        return .next;
+    }
+    if (std.mem.startsWith(u8, mnem, "set")) {
+        const cc = setccCode(mnem) orelse return ctx.refuseBare();
+        try lowerSetcc(&ctx, cc);
+        return .next;
+    }
+    if (aluOf(mnem)) |op| {
+        try lowerAlu(&ctx, op);
+        return .next;
+    }
+    return ctx.refuseBare();
+}
+
+/// `%tN = load i32, ptr %r_<reg>`: the full 32-bit register.
+fn loadGpr(w: *ir.Writer, gpr: u3) !Val {
+    const t = w.tmp();
+    try w.line("  %t{d} = load i32, ptr %r_{s}, align 4", .{ t, profile.reg_names[gpr] });
+    return .{ .tmp = t };
+}
+
+/// Read a register at its own width. A high byte is shifted down first.
+fn readReg(w: *ir.Writer, r: RegRef) !Val {
+    const full = try loadGpr(w, r.gpr);
+    if (r.width == 32) return full;
+    var src = full;
+    if (r.high) src = try alu.binop(w, "lshr", 32, full, .{ .konst = 8 });
+    const t = w.tmp();
+    try w.line("  %t{d} = trunc i32 {f} to {s}", .{ t, src, alu.intTy(r.width) });
+    return .{ .tmp = t };
+}
+
+/// Write a register at its width. A 16-bit or 8-bit write merges into the 32-bit alloca and
+/// keeps the other bits; no separate sub-register alloca exists (research Pattern 2).
+fn writeReg(w: *ir.Writer, r: RegRef, v: Val) !void {
+    const name = profile.reg_names[r.gpr];
+    if (r.width == 32) {
+        try w.line("  store i32 {f}, ptr %r_{s}, align 4", .{ v, name });
+        return;
+    }
+    const cur = try loadGpr(w, r.gpr);
+    const keep: i64 = if (r.width == 16) -65536 else if (r.high) -65281 else -256;
+    const kept = try alu.binop(w, "and", 32, cur, .{ .konst = keep });
+    const wide_t = w.tmp();
+    try w.line("  %t{d} = zext {s} {f} to i32", .{ wide_t, alu.intTy(r.width), v });
+    var part: Val = .{ .tmp = wide_t };
+    if (r.high) part = try alu.binop(w, "shl", 32, part, .{ .konst = 8 });
+    const merged = try alu.binop(w, "or", 32, kept, part);
+    try w.line("  store i32 {f}, ptr %r_{s}, align 4", .{ merged, name });
+}
+
+/// An immediate as a constant of `width` bits. The encoded immediate is sign-extended from its
+/// own size first, so `83 C0 FF` (add eax, -1) reads -1 whatever the decoder stored.
+fn immVal(op: decode.PeOperand, width: u8) Val {
+    var bits: u32 = op.size_bits;
+    if (bits == 0 or bits > 64) bits = width;
+    const shift: u6 = @intCast(64 - bits);
+    const sx: i64 = @as(i64, @bitCast(op.imm << shift)) >> shift;
+    return .{ .konst = wrapTo(sx, width) };
+}
+
+/// `v` as a signed value of `width` bits, wrapped the way the machine would hold it.
+fn wrapTo(v: i64, width: u8) i64 {
+    return switch (width) {
+        8 => @as(i8, @truncate(v)),
+        16 => @as(i16, @truncate(v)),
+        32 => @as(i32, @truncate(v)),
+        else => unreachable,
+    };
+}
+
+/// `sext`/`zext` from `from` bits to `to` bits.
+fn extend(w: *ir.Writer, signed: bool, from: u8, v: Val, to: u8) !Val {
+    const t = w.tmp();
+    try w.line("  %t{d} = {s} {s} {f} to {s}", .{
+        t, if (signed) "sext" else "zext", alu.intTy(from), v, alu.intTy(to),
+    });
+    return .{ .tmp = t };
+}
+
+/// Width in bits of a register or memory operand (8, 16 or 32).
+fn widthOf(ctx: *Ctx, op: decode.PeOperand) Error!u8 {
+    if (op.type == decode.operand_register) {
+        const r = regRef(op.reg) orelse return ctx.refuse("register is not a general-purpose register");
+        return r.width;
+    }
+    if (op.type == decode.operand_memory) {
+        if (op.size_bits == 8 or op.size_bits == 16 or op.size_bits == 32) return @intCast(op.size_bits);
+        return ctx.refuse("memory operand size is not supported yet");
+    }
+    return ctx.refuse("operand kind has no width");
+}
+
+/// A resolved operand: a register, a pointer into guest memory (a temporary `ptr`), or an
+/// immediate that is read at whatever width the instruction uses.
+const Loc = union(enum) {
+    reg: RegRef,
+    ptr: u32,
+    imm: decode.PeOperand,
+};
+
+fn addrReg(ctx: *Ctx, zreg: u32) Error!Val {
+    const r = regRef(zreg) orelse return ctx.refuse("address register is not supported");
+    if (r.width != 32) return ctx.refuse("16-bit address registers are not supported yet");
+    return loadGpr(ctx.w, r.gpr);
+}
+
+/// The 32-bit effective address base + index*scale + disp, computed with wrapping add and mul
+/// and no flags. Always returns a temporary or a constant of i32.
+fn effectiveAddress(ctx: *Ctx, op: decode.PeOperand) Error!Val {
+    var acc: ?Val = null;
+    if (op.mem_base != decode.register_none) acc = try addrReg(ctx, op.mem_base);
+    if (op.mem_index != decode.register_none) {
+        var idx = try addrReg(ctx, op.mem_index);
+        if (op.mem_scale > 1) idx = try alu.binop(ctx.w, "mul", 32, idx, .{ .konst = @intCast(op.mem_scale) });
+        acc = if (acc) |a| try alu.binop(ctx.w, "add", 32, a, idx) else idx;
+    }
+    const disp: i64 = @as(i32, @truncate(op.mem_disp));
+    if (op.mem_has_disp != 0 and disp != 0) {
+        acc = if (acc) |a|
+            try alu.binop(ctx.w, "add", 32, a, .{ .konst = disp })
+        else
+            try alu.binop(ctx.w, "add", 32, .{ .konst = 0 }, .{ .konst = disp });
+    } else if (acc == null) {
+        acc = try alu.binop(ctx.w, "add", 32, .{ .konst = 0 }, .{ .konst = 0 });
+    }
+    return acc.?;
+}
+
+/// A pointer into guest memory at the 32-bit address `ea`: the address is zero-extended to
+/// i64 and offset from the once-per-function `%mem` (research Pattern 2). The GEP has no
+/// bounds attribute, and the access is align 1.
+fn guestPtr(w: *ir.Writer, ea: Val) !u32 {
+    const wide = w.tmp();
+    try w.line("  %t{d} = zext i32 {f} to i64", .{ wide, ea });
+    const p = w.tmp();
+    try w.line("  %t{d} = getelementptr i8, ptr %mem, i64 %t{d}", .{ p, wide });
+    return p;
+}
+
+fn resolve(ctx: *Ctx, op: decode.PeOperand) Error!Loc {
+    if (op.type == decode.operand_register) {
+        const r = regRef(op.reg) orelse return ctx.refuse("register is not a general-purpose register");
+        return .{ .reg = r };
+    }
+    if (op.type == decode.operand_memory) {
+        const ea = try effectiveAddress(ctx, op);
+        return .{ .ptr = try guestPtr(ctx.w, ea) };
+    }
+    if (op.type == decode.operand_immediate) return .{ .imm = op };
+    return ctx.refuse("operand kind is not supported yet");
+}
+
+/// Read an operand as a `width`-bit value. Registers must already have that width.
+fn readLoc(ctx: *Ctx, loc: Loc, width: u8) Error!Val {
+    switch (loc) {
+        .reg => |r| {
+            if (r.width != width) return ctx.refuse("operand widths differ");
+            return readReg(ctx.w, r);
+        },
+        .ptr => |p| {
+            const t = ctx.w.tmp();
+            try ctx.w.line("  %t{d} = load {s}, ptr %t{d}, align 1", .{ t, alu.intTy(width), p });
+            return .{ .tmp = t };
+        },
+        .imm => |op| return immVal(op, width),
+    }
+}
+
+fn writeLoc(ctx: *Ctx, loc: Loc, width: u8, v: Val) Error!void {
+    switch (loc) {
+        .reg => |r| {
+            if (r.width != width) return ctx.refuse("operand widths differ");
+            try writeReg(ctx.w, r, v);
+        },
+        .ptr => |p| try ctx.w.line("  store {s} {f}, ptr %t{d}, align 1", .{ alu.intTy(width), v, p }),
+        .imm => return ctx.refuse("an immediate cannot be a destination"),
+    }
+}
+
+/// ret pops the return address: esp = esp + 4 (a plain add, no wrap flags). A ret with an
+/// immediate is a later plan's form.
+fn lowerRet(ctx: *Ctx) Error!Step {
+    if (ctx.insn.operand_count_visible != 0) return ctx.refuse("ret with an immediate is not supported yet");
+    const old = try loadGpr(ctx.w, esp_index);
+    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 });
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+    return .ret;
+}
+
+fn lowerMov(ctx: *Ctx) Error!void {
+    const dst_op = try ctx.operand(0);
+    const src_op = try ctx.operand(1);
+    const width = try widthOf(ctx, dst_op);
+    const dst = try resolve(ctx, dst_op);
+    const src = try resolve(ctx, src_op);
+    const v = try readLoc(ctx, src, width);
+    try writeLoc(ctx, dst, width, v);
+}
+
+/// movzx and movsx: widen an 8- or 16-bit source into the destination width.
+fn lowerExtend(ctx: *Ctx, signed: bool) Error!void {
+    const dst_op = try ctx.operand(0);
+    const src_op = try ctx.operand(1);
+    const dw = try widthOf(ctx, dst_op);
+    const sw = try widthOf(ctx, src_op);
+    if (sw >= dw) return ctx.refuse("extension must widen its operand");
+    const dst = try resolve(ctx, dst_op);
+    const src = try resolve(ctx, src_op);
+    const v = try readLoc(ctx, src, sw);
+    const wide = try extend(ctx.w, signed, sw, v, dw);
+    try writeLoc(ctx, dst, dw, wide);
+}
+
+/// lea r32, m: the effective address goes into the register; no memory access, no flags.
+fn lowerLea(ctx: *Ctx) Error!void {
+    const dst_op = try ctx.operand(0);
+    const src_op = try ctx.operand(1);
+    if (dst_op.type != decode.operand_register) return ctx.refuse("lea needs a register destination");
+    if (src_op.type != decode.operand_memory) return ctx.refuse("lea needs a memory operand");
+    const r = regRef(dst_op.reg) orelse return ctx.refuse("register is not a general-purpose register");
+    if (r.width != 32) return ctx.refuse("lea into a 16-bit or 8-bit register is not supported yet");
+    const ea = try effectiveAddress(ctx, src_op);
+    try writeReg(ctx.w, r, ea);
+}
+
+/// xchg, in the general and the short (eax, reg) forms alike: read both, then write both.
+fn lowerXchg(ctx: *Ctx) Error!void {
+    const op0 = try ctx.operand(0);
+    const op1 = try ctx.operand(1);
+    const width = try widthOf(ctx, op0);
+    if ((try widthOf(ctx, op1)) != width) return ctx.refuse("operand widths differ");
+    const a = try resolve(ctx, op0);
+    const b = try resolve(ctx, op1);
+    const va = try readLoc(ctx, a, width);
+    const vb = try readLoc(ctx, b, width);
+    try writeLoc(ctx, a, width, vb);
+    try writeLoc(ctx, b, width, va);
+}
+
+/// push r32, push m32, push imm (sign-extended to 32 bits). The source is read before esp
+/// moves, so `push esp` pushes the old value and a memory source uses the old esp.
+fn lowerPush(ctx: *Ctx) Error!void {
+    if (ctx.opsize16) return ctx.refuse("16-bit push is not supported yet");
+    const op = try ctx.operand(0);
+    const src = try resolve(ctx, op);
+    var v: Val = undefined;
+    switch (src) {
+        .reg => |r| {
+            if (r.width != 32) return ctx.refuse("16-bit push is not supported yet");
+            v = try readReg(ctx.w, r);
+        },
+        .imm => v = immVal(op, 32),
+        .ptr => |p| {
+            const t = ctx.w.tmp();
+            try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, p });
+            v = .{ .tmp = t };
+        },
+    }
+    const old = try loadGpr(ctx.w, esp_index);
+    const new = try alu.binop(ctx.w, "sub", 32, old, .{ .konst = 4 });
+    const slot = try guestPtr(ctx.w, new);
+    try ctx.w.line("  store i32 {f}, ptr %t{d}, align 1", .{ v, slot });
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+}
+
+/// pop r32, pop m32. The value comes from the old esp; esp moves up by 4; then the destination
+/// is written. A memory destination computes its address after esp moved (Intel SDM), and a
+/// register destination written last makes `pop esp` end with the popped value.
+fn lowerPop(ctx: *Ctx) Error!void {
+    if (ctx.opsize16) return ctx.refuse("16-bit pop is not supported yet");
+    const op = try ctx.operand(0);
+    const old = try loadGpr(ctx.w, esp_index);
+    const from = try guestPtr(ctx.w, old);
+    const t = ctx.w.tmp();
+    try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, from });
+    const v: Val = .{ .tmp = t };
+    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 });
+    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+    const dst = try resolve(ctx, op);
+    try writeLoc(ctx, dst, 32, v);
+}
+
+/// setcc r/m8: the flag condition as 0 or 1 in the byte.
+fn lowerSetcc(ctx: *Ctx, cc: u4) Error!void {
+    const op = try ctx.operand(0);
+    if ((try widthOf(ctx, op)) != 8) return ctx.refuse("setcc needs an 8-bit operand");
+    const dst = try resolve(ctx, op);
+    const bit = try flags.cond(ctx.w, cc);
+    const byte = try alu.zextI1(ctx.w, bit, 8);
+    try writeLoc(ctx, dst, 8, byte);
+}
+
+/// add, adc, sub, sbb, cmp, neg, inc, dec, and, or, xor, test, not: one or two operands. Reads
+/// the operands at the destination's width, lowers the operation, and writes the destination
+/// unless the operation is cmp or test.
+fn lowerAlu(ctx: *Ctx, op: alu.Op) Error!void {
+    const dst_op = try ctx.operand(0);
+    const width = try widthOf(ctx, dst_op);
+    const dst = try resolve(ctx, dst_op);
+    const a = try readLoc(ctx, dst, width);
+    var b: Val = .{ .konst = 0 };
+    if (ctx.insn.operand_count_visible >= 2) {
+        const src_op = try ctx.operand(1);
+        const src = try resolve(ctx, src_op);
+        b = try readLoc(ctx, src, width);
+    }
+    const r = try alu.lower(ctx.w, op, width, a, b);
+    if (alu.writesDest(op)) try writeLoc(ctx, dst, width, r);
+}
+
+test "x86 register names map to encoding index and width" {
+    const al = regRef(1).?;
+    try testing.expectEqual(@as(u3, 0), al.gpr);
+    try testing.expectEqual(@as(u8, 8), al.width);
+    try testing.expect(!al.high);
+    const ah = regRef(5).?;
+    try testing.expectEqual(@as(u3, 0), ah.gpr);
+    try testing.expect(ah.high);
+    const bh = regRef(8).?;
+    try testing.expectEqual(@as(u3, 3), bh.gpr);
+    try testing.expect(bh.high);
+    const ax = regRef(21).?;
+    try testing.expectEqual(@as(u8, 16), ax.width);
+    const edi = regRef(44).?;
+    try testing.expectEqual(@as(u3, 7), edi.gpr);
+    try testing.expectEqual(@as(u8, 32), edi.width);
+    try testing.expect(regRef(0) == null);
+    try testing.expect(regRef(9) == null); // spl: needs a REX prefix
+}
+
+test "setcc names cover all 16 condition codes and their aliases" {
+    var seen: [16]bool = @splat(false);
+    for (setcc_names) |e| seen[e.cc] = true;
+    for (seen) |s| try testing.expect(s);
+    try testing.expectEqual(@as(?u4, 4), setccCode("sete"));
+    try testing.expectEqual(@as(?u4, 4), setccCode("setz"));
+    try testing.expectEqual(@as(?u4, 12), setccCode("setl"));
+    try testing.expectEqual(@as(?u4, null), setccCode("setx"));
+}
+
+test "prefixes: 0x66 and ds are accepted; lock, rep, address size and other segments are refused" {
+    try testing.expect(scanPrefixes(&.{ 0x3E, 0x8B }).problem == null);
+    try testing.expect(scanPrefixes(&.{ 0x66, 0xB8 }).opsize16);
+    try testing.expect(scanPrefixes(&.{ 0xF0, 0x01 }).problem != null);
+    try testing.expect(scanPrefixes(&.{ 0xF3, 0xA5 }).problem != null);
+    try testing.expect(scanPrefixes(&.{ 0x67, 0x8B }).problem != null);
+    const fs = scanPrefixes(&.{ 0x64, 0x8B }).problem.?;
+    try testing.expect(std.mem.indexOf(u8, fs, "fs") != null);
+}
+
+test "immediates are sign-extended from their encoded size" {
+    // imm8 0xFF in an add r/m32 form is -1 at 32 bits, whatever the decoder stored in imm.
+    const op8: decode.PeOperand = std.mem.zeroes(decode.PeOperand);
+    var op = op8;
+    op.type = decode.operand_immediate;
+    op.size_bits = 8;
+    op.imm = 0xFF;
+    try testing.expectEqual(@as(i64, -1), immVal(op, 32).konst);
+    op.imm = 0xFFFFFFFFFFFFFFFF;
+    try testing.expectEqual(@as(i64, -1), immVal(op, 32).konst);
+    op.size_bits = 8;
+    op.imm = 0x7f;
+    try testing.expectEqual(@as(i64, 127), immVal(op, 8).konst);
+    op.size_bits = 8;
+    op.imm = 0x80;
+    try testing.expectEqual(@as(i64, -128), immVal(op, 8).konst);
+}
