@@ -17,6 +17,8 @@ pub const Config = struct {
     skip_ranges: []const Range = &.{},
     stub_names: []const []const u8 = &.{},
     allow_writable_executable: []const []const u8 = &.{},
+    /// `[image] base`: the base the image is rebased to. Null when the key is absent.
+    image_base: ?u32 = null,
 
     pub fn deinit(self: *Config) void {
         self.arena.deinit();
@@ -126,6 +128,11 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
             if (!std.mem.eql(u8, e.key, "allow_writable_executable")) return unknownKey(diag, t.name, e.key);
             cfg.allow_writable_executable = try stringList(a, diag, "code.allow_writable_executable", e.value);
         }
+    } else if (std.mem.eql(u8, t.name, "image")) {
+        for (t.entries) |e| {
+            if (!std.mem.eql(u8, e.key, "base")) return unknownKey(diag, t.name, e.key);
+            cfg.image_base = try imageBase(diag, e.value);
+        }
     } else {
         return failKey(diag, t.name, "unknown table");
     }
@@ -206,6 +213,25 @@ fn nameList(a: std.mem.Allocator, diag: *ConfigError, value: toml.Value) Failure
         },
         else => return failKey(diag, key, "expected a string array"),
     }
+}
+
+/// Why `base` cannot be an image base, or null when it can: it must be nonzero and
+/// 64 KB aligned. The `lift --base` flag uses the same check.
+pub fn baseProblem(base: u32) ?[]const u8 {
+    if (base == 0) return "base must not be zero";
+    if (base & 0xFFFF != 0) return "base must be 64 KB aligned (low 16 bits zero)";
+    return null;
+}
+
+fn imageBase(diag: *ConfigError, value: toml.Value) Failure!u32 {
+    const key = "image.base";
+    const v: u64 = switch (value) {
+        .int => |x| x,
+        else => return failKey(diag, key, "expected an integer"),
+    };
+    const base = std.math.cast(u32, v) orelse return failKey(diag, key, "value exceeds u32");
+    if (baseProblem(base)) |why| return failKey(diag, key, why);
+    return base;
 }
 
 fn stringList(a: std.mem.Allocator, diag: *ConfigError, key: []const u8, value: toml.Value) Failure![]const []const u8 {
@@ -388,4 +414,60 @@ test "config: the D-04 example still parses unchanged" {
     try testing.expectEqualStrings("ExitProcess", cfg.stub_names[0]);
     // New field should be empty
     try testing.expectEqual(@as(usize, 0), cfg.allow_writable_executable.len);
+}
+
+// ==== Phase 4 plan 02: [image] base ====
+
+test "config: [image] base parses as the chosen image base" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "game.toml", "[image]\nbase = 0x20000000\n", &diag);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(?u32, 0x20000000), cfg.image_base);
+}
+
+test "config: a missing [image] table leaves image_base null" {
+    var diag: ConfigError = .{};
+    var cfg = try parse(testing.allocator, "game.toml", "[entry]\npoints = [0x1000]\n", &diag);
+    defer cfg.deinit();
+    try testing.expect(cfg.image_base == null);
+}
+
+test "config: an unknown key in [image] names file and image.key" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[image]\nbse = 0x20000000\n", &diag),
+    );
+    try testing.expectEqualStrings("game.toml", diag.file);
+    try testing.expectEqualStrings("image.bse", diag.key.?);
+}
+
+test "config: an [image] base that is not 64 KB aligned fails at image.base" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[image]\nbase = 0x10001000\n", &diag),
+    );
+    try testing.expectEqualStrings("image.base", diag.key.?);
+    try testing.expectEqualStrings("base must be 64 KB aligned (low 16 bits zero)", diag.reason);
+}
+
+test "config: an [image] base of zero fails at image.base" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[image]\nbase = 0\n", &diag),
+    );
+    try testing.expectEqualStrings("image.base", diag.key.?);
+    try testing.expectEqualStrings("base must not be zero", diag.reason);
+}
+
+test "config: an [image] base above u32 fails at image.base" {
+    var diag: ConfigError = .{};
+    try testing.expectError(
+        error.ConfigInvalid,
+        parse(testing.allocator, "game.toml", "[image]\nbase = 0x100000000\n", &diag),
+    );
+    try testing.expectEqualStrings("image.base", diag.key.?);
+    try testing.expectEqualStrings("value exceeds u32", diag.reason);
 }

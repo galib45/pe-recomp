@@ -160,7 +160,9 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
     var vas: [cases.len]u32 = undefined;
     for (&vas, 0..) |*v, i| v.* = caseVa(i);
 
-    // 1. Lift every case into one module through the library entry point.
+    // 1. Lift every case into one module through the library entry point. The fixture is
+    //    emitted at its own base (delta 0), the same as `lift --base 0x00400000`, so the
+    //    harness loads the original fixture bytes unchanged.
     var w = ir.Writer.init(gpa);
     defer w.deinit();
     var lift_err = std.Io.Writer.Allocating.init(gpa);

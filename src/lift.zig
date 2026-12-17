@@ -1,9 +1,14 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const pe32 = @import("pe/pe32.zig");
 const protect = @import("pe/protect.zig");
+const rebase = @import("pe/rebase.zig");
+const relocs = @import("pe/relocs.zig");
+const config = @import("config/config.zig");
 const decode = @import("x86/decode.zig");
 const ir = @import("lift/ir.zig");
+const manifest = @import("lift/manifest.zig");
 const profile = @import("lift/profile_recomp32.zig");
 
 /// Usage line shared by every refusal of `lift`.
@@ -12,17 +17,24 @@ pub const usage = "usage: pe-recomp lift <exe> --function <hexVA> [--base <hexVA
 /// Default output directory (Phase 1 D-08). Gitignored; never a source path.
 pub const default_out_dir = "src/recomp/gen";
 
+/// Default image base (RT-01, OD-1). `--base` and config `[image] base` override it.
+pub const default_base: u32 = 0x10000000;
+
 const Options = struct {
     path: []const u8 = "",
     function_va: u32 = 0,
     out_dir: []const u8 = default_out_dir,
+    base: ?u32 = null,
+    config_path: ?[]const u8 = null,
 };
 
-/// `lift <exe> --function <hexVA> [--out <dir>]`: lift one straight-line function to
-/// `sub_<VA>.ll` in the recomp32 profile. This is the tracer form: a run of
-/// `mov r32, imm32` instructions followed by `ret`. Anything else exits 1 with the VA
-/// and mnemonic and writes nothing. Exit codes: 0 ok, 1 refused or unreadable, 2 usage,
-/// 3 reserved option not implemented yet.
+/// `lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--out <dir>]`: rebase
+/// a copy of the image to the chosen base (RT-01), lift one straight-line function to
+/// `sub_<VA>.ll` at its emitted VA, and write `image.exe` (when the base changed) and
+/// `manifest.txt`. This is the tracer form: a run of `mov r32, imm32` instructions followed
+/// by `ret`. Anything else exits 1 with the VA and mnemonic and writes nothing. Exit codes:
+/// 0 ok, 1 refused or unreadable (including a rebase or config refusal), 2 usage (including
+/// a bad `--base`).
 pub fn runWith(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -89,19 +101,53 @@ pub fn runWith(
         return 1;
     }
 
+    // The base: --base, else config [image] base, else the default (RT-01).
+    var cfg_holder: ?config.Config = null;
+    defer if (cfg_holder) |*c| c.deinit();
+    var cfg_base: ?u32 = null;
+    if (opts.config_path) |cp| {
+        var cdiag: config.ConfigError = .{};
+        cfg_holder = config.load(io, gpa, cp, &cdiag) catch |e| {
+            switch (e) {
+                error.ConfigInvalid => err.print("lift: {f}\n", .{cdiag}) catch {},
+                error.OutOfMemory => err.print("lift: config: out of memory\n", .{}) catch {},
+            }
+            return 1;
+        };
+        cfg_base = cfg_holder.?.image_base;
+    }
+    const chosen_base = opts.base orelse cfg_base orelse default_base;
+
+    // Rebase a copy. Every later step reads only the copy, so every VA the emitter sees is in
+    // the chosen base's coordinates (research Pitfall 8).
+    const rebased = rebase.rebaseOpts(gpa, bytes, layout, chosen_base, .{}) catch |e| {
+        err.print("lift: {s}: rebase refused: {s}\n", .{ opts.path, rebase.reason(e) }) catch {};
+        return 1;
+    };
+    defer rebased.deinit(gpa);
+    var rdiag: pe32.Diag = .{};
+    const rinfo = pe32.identify(rebased.bytes, &rdiag) catch {
+        err.print("lift: {s}: internal: rebased image is not a PE file\n", .{opts.path}) catch {};
+        return 1;
+    };
+    const rlayout = pe32.readLayout(gpa, rebased.bytes, rinfo) catch {
+        err.print("lift: {s}: internal: rebased image layout is invalid\n", .{opts.path}) catch {};
+        return 1;
+    };
+    defer rlayout.deinit(gpa);
+
+    // The function VA is given in the input's coordinates; the code is emitted at VA + delta.
+    const emitted_va = opts.function_va +% rebased.delta;
+
     // Emit the module in memory. Nothing reaches disk until the whole lift succeeds.
-    const va = opts.function_va;
     var w = ir.Writer.init(gpa);
     defer w.deinit();
-    if (!emitModule(&w, bytes, layout, &.{va}, err)) return 1;
+    if (!emitModule(&w, rebased.bytes, rlayout, &.{emitted_va}, err)) return 1;
 
-    // Atomic write: a temporary name, then a rename into place.
     var name_buf: [8]u8 = undefined;
-    const va_text = ir.va8(&name_buf, va);
-    var final_buf: [32]u8 = undefined;
-    const final_name = std.fmt.bufPrint(&final_buf, "sub_{s}.ll", .{va_text}) catch unreachable;
-    var tmp_buf: [48]u8 = undefined;
-    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".sub_{s}.ll.tmp", .{va_text}) catch unreachable;
+    const va_text = ir.va8(&name_buf, emitted_va);
+    var ll_buf: [32]u8 = undefined;
+    const ll_name = std.fmt.bufPrint(&ll_buf, "sub_{s}.ll", .{va_text}) catch unreachable;
 
     std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
         err.print("lift: {s}: cannot create output directory ({s})\n", .{ opts.out_dir, @errorName(e) }) catch {};
@@ -113,17 +159,87 @@ pub fn runWith(
     };
     defer out_dir.close(io);
 
-    out_dir.writeFile(io, .{ .sub_path = tmp_name, .data = w.text() }) catch |e| {
-        err.print("lift: cannot write {s} ({s})\n", .{ tmp_name, @errorName(e) }) catch {};
+    // The rebased image first, then the module, then the manifest that describes both.
+    const image_written = rebased.delta != 0;
+    if (image_written) {
+        if (!writeAtomic(io, out_dir, "image.exe", rebased.bytes, err)) return 1;
+        out.print("lift: wrote {s}/image.exe\n", .{opts.out_dir}) catch {};
+    }
+    if (!writeAtomic(io, out_dir, ll_name, w.text(), err)) return 1;
+
+    var manifest_out = std.Io.Writer.Allocating.init(gpa);
+    defer manifest_out.deinit();
+    writeManifest(&manifest_out.writer, bytes, opts.function_va, emitted_va, rebased, ll_name, image_written) catch {
+        err.print("lift: cannot build the manifest\n", .{}) catch {};
         return 1;
     };
-    out_dir.rename(tmp_name, out_dir, final_name, io) catch |e| {
-        out_dir.deleteFile(io, tmp_name) catch {};
-        err.print("lift: cannot rename into place ({s})\n", .{@errorName(e)}) catch {};
-        return 1;
-    };
-    out.print("lift: wrote {s}/{s}\n", .{ opts.out_dir, final_name }) catch {};
+    if (!writeAtomic(io, out_dir, "manifest.txt", manifest_out.written(), err)) return 1;
+
+    out.print("lift: wrote {s}/{s}\n", .{ opts.out_dir, ll_name }) catch {};
+    out.print("lift: wrote {s}/manifest.txt\n", .{opts.out_dir}) catch {};
     return 0;
+}
+
+/// The manifest for one lift (RT-01). Fixed key order, no timestamps, no paths. The digest
+/// is over the input bytes as read, before any rebase.
+fn writeManifest(
+    w: *std.Io.Writer,
+    input: []const u8,
+    function_va: u32,
+    emitted_va: u32,
+    rebased: rebase.Rebased,
+    ll_name: []const u8,
+    image_written: bool,
+) std.Io.Writer.Error!void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(input, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+
+    var b_orig: [10]u8 = undefined;
+    var b_linked: [10]u8 = undefined;
+    var b_delta: [10]u8 = undefined;
+    var b_in: [10]u8 = undefined;
+    var b_out: [10]u8 = undefined;
+    var dec: [16]u8 = undefined;
+    var func: [24]u8 = undefined;
+    const highlow = std.fmt.bufPrint(&dec, "{d}", .{rebased.highlow_applied}) catch unreachable;
+    const func_text = std.fmt.bufPrint(&func, "{s}->{s}", .{
+        manifest.hex32(&b_in, function_va),
+        manifest.hex32(&b_out, emitted_va),
+    }) catch unreachable;
+
+    const fields = [_]manifest.Field{
+        .{ .key = "manifest_version", .value = "1" },
+        .{ .key = "tool", .value = "pe-recomp" },
+        .{ .key = "zig", .value = builtin.zig_version_string },
+        .{ .key = "input_sha256", .value = hex[0..] },
+        .{ .key = "profile", .value = "recomp32" },
+        .{ .key = "original_image_base", .value = manifest.hex32(&b_orig, rebased.original_base) },
+        .{ .key = "linked_image_base", .value = manifest.hex32(&b_linked, rebased.linked_base) },
+        .{ .key = "delta", .value = manifest.hex32(&b_delta, rebased.delta) },
+        .{ .key = "highlow_applied", .value = highlow },
+        .{ .key = "function", .value = func_text },
+        .{ .key = "output", .value = ll_name },
+        .{ .key = "image_written", .value = if (image_written) "1" else "0" },
+    };
+    try manifest.write(w, &fields);
+}
+
+/// Write `data` to `dir/name` through a temporary name and a rename, so no reader sees a
+/// partial file. Returns false after printing the reason to `err`.
+fn writeAtomic(io: std.Io, dir: std.Io.Dir, name: []const u8, data: []const u8, err: *std.Io.Writer) bool {
+    var tmp_buf: [64]u8 = undefined;
+    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{name}) catch return false;
+    dir.writeFile(io, .{ .sub_path = tmp_name, .data = data }) catch |e| {
+        err.print("lift: cannot write {s} ({s})\n", .{ tmp_name, @errorName(e) }) catch {};
+        return false;
+    };
+    dir.rename(tmp_name, dir, name, io) catch |e| {
+        dir.deleteFile(io, tmp_name) catch {};
+        err.print("lift: cannot rename into place ({s})\n", .{@errorName(e)}) catch {};
+        return false;
+    };
+    return true;
 }
 
 /// Parse `lift` arguments. Returns an exit code when the run must stop, else null.
@@ -132,6 +248,7 @@ fn parseArgs(err: *std.Io.Writer, args: []const []const u8, opts: *Options) ?u8 
     var path_opt: ?[]const u8 = null;
     var function_given = false;
     var out_given = false;
+    var base_given = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -144,9 +261,19 @@ fn parseArgs(err: *std.Io.Writer, args: []const []const u8, opts: *Options) ?u8 
             if (out_given) return usageError(err, "--out given more than once");
             opts.out_dir = takeValue(args, &i) orelse return usageError(err, "--out needs a directory");
             out_given = true;
-        } else if (std.mem.eql(u8, arg, "--base") or std.mem.eql(u8, arg, "--config")) {
-            err.print("lift: {s} is not implemented yet\n", .{arg}) catch {};
-            return 3;
+        } else if (std.mem.eql(u8, arg, "--base")) {
+            if (base_given) return usageError(err, "--base given more than once");
+            const value = takeValue(args, &i) orelse return usageError(err, "--base needs a hex address");
+            const base = parseHexVa(value) orelse return usageError(err, "--base is not a 32-bit hex address");
+            if (config.baseProblem(base)) |why| {
+                err.print("lift: --base 0x{x:0>8}: {s}; {s}\n", .{ base, why, usage }) catch {};
+                return 2;
+            }
+            opts.base = base;
+            base_given = true;
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            if (opts.config_path != null) return usageError(err, "--config given more than once");
+            opts.config_path = takeValue(args, &i) orelse return usageError(err, "--config needs a path");
         } else if (std.mem.startsWith(u8, arg, "-")) {
             err.print("lift: unknown option '{s}'; {s}\n", .{ arg, usage }) catch {};
             return 2;
@@ -200,8 +327,9 @@ fn outInsideInputFolder(io: std.Io, gpa: std.mem.Allocator, exe: []const u8, out
 const EmitError = std.Io.Writer.Error || error{Refused};
 
 /// Emit one recomp32 module holding a `define` for each function VA in `vas`, after a
-/// single prelude. Used by the CLI (one VA) and by the corpus runner (many). Returns false
-/// after printing a refusal to `err`; the caller then discards `w`.
+/// single prelude. Used by the CLI (one VA) and by the corpus runner (many). `vas` are in the
+/// coordinates of `bytes` and `layout`. Returns false after printing a refusal to `err`; the
+/// caller then discards `w`.
 pub fn emitModule(
     w: *ir.Writer,
     bytes: []const u8,
@@ -319,7 +447,7 @@ fn hasTargetLine(text: []const u8) bool {
 }
 
 /// PE32 image with `code` at file offset 0x400 and `.text` at RVA 0x1000 (VA 0x00401000).
-/// Test use only; the caller frees the result.
+/// No relocation directory. Test use only; the caller frees the result.
 fn buildTextPe(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
     const bytes = try pe32.build(gpa, .{
         .sections = &.{.{
@@ -336,6 +464,44 @@ fn buildTextPe(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
     });
     @memcpy(bytes[0x400 .. 0x400 + code.len], code);
     return bytes;
+}
+
+/// Like `buildTextPe`, plus a `.reloc` section at RVA 0x2000 (file 0x600) with one HIGHLOW
+/// site at RVA 0x1001: the imm32 of a leading `mov r32, imm32`. A lifted immediate that
+/// holds an address must therefore move with the image. `code` must fit in 0x200 bytes.
+fn buildRelocPe(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
+    var dirs: [6]pe32.DataDirectory = undefined;
+    @memset(&dirs, .{ .rva = 0, .size = 0 });
+    dirs[5] = .{ .rva = 0x2000, .size = 10 };
+    const bytes = try pe32.build(gpa, .{
+        .sections = &.{
+            .{ .name = ".text", .virtual_size = 0x200, .virtual_address = 0x1000, .size_of_raw_data = 0x200, .pointer_to_raw_data = 0x400, .characteristics = 0x60000020 },
+            .{ .name = ".reloc", .virtual_size = 10, .virtual_address = 0x2000, .size_of_raw_data = 10, .pointer_to_raw_data = 0x600, .characteristics = 0x42000040 },
+        },
+        .dirs = &dirs,
+        .file_len = 0x60A,
+        .image_base = 0x00400000,
+        .entry_rva = 0x1000,
+    });
+    @memcpy(bytes[0x400 .. 0x400 + code.len], code);
+    relocs.put32(bytes, 0x600, 0x1000); // block page RVA
+    relocs.put32(bytes, 0x604, 10); // block size: 8 + one entry
+    relocs.put16(bytes, 0x608, 0x3001); // HIGHLOW at offset 0x001
+    return bytes;
+}
+
+/// Temporary tree for one CLI run: the input in in/game.exe and the output folder out/.
+/// The caller frees both returned paths.
+const Tree = struct { exe: [:0]u8, out: [:0]u8 };
+
+fn setupTree(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []const u8) !Tree {
+    try tmp.dir.createDir(io, "in", .default_dir);
+    try tmp.dir.createDir(io, "out", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
+    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
+    errdefer gpa.free(exe);
+    const out_dir = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    return .{ .exe = exe, .out = out_dir };
 }
 
 test "lift with no arguments exits 2 and names the command" {
@@ -360,14 +526,11 @@ test "lift tracer: mov imm32 then ret writes a deterministic sub_00401000.ll tha
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io, "in", .default_dir);
-    try tmp.dir.createDir(io, "out", .default_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
-    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
-    defer gpa.free(exe);
-    const out_dir = try tmp.dir.realPathFileAlloc(io, "out", gpa);
-    defer gpa.free(out_dir);
-    const args = [_][]const u8{ exe, "--function", "0x00401000", "--out", out_dir };
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    // The fixture is linked at 0x00400000; --base names that base, so nothing moves.
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", "0x00400000", "--out", tree.out };
 
     var out1 = std.Io.Writer.Allocating.init(gpa);
     defer out1.deinit();
@@ -396,7 +559,7 @@ test "lift tracer: mov imm32 then ret writes a deterministic sub_00401000.ll tha
     // The module compiles with zig cc, the only codegen compiler.
     const ll_path = try tmp.dir.realPathFileAlloc(io, "out/sub_00401000.ll", gpa);
     defer gpa.free(ll_path);
-    const obj_path = try std.fs.path.join(gpa, &.{ out_dir, "sub_00401000.o" });
+    const obj_path = try std.fs.path.join(gpa, &.{ tree.out, "sub_00401000.o" });
     defer gpa.free(obj_path);
     const cc_argv = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll_path, "-o", obj_path };
     const cc = try std.process.run(gpa, io, .{ .argv = &cc_argv });
@@ -421,14 +584,10 @@ test "lift refuses an instruction outside the tracer shapes: names the VA and mn
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io, "in", .default_dir);
-    try tmp.dir.createDir(io, "out", .default_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });
-    const exe = try tmp.dir.realPathFileAlloc(io, "in/game.exe", gpa);
-    defer gpa.free(exe);
-    const out_dir = try tmp.dir.realPathFileAlloc(io, "out", gpa);
-    defer gpa.free(out_dir);
-    const args = [_][]const u8{ exe, "--function", "0x00401000", "--out", out_dir };
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", "0x00400000", "--out", tree.out };
 
     var out_w = std.Io.Writer.Allocating.init(gpa);
     defer out_w.deinit();
@@ -464,4 +623,245 @@ test "lift refuses an output folder that is the input file's folder" {
     try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
     try testing.expect(std.mem.indexOf(u8, errw.written(), "inside the input file's folder") != null);
     try testing.expect(std.meta.isError(tmp.dir.statFile(io, "in/sub_00401000.ll", .{})));
+}
+
+test "lift default base 0x10000000: rebases the image, moves the lifted immediate, writes image.exe and manifest" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // B8 00 10 40 00 = mov eax, 0x00401000 (an address, relocated); C3 = ret.
+    const code = [_]u8{ 0xB8, 0x00, 0x10, 0x40, 0x00, 0xC3 };
+    const image = try buildRelocPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--out", tree.out };
+
+    var out1 = std.Io.Writer.Allocating.init(gpa);
+    defer out1.deinit();
+    var err1 = std.Io.Writer.Allocating.init(gpa);
+    defer err1.deinit();
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out1.writer, &err1.writer, &args));
+    try testing.expectEqual(@as(usize, 0), err1.written().len);
+
+    // Emitted at VA + delta: 0x00401000 + 0x0FC00000 = 0x10001000.
+    const ll1 = try tmp.dir.readFileAlloc(io, "out/sub_10001000.ll", gpa, .unlimited);
+    defer gpa.free(ll1);
+    try testing.expect(std.mem.indexOf(u8, ll1, "define void @sub_10001000() {\n") != null);
+    // The immediate is an address, so it moved with the image: 0x00401000 + delta.
+    const moved: i32 = @bitCast(@as(u32, 0x10001000));
+    const store_line = try std.fmt.allocPrint(gpa, "  store i32 {d}, ptr %r_eax, align 4\n", .{moved});
+    defer gpa.free(store_line);
+    try testing.expect(std.mem.indexOf(u8, ll1, store_line) != null);
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_00401000.ll", .{})));
+
+    // image.exe carries the new ImageBase and the rebased word.
+    const img = try tmp.dir.readFileAlloc(io, "out/image.exe", gpa, .unlimited);
+    defer gpa.free(img);
+    try testing.expectEqual(@as(u32, 0x10000000), std.mem.readInt(u32, img[180..184], .little));
+    try testing.expectEqual(@as(u32, 0x10001000), std.mem.readInt(u32, img[0x401..][0..4], .little));
+
+    // The manifest: fixed key order, both bases, the delta, the count, and the input digest.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(image, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const expected_manifest = try std.fmt.allocPrint(gpa,
+        "manifest_version=1\n" ++
+            "tool=pe-recomp\n" ++
+            "zig={s}\n" ++
+            "input_sha256={s}\n" ++
+            "profile=recomp32\n" ++
+            "original_image_base=0x00400000\n" ++
+            "linked_image_base=0x10000000\n" ++
+            "delta=0x0fc00000\n" ++
+            "highlow_applied=1\n" ++
+            "function=0x00401000->0x10001000\n" ++
+            "output=sub_10001000.ll\n" ++
+            "image_written=1\n",
+        .{ builtin.zig_version_string, hex[0..] },
+    );
+    defer gpa.free(expected_manifest);
+    const man1 = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man1);
+    try testing.expectEqualStrings(expected_manifest, man1);
+
+    // Same input and options again: manifest and module are byte-identical.
+    var out2 = std.Io.Writer.Allocating.init(gpa);
+    defer out2.deinit();
+    var err2 = std.Io.Writer.Allocating.init(gpa);
+    defer err2.deinit();
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out2.writer, &err2.writer, &args));
+    const ll2 = try tmp.dir.readFileAlloc(io, "out/sub_10001000.ll", gpa, .unlimited);
+    defer gpa.free(ll2);
+    const man2 = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man2);
+    try testing.expectEqualSlices(u8, ll1, ll2);
+    try testing.expectEqualSlices(u8, man1, man2);
+}
+
+test "lift config [image] base 0x20000000 is used when --base is absent" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const code = [_]u8{ 0xB8, 0x00, 0x10, 0x40, 0x00, 0xC3 };
+    const image = try buildRelocPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = "[image]\nbase = 0x20000000\n" });
+    const cfg = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--config", cfg, "--out", tree.out };
+
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+
+    // 0x00401000 + (0x20000000 - 0x00400000) = 0x20001000.
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_10001000.ll", .{})));
+    const ll = try tmp.dir.readFileAlloc(io, "out/sub_20001000.ll", gpa, .unlimited);
+    defer gpa.free(ll);
+    try testing.expect(std.mem.indexOf(u8, ll, "define void @sub_20001000() {\n") != null);
+    const man = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man);
+    try testing.expect(std.mem.indexOf(u8, man, "linked_image_base=0x20000000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, man, "delta=0x1fc00000\n") != null);
+}
+
+test "lift --base wins over config [image] base" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const code = [_]u8{ 0xB8, 0x00, 0x10, 0x40, 0x00, 0xC3 };
+    const image = try buildRelocPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = "[image]\nbase = 0x20000000\n" });
+    const cfg = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", "0x10000000", "--config", cfg, "--out", tree.out };
+
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_20001000.ll", .{})));
+    const ll = try tmp.dir.readFileAlloc(io, "out/sub_10001000.ll", gpa, .unlimited);
+    defer gpa.free(ll);
+    try testing.expect(std.mem.indexOf(u8, ll, "define void @sub_10001000() {\n") != null);
+}
+
+test "lift config with an unknown key in [image] exits 1 and names the key, writing nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const code = [_]u8{ 0xB8, 0x00, 0x10, 0x40, 0x00, 0xC3 };
+    const image = try buildRelocPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/lift.toml", .data = "[image]\nbse = 0x20000000\n" });
+    const cfg = try tmp.dir.realPathFileAlloc(io, "in/lift.toml", gpa);
+    defer gpa.free(cfg);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--config", cfg, "--out", tree.out };
+
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "image.bse") != null);
+    try testing.expectEqual(@as(usize, 0), out_w.written().len);
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/manifest.txt", .{})));
+}
+
+test "lift --base rejects zero and an unaligned base with exit 2, naming the flag" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const code = [_]u8{ 0xB8, 0x00, 0x10, 0x40, 0x00, 0xC3 };
+    const image = try buildRelocPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    for ([_][]const u8{ "0x0", "0x10001000" }) |bad| {
+        const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", bad, "--out", tree.out };
+        var out_w = std.Io.Writer.Allocating.init(gpa);
+        defer out_w.deinit();
+        var errw = std.Io.Writer.Allocating.init(gpa);
+        defer errw.deinit();
+        try testing.expectEqual(@as(u8, 2), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+        try testing.expect(std.mem.indexOf(u8, errw.written(), "--base") != null);
+    }
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/manifest.txt", .{})));
+}
+
+test "lift with --base 0x00400000 on an image with no relocations writes no image.exe and says image_written=0" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const code = [_]u8{ 0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3 };
+    const image = try buildTextPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", "0x00400000", "--out", tree.out };
+
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/image.exe", .{})));
+    const man = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
+    defer gpa.free(man);
+    try testing.expect(std.mem.indexOf(u8, man, "delta=0x00000000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, man, "image_written=0\n") != null);
+}
+
+test "lift default base on an image with no relocation directory is refused by the rebase and writes nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const code = [_]u8{ 0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3 };
+    const image = try buildTextPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--out", tree.out };
+
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "rebase refused: image has no base relocation directory") != null);
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_10001000.ll", .{})));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/image.exe", .{})));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/manifest.txt", .{})));
 }
