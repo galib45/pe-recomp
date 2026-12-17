@@ -99,7 +99,7 @@ Traps by reason (refusals.txt): x87 (Phase 5) 1627; segment register move 95; un
 ## The patch
 
 - Path: `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/06-08-thotd.patch`
-- sha256: `cdb1ffc230c73ebb2935b406e3dc2ac9b236fbc533832a1c29b5bfe175fb9767` (41,187 bytes, 493 lines)
+- sha256: `06c062405a80a1574fe2803d30ac24314e0294c43b930a44e309a0593bc8d2ee` (42,292 bytes, 514 lines). Regenerated in the Linux-only follow-up below; the first patch was `cdb1ffc2...` (41,187 bytes).
 - Files: `.gitignore` (+3), `build.zig` (+ the Linux `.ll` wiring, `listLl`, the `if (windows)` gen block), `src/launcher/pipeline.c` (2 steps to 1), `src/linux/main.c` (+1), `config/pe-recomp.toml` (new, 329 lines). `git diff --stat` in the scratch: 5 files, 397 insertions, 23 deletions.
 - Applies to the user's current tree with `git apply --check` (rc 0, one-line offset in `build.zig`). The user's tree was not modified. Its status is still ` M build.zig` (the user's `strip` option), as before this plan.
 - Not applied. Applying it needs the user's approval (D-15).
@@ -158,6 +158,32 @@ Not run: the game itself (no Xvfb run, no title screen). That is plan 09. Not bu
 **C. x87 is most of the traps.** 1627 of 1973. This is the expected D-14 outcome; the title run decides which functions matter.
 
 **D. The entry flag fix is in place** (`main.c`), but it is untested at runtime. Research finding 2 predicts that without it the first host call traps (entry kind 0).
+
+## Follow-up: Linux-only lift (user decision, final)
+
+**Decision (user):** keep the Python lifter for Windows and Android; pe-recomp is used for Linux only. This resolves Issue A above.
+
+What changed in the scratch copy (the patch is regenerated):
+
+- `src/launcher/pipeline.c`: a new `uses_pe_recomp(j)` (true for `TGT_LINUX` and `TGT_WSL`). Recompile runs `pe-recomp lift --all` only when it is true. Any other target runs HEAD's `scan_missing.py` ("Step 3/5") and `run_lift.py` ("Step 4/5") with HEAD's labels, so the Windows and Android paths match HEAD. On Linux the lift is labelled "Step 3/5", so the step list has no "Step 4/5" there.
+- `build.zig`: no change in this follow-up. The Windows gen block is HEAD's code wrapped in `if (windows)`, and its `nx_` renames are HEAD's. The `.ll` branch is the `else`. The branch is chosen by the host OS, not the launcher target.
+- WSL is treated as Linux. The WSL build runs `zig build` on the Linux side, so it takes the Linux branch and reads `src/recomp/ll`. A Python lift for WSL would leave that branch with no units.
+- `config/pe-recomp.toml`, `.gitignore` and `src/linux/main.c` are unchanged.
+
+Verification (scratch, outputs under `/home/galib/.cache/pe-recomp-p08`):
+
+| Check | Result |
+|---|---|
+| `zig build recomp -Drelease --prefix build/linux` | rc 0; `thotd_recomp` 6,991,720 bytes; 11 `.ll` units present |
+| `zig build launcher -Drelease --prefix build/linux` | rc 0 |
+| pe-recomp references in the Windows gen branch of `build.zig` | none. `build.zig` names pe-recomp only in comments and in the Linux `.ll` branch (`listLl`, `ll_dir`) |
+| `pipeline.c` Windows and Android path | takes the `else` branch: `scan_missing.py` then `run_lift.py`; `pe-recomp` appears only under `uses_pe_recomp` |
+| Windows build compiled | not run: this host is Linux, and `build.zig` picks the branch by host OS, so the Windows branch cannot be compiled here |
+| `git apply --check` of the new patch on `/home/galib/recomp-builds/thotd-recomp` | rc 0; that tree was not changed (still only ` M build.zig`) |
+
+New patch: sha256 `06c062405a80a1574fe2803d30ac24314e0294c43b930a44e309a0593bc8d2ee` (42,292 bytes, 514 lines), files `.gitignore`, `build.zig`, `config/pe-recomp.toml`, `src/launcher/pipeline.c`, `src/linux/main.c`.
+
+Not changed: Issues B and C (the title-screen run and the x87 traps) are still open for plan 09. Plans 06-09 onward were not run. No pe-recomp source changed.
 
 ## Known Stubs
 

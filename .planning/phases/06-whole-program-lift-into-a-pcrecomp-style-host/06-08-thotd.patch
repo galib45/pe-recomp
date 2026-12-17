@@ -461,21 +461,42 @@ index 0000000..1790813
 +[output]
 +extern_functions = ["thotd_watcom_longjmp"]
 diff --git a/src/launcher/pipeline.c b/src/launcher/pipeline.c
-index cac661e..55313e7 100644
+index cac661e..15cc22c 100644
 --- a/src/launcher/pipeline.c
 +++ b/src/launcher/pipeline.c
-@@ -624,11 +624,9 @@ static int recompile_steps(const job_t *j) {
+@@ -601,6 +601,13 @@ static int android_build(const job_t *j) {
+     return 0;
+ }
+ 
++/* Linux and WSL build the Linux game: build.zig's Linux branch reads src/recomp/ll, so their lift is
++ * pe-recomp's. Windows and Android keep the Python lifter (src/recomp/gen, which build.zig's Windows
++ * branch reads). */
++static int uses_pe_recomp(const job_t *j) {
++    return j->target == TGT_LINUX || j->target == TGT_WSL;
++}
++
+ static int recompile_steps(const job_t *j) {
+     char cmd[4400], work_slash[1100], exe[1100];
+     snprintf(exe, sizeof exe, "%s/thotd.exe", j->game);
+@@ -624,11 +631,17 @@ static int recompile_steps(const job_t *j) {
               j->root, exe, j->root);
      if (run_step("Step 2/5: patching the exe (no CD check)", cmd) != 0) { set_failed("patching the exe"); return 1; }
  
 -    snprintf(cmd, sizeof cmd, CD_FMT "uv run python -u scripts/lifter/scan_missing.py 2>&1", j->root);
 -    if (run_step("Step 3/5: finding the code addresses", cmd) != 0) { set_failed("finding the code addresses"); return 1; }
--
++    if (uses_pe_recomp(j)) {
++        snprintf(cmd, sizeof cmd, CD_FMT "pe-recomp lift \"%s/work/thotd_nocd.exe\" --all --config config/pe-recomp.toml --out src/recomp/ll 2>&1",
++                 j->root, j->root);
++        if (run_step("Step 3/5: lifting the exe to LLVM IR (pe-recomp; this takes minutes)", cmd) != 0) { set_failed("lifting"); return 1; }
++    } else {
++        snprintf(cmd, sizeof cmd, CD_FMT "uv run python -u scripts/lifter/scan_missing.py 2>&1", j->root);
++        if (run_step("Step 3/5: finding the code addresses", cmd) != 0) { set_failed("finding the code addresses"); return 1; }
+ 
 -    snprintf(cmd, sizeof cmd, CD_FMT "uv run python -u scripts/lifter/run_lift.py 2>&1", j->root);
 -    if (run_step("Step 4/5: lifting the exe to C (this takes minutes)", cmd) != 0) { set_failed("lifting"); return 1; }
-+    snprintf(cmd, sizeof cmd, CD_FMT "pe-recomp lift \"%s/work/thotd_nocd.exe\" --all --config config/pe-recomp.toml --out src/recomp/ll 2>&1",
-+             j->root, j->root);
-+    if (run_step("Step 3/5: lifting the exe to LLVM IR (pe-recomp; this takes minutes)", cmd) != 0) { set_failed("lifting"); return 1; }
++        snprintf(cmd, sizeof cmd, CD_FMT "uv run python -u scripts/lifter/run_lift.py 2>&1", j->root);
++        if (run_step("Step 4/5: lifting the exe to C (this takes minutes)", cmd) != 0) { set_failed("lifting"); return 1; }
++    }
  
      if (j->target == TGT_ANDROID) return android_build(j);
  
