@@ -565,6 +565,16 @@ test "prefixes: 0x66 and ds are accepted; lock, rep, address size and other segm
     try testing.expect(std.mem.indexOf(u8, fs, "fs") != null);
 }
 
+test "decoder sign-extends the imm8 of add eax, -1 (83 C0 FF) into the 64-bit imm field" {
+    // Measured: size_bits 8, imm 0xffffffffffffffff. immVal also sign-extends from the encoded
+    // size, so the lowering does not depend on this; the assertion pins what the decoder does.
+    const r = decode.decodeOne(&.{ 0x83, 0xC0, 0xFF }, 0x00401000);
+    try testing.expect(r.ok);
+    const op = decode.operand(&r.insn, 1).?;
+    try testing.expectEqual(@as(u32, 8), op.size_bits);
+    try testing.expectEqual(@as(u64, 0xFFFFFFFFFFFFFFFF), op.imm);
+}
+
 test "immediates are sign-extended from their encoded size" {
     // imm8 0xFF in an add r/m32 form is -1 at 32 bits, whatever the decoder stored in imm.
     const op8: decode.PeOperand = std.mem.zeroes(decode.PeOperand);
