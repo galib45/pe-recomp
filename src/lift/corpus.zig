@@ -4,6 +4,8 @@ const testing = std.testing;
 const pe32 = @import("../pe/pe32.zig");
 const lift = @import("../lift.zig");
 const ir = @import("ir.zig");
+const inputs = @import("../analyze/inputs.zig");
+const discover = @import("../analyze/discover.zig");
 
 /// One synthetic instruction case. The bytes are our own test code, so they may be
 /// committed; no game bytes are in this file.
@@ -90,14 +92,58 @@ pub const cases = [_]Case{
     .{ .name = "tail_jmp_add11", .bytes = &tail_jmp_bytes, .flag_mask = mask_arith },
     .{ .name = "fall_tail_inc16", .bytes = &fall_tail_bytes, .flag_mask = mask_arith },
     .{ .name = "add_11_ret", .bytes = &.{ 0x83, 0xC0, 0x11, 0xC3 }, .flag_mask = mask_arith },
-} ++ cond_cases;
+} ++ cond_cases ++ call_cases;
 
 /// Index of the first control-flow case in `cases`.
 const control_first: usize = 47;
 
 comptime {
-    std.debug.assert(cases.len == control_first + 8 + 18);
+    std.debug.assert(cases.len == control_first + 8 + 18 + 5);
 }
+
+/// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
+/// displacement; the two indirect calls reach it through eax and through a dword in `.data`.
+const add11_index: usize = control_first + 7;
+const call_index: usize = 73;
+const switch_index: usize = 76;
+const loop_index: usize = 77;
+/// Slots after the cases, not dispatched: the unresolved-target function, four switch arms, and
+/// the switch table (four dwords of arm VAs, each with a HIGHLOW relocation).
+const extra_slot0: usize = 96;
+const switch_arms: usize = 4;
+pub const unres_va: u32 = caseVaAt(extra_slot0);
+const arms_va: u32 = caseVaAt(extra_slot0 + 1);
+const table_va: u32 = caseVaAt(extra_slot0 + 2);
+const data_cell_off: u32 = 0x1F0;
+const cell_va: u32 = data_va + data_cell_off;
+const reloc_rva: u32 = 0x3000;
+/// The loop case: `mov ecx, 70000`, then `dec ecx; jnz` takes its back edge 69999 times per vector.
+const loop_back_edges_per_vector: u64 = 69999;
+
+fn le32(v: u32) [4]u8 {
+    return .{ @truncate(v), @truncate(v >> 8), @truncate(v >> 16), @truncate(v >> 24) };
+}
+
+/// `E8 rel32` from the case at index `from` to the case at index `to`.
+fn callRel32(comptime from: usize, comptime to: usize) [5]u8 {
+    const rel: u32 = caseVaAt(to) -% (caseVaAt(from) + 5);
+    return .{ 0xE8, @truncate(rel), @truncate(rel >> 8), @truncate(rel >> 16), @truncate(rel >> 24) };
+}
+
+const call_add11_bytes = callRel32(call_index, add11_index) ++ [_]u8{ 0x83, 0xC0, 0x01, 0xC3 };
+const call_reg_bytes = [_]u8{0xB8} ++ le32(caseVaAt(add11_index)) ++ [_]u8{ 0xFF, 0xD0, 0xC3 };
+const call_mem_bytes = [_]u8{ 0xFF, 0x15 } ++ le32(cell_va) ++ [_]u8{0xC3};
+// and eax, 3; jmp [eax*4 + table]: the switch reads its target from the table at run time.
+const switch_bytes = [_]u8{ 0x83, 0xE0, 0x03, 0xFF, 0x24, 0x85 } ++ le32(table_va);
+const loop_yield_bytes = [_]u8{ 0xB9, 0x70, 0x11, 0x01, 0x00, 0x49, 0x75, 0xFD, 0xC3 };
+
+const call_cases = [_]Case{
+    .{ .name = "call_direct_add11", .bytes = &call_add11_bytes, .flag_mask = mask_arith },
+    .{ .name = "call_indirect_reg", .bytes = &call_reg_bytes, .flag_mask = mask_arith },
+    .{ .name = "call_indirect_mem", .bytes = &call_mem_bytes, .flag_mask = mask_arith },
+    .{ .name = "switch_and3", .bytes = &switch_bytes, .flag_mask = mask_arith },
+    .{ .name = "loop_backedge_yield", .bytes = &loop_yield_bytes, .flag_mask = mask_arith },
+};
 
 /// Conditional branches (plan 04-04): one case per jcc condition code (the sixteen names in x86
 /// order), then loope and loopne. Each compares eax with ecx (or sets the flags with `inc`), skips
@@ -172,8 +218,14 @@ pub fn caseVa(index: usize) u32 {
 /// `.data` section at RVA 0x2000 (`data_va`). The data bytes are our own deterministic pattern.
 pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
     comptime std.debug.assert(data_va == image_base + data_rva);
-    const text_size: u32 = std.mem.alignForward(u32, case_stride * @as(u32, @intCast(cases.len)), 0x200);
+    const text_size: u32 = std.mem.alignForward(u32, case_stride * (extra_slot0 + 3), 0x200);
     const data_off: usize = 0x400 + @as(usize, text_size);
+    const reloc_off: usize = data_off + @as(usize, data_size);
+    // One HIGHLOW block for the switch table: its entries are code addresses, so the relocation
+    // lets analysis see the table (Phase 3 D-05 reads jump tables from relocation runs).
+    var dirs: [6]pe32.DataDirectory = undefined;
+    @memset(&dirs, .{ .rva = 0, .size = 0 });
+    dirs[5] = .{ .rva = reloc_rva, .size = 8 + 2 * @as(u32, switch_arms) };
     const bytes = try pe32.build(gpa, .{
         .sections = &.{
             .{
@@ -192,8 +244,17 @@ pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
                 .pointer_to_raw_data = @intCast(data_off),
                 .characteristics = 0xC0000040,
             },
+            .{
+                .name = ".reloc",
+                .virtual_size = 8 + 2 * @as(u32, switch_arms),
+                .virtual_address = reloc_rva,
+                .size_of_raw_data = 0x200,
+                .pointer_to_raw_data = @intCast(reloc_off),
+                .characteristics = 0x42000040,
+            },
         },
-        .file_len = data_off + @as(usize, data_size),
+        .dirs = &dirs,
+        .file_len = reloc_off + 0x200,
         .image_base = image_base,
         .entry_rva = text_rva,
     });
@@ -203,7 +264,33 @@ pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
         @memcpy(bytes[at .. at + c.bytes.len], c.bytes);
     }
     for (bytes[data_off..][0..@as(usize, data_size)], 0..) |*b, i| b.* = @truncate(i *% 0x9D +% 0x21);
+    // The memory-indirect case calls through this dword: the VA of the add-11 callee.
+    std.mem.writeInt(u32, bytes[data_off + @as(usize, data_cell_off) ..][0..4], caseVa(add11_index), .little);
+
+    // Slots after the cases: the unresolved-target function (`mov eax, 0x00402010; call eax`, a
+    // data address that is no dispatch entry), four arms that each add a constant and return, and
+    // the table of the arms' VAs.
+    const unres = [_]u8{0xB8} ++ le32(0x00402010) ++ [_]u8{ 0xFF, 0xD0, 0xC3 };
+    @memcpy(bytes[slotOff(extra_slot0)..][0..unres.len], &unres);
+    for (0..switch_arms) |i| {
+        const arm = [_]u8{ 0x83, 0xC0, 0x10 + @as(u8, @intCast(i)), 0xC3 };
+        @memcpy(bytes[slotOff(extra_slot0 + 1) + 4 * i ..][0..4], &arm);
+        std.mem.writeInt(u32, bytes[slotOff(extra_slot0 + 2) + 4 * i ..][0..4], arms_va + 4 * @as(u32, @intCast(i)), .little);
+    }
+
+    // The relocation block: page RVA, block size, then one HIGHLOW entry per table dword.
+    std.mem.writeInt(u32, bytes[reloc_off..][0..4], text_rva, .little);
+    std.mem.writeInt(u32, bytes[reloc_off + 4 ..][0..4], 8 + 2 * @as(u32, switch_arms), .little);
+    for (0..switch_arms) |i| {
+        const off: u32 = table_va - image_base - text_rva + 4 * @as(u32, @intCast(i));
+        std.mem.writeInt(u16, bytes[reloc_off + 8 + 2 * i ..][0..2], @as(u16, @intCast(0x3000 | off)), .little);
+    }
     return bytes;
+}
+
+/// File offset of the case slot `k` in `.text` (the slots start at the section's file offset).
+fn slotOff(k: usize) usize {
+    return 0x400 + k * case_stride;
 }
 
 /// Vector lines for one case: `<hexVA> <mask> <eflags_in> <eax> <ecx> <edx> <ebx> <esi> <edi> <ebp>`.
@@ -310,11 +397,25 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
     // 1. Lift every case into one module through the library entry point. The fixture is
     //    emitted at its own base (delta 0), the same as `lift --base 0x00400000`, so the
     //    harness loads the original fixture bytes unchanged.
+    // The analysis resolves the switch table; the lift takes its resolved sites as input (plan 05).
+    // Every case is a seed: analysis walks from the entry point (case 0) only otherwise.
+    var built = try inputs.fromLayout(gpa, image, layout, .{ .seeds = &vas });
+    defer built.deinit(gpa);
+    var analysis = try discover.discover(gpa, built.inputs);
+    defer analysis.deinit(gpa);
+    const switches = try lift.switchesFrom(gpa, analysis.sites);
+    defer gpa.free(switches);
+    const switch_va = caseVa(switch_index) + 3; // the jmp starts after `and eax, 3`
+    if (!siteResolved(analysis.sites, switch_va)) {
+        std.debug.print("lift corpus: analysis does not resolve the switch at 0x{X:0>8}\n", .{switch_va});
+        return error.SwitchNotResolved;
+    }
+
     var w = ir.Writer.init(gpa);
     defer w.deinit();
     var lift_err = std.Io.Writer.Allocating.init(gpa);
     defer lift_err.deinit();
-    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &.{}, &lift_err.writer)) {
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, switches, &lift_err.writer)) {
         std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
         return error.LiftRefused;
     }
@@ -432,7 +533,109 @@ test "lift corpus: mov_eax_imm32 matches native oracle" {
         std.debug.print("lift corpus: expected {d} result lines, got {d}\n", .{ expected, index });
         return error.WrongLineCount;
     }
+    // Back-edge yield (plan 05): the loop case alone, so its counter starts at zero. Each vector
+    // takes 69999 back edges, and the harness yields on every 0x10000th.
+    var loop_vec = std.Io.Writer.Allocating.init(gpa);
+    defer loop_vec.deinit();
+    try writeVectors(&loop_vec.writer, caseVa(loop_index), mask_arith);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop_vectors.txt", .data = loop_vec.written() });
+    const loop_argv = [_][]const u8{ harness_bin, image_path };
+    const l_term = try runWithFiles(io, tmp.dir, &loop_argv, "loop_vectors.txt", "loop.out", "loop.err");
+    if (!exitedOk(l_term)) return error.HarnessFailed;
+    const l_err = try tmp.dir.readFileAlloc(io, "loop.err", gpa, .unlimited);
+    defer gpa.free(l_err);
+    const yields = lastYields(l_err) orelse return error.NoYieldReport;
+    const want_yields = (loop_back_edges_per_vector * vectors_per_case) / 65536;
+    if (yields != want_yields) {
+        std.debug.print("lift corpus: yields={d}, expected {d}\n", .{ yields, want_yields });
+        return error.YieldCountWrong;
+    }
+
     std.debug.print("lift corpus: {d} cases, {d} vectors, harness and native oracle agree\n", .{ cases.len, index });
+    std.debug.print("lift corpus: back-edge yield {d} over {d} back edges\n", .{ yields, loop_back_edges_per_vector * vectors_per_case });
+}
+
+/// True when the analysis has a resolved site at `va`.
+fn siteResolved(sites: []const discover.Site, va: u32) bool {
+    for (sites) |s| {
+        if (s.va == va and s.resolved) return true;
+    }
+    return false;
+}
+
+/// The `yields=` count on the last line of the harness's stderr.
+fn lastYields(text: []const u8) ?u64 {
+    const key = "yields=";
+    const at = std.mem.lastIndexOf(u8, text, key) orelse return null;
+    var end = at + key.len;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    return std.fmt.parseInt(u64, text[at + key.len .. end], 10) catch null;
+}
+
+test "lift corpus: an indirect call to a non-dispatch VA is reported by name and exits 3" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+
+    // Only the unresolved function is lifted and dispatched: its call target 0x00402010 is data.
+    const vas = [_]u32{unres_va};
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, &.{}, &lift_err.writer)) {
+        std.debug.print("lift corpus: lift refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "module.ll", .data = w.text() });
+    var disp = std.Io.Writer.Allocating.init(gpa);
+    defer disp.deinit();
+    try writeDispatch(&disp.writer, &vas);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dispatch.c", .data = disp.written() });
+    var vec = std.Io.Writer.Allocating.init(gpa);
+    defer vec.deinit();
+    try writeVectors(&vec.writer, unres_va, mask_arith);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vectors.txt", .data = vec.written() });
+
+    const ll = try joinPath(gpa, dir_path, "module.ll");
+    defer gpa.free(ll);
+    const module_o = try joinPath(gpa, dir_path, "module.o");
+    defer gpa.free(module_o);
+    const dispatch_c = try joinPath(gpa, dir_path, "dispatch.c");
+    defer gpa.free(dispatch_c);
+    const harness_bin = try joinPath(gpa, dir_path, "harness");
+    defer gpa.free(harness_bin);
+    const cc_module = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll, "-o", module_o };
+    try runChecked(gpa, io, &cc_module);
+    const cc_harness = [_][]const u8{
+        "zig", "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
+        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+    };
+    try runChecked(gpa, io, &cc_harness);
+
+    // The harness loads the fixture, runs the function, and stops at the unresolved call.
+    const image_path = try joinPath(gpa, dir_path, "image.exe");
+    defer gpa.free(image_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
+    const argv = [_][]const u8{ harness_bin, image_path };
+    const term = try runWithFiles(io, tmp.dir, &argv, "vectors.txt", "unres.out", "unres.err");
+    switch (term) {
+        .exited => |code| try testing.expectEqual(@as(u8, 3), code),
+        else => return error.UnexpectedTermination,
+    }
+    const out = try tmp.dir.readFileAlloc(io, "unres.out", gpa, .unlimited);
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "unresolved 0x00402010\n") != null);
 }
 
 /// Cases that push and pop their own stack slot, so esp must end where it started.
@@ -504,10 +707,14 @@ test "lifted corpus output has no poison-generating keyword, and every ret publi
 
     // Each function has at least one exit, and every `ret void` (an exit or a tail call) is
     // preceded by the flag publication. A function may have several exits or tails (plan 04-04).
+    // A call publishes too (plan 05): every direct and indirect guest call publishes before it.
+    // The back-edge yield hook is an indirect call with no publication; each one has a `yc` label.
     const rets = std.mem.count(u8, text, "  ret void\n");
     const publishes = std.mem.count(u8, text, "store i32 8, ptr @g_flag_k, align 4\n");
+    const direct_calls = std.mem.count(u8, text, "\n  call void @sub_");
+    const indirect_calls = std.mem.count(u8, text, "\n  call void %t") - std.mem.count(u8, text, "\nyc");
     try testing.expect(rets >= vas.len);
-    try testing.expectEqual(rets, publishes);
+    try testing.expectEqual(rets + direct_calls + indirect_calls, publishes);
 }
 
 test "dispatch.c declares each function and the table has one entry per VA" {

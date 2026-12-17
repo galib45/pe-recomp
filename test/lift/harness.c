@@ -127,10 +127,12 @@ recomp_func_t recomp_lookup(uint32_t va) {
     return NULL;
 }
 
-/* The back-edge counter and yield hook a lifted loop names (recomp_types.h). The hook is NULL
- * until Task 2 installs a counting one. */
+/* The back-edge counter and yield hook a lifted loop names (recomp_types.h). The hook counts the
+ * yields; the runner reads the count from stderr (`yields=`). */
 uint32_t g_backedges;
-void (*recomp_yield_hook)(void) = NULL;
+static unsigned long long yield_count;
+static void yield_hook(void) { yield_count++; }
+void (*recomp_yield_hook)(void) = yield_hook;
 
 /* An indirect transfer whose target is not a dispatch entry (plan 05): the run stops here with
  * status 3 and the VA on stdout, rather than jumping anywhere. */
@@ -197,6 +199,8 @@ int main(int argc, char **argv) {
 
         printf("%u %u %u %u %u %u %u %d %u\n", g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp,
                (int32_t)(g_esp - STACK_TOP), g_flag_a & mask);
+        /* g_cur_func after the vector: the entry function's own VA, restored after every call. */
+        fprintf(stderr, "cur_func=0x%08X yields=%llu\n", g_cur_func, yield_count);
     }
     free(line);
     fflush(stdout);
