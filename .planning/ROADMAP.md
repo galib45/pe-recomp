@@ -93,7 +93,16 @@ Decision recorded in this phase: self-modifying-code policy (unsupported unless 
   3. The build rebases the image by applying each `.reloc` HIGHLOW fixup to the bytes and records the linked ImageBase in the manifest; the same leaf function gives the same output when lifted and run at the chosen base and at a second base (shifted-base test), so a missed fixup shows up as a diff
   4. A grep test over the lifted output finds no `nsw` or `nuw` flags on guest arithmetic, and the test passes in the repo's test run
   5. The IR is emitted through an output ABI profile. The first profile is pcrecomp's recomp32 host interface (`void sub_XXXXXXXX(void)`, global registers `g_eax`..`g_ebp`, guest addresses as `va + g_mem_base`), used at the image's own base, so lifted functions link into an existing pcrecomp-style host such as thotd-recomp's
-**Plans**: TBD
+**Plans**: 9 plans
+- [ ] 04-01-PLAN.md — tracer: one leaf lifted end to end, native oracle harness
+- [ ] 04-02-PLAN.md — build-time rebase (RT-01), `[image] base`, manifest
+- [ ] 04-03-PLAN.md — eager flag model, ALU, moves, stack, lea, xchg, setcc
+- [ ] 04-04-PLAN.md — per-function CFG, jumps, tail calls, ret, loop family
+- [ ] 04-05-PLAN.md — calls, indirect transfers, table switch, back-edge yield
+- [ ] 04-06-PLAN.md — shifts, rotates, mul/div with trap, flag and frame operations
+- [ ] 04-07-PLAN.md — decoder export, string operations, refusal table
+- [ ] 04-08-PLAN.md — determinism, thotd leaf functions, shifted-base with negative control
+- [ ] 04-09-PLAN.md — interop check, flag-cost measurement, close-out
 **UI hint**: no
 
 Spike (first plan task): `zig cc -c -O2` on real lifter output (not only a trivial `.ll`), with the final flags.
