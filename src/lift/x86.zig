@@ -5,6 +5,7 @@ const ir = @import("ir.zig");
 const flags = @import("flags.zig");
 const alu = @import("alu.zig");
 const shifts = @import("shift.zig");
+const muldiv = @import("muldiv.zig");
 const profile = @import("profile_recomp32.zig");
 const Val = ir.Val;
 
@@ -238,6 +239,28 @@ pub fn lowerInsn(
     }
     if (shifts.opOf(mnem)) |op| {
         try lowerShift(&ctx, op);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "mul")) {
+        try lowerMulOne(&ctx, false);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "imul")) {
+        try lowerImul(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "div")) {
+        try lowerDiv(&ctx, false);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "idiv")) {
+        try lowerDiv(&ctx, true);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "cwd") or std.mem.eql(u8, mnem, "cdq") or
+        std.mem.eql(u8, mnem, "cwde") or std.mem.eql(u8, mnem, "cbw"))
+    {
+        try lowerSignExt(&ctx, mnem);
         return .next;
     }
     return ctx.refuseBare();
@@ -666,6 +689,91 @@ fn shiftCount(ctx: *Ctx) Error!Val {
     return .{ .tmp = t };
 }
 
+/// mul and imul with one operand. The source is the visible operand; the accumulator is al, ax or
+/// eax at the source's width. The product goes to ax (8-bit) or to dx:ax and edx:eax.
+fn lowerMulOne(ctx: *Ctx, signed: bool) Error!void {
+    const src_op = try ctx.operand(0);
+    const width = try widthOf(ctx, src_op);
+    const b = try readLoc(ctx, try resolve(ctx, src_op), width);
+    const a = try readReg(ctx.w, .{ .gpr = 0, .width = width });
+    const p = if (signed)
+        try muldiv.mulSigned(ctx.w, width, a, b)
+    else
+        try muldiv.mulUnsigned(ctx.w, width, a, b);
+    switch (width) {
+        8 => {
+            const hi16 = try extend(ctx.w, false, 8, p.hi, 16);
+            const high = try alu.binop(ctx.w, "shl", 16, hi16, .{ .konst = 8 });
+            const lo16 = try extend(ctx.w, false, 8, p.lo, 16);
+            try writeReg(ctx.w, .{ .gpr = 0, .width = 16 }, try alu.binop(ctx.w, "or", 16, high, lo16));
+        },
+        16 => {
+            try writeReg(ctx.w, .{ .gpr = 0, .width = 16 }, p.lo);
+            try writeReg(ctx.w, .{ .gpr = 2, .width = 16 }, p.hi);
+        },
+        32 => {
+            try writeReg(ctx.w, .{ .gpr = 0, .width = 32 }, p.lo);
+            try writeReg(ctx.w, .{ .gpr = 2, .width = 32 }, p.hi);
+        },
+        else => unreachable,
+    }
+}
+
+/// imul in its three forms: one operand (the accumulator form), two operands (dst = dst * src),
+/// and three operands (dst = src * immediate). The result is truncated to the destination width.
+fn lowerImul(ctx: *Ctx) Error!void {
+    const visible = ctx.insn.operand_count_visible;
+    if (visible == 1) return lowerMulOne(ctx, true);
+    const dst_op = try ctx.operand(0);
+    const width = try widthOf(ctx, dst_op);
+    if (width == 8) return ctx.refuse("8-bit two-operand imul does not exist");
+    const dst = try resolve(ctx, dst_op);
+    var a: Val = undefined;
+    var b: Val = undefined;
+    if (visible == 2) {
+        a = try readLoc(ctx, dst, width);
+        b = try readLoc(ctx, try resolve(ctx, try ctx.operand(1)), width);
+    } else if (visible == 3) {
+        a = try readLoc(ctx, try resolve(ctx, try ctx.operand(1)), width);
+        const imm_op = try ctx.operand(2);
+        if (imm_op.type != decode.operand_immediate) return ctx.refuse("three-operand imul needs an immediate");
+        b = immVal(imm_op, width);
+    } else return ctx.refuseBare();
+    const r = try muldiv.imulTrunc(ctx.w, width, a, b);
+    try writeLoc(ctx, dst, width, r);
+}
+
+/// div and idiv with a 32-bit source: edx:eax divided by the source, the quotient to eax and the
+/// remainder to edx. The 8- and 16-bit forms are refused by name (plan 04-06: deferred).
+fn lowerDiv(ctx: *Ctx, signed: bool) Error!void {
+    const src_op = try ctx.operand(0);
+    if ((try widthOf(ctx, src_op)) != 32) return ctx.refuse("8- and 16-bit divide (Phase 4 deferred)");
+    const d = try readLoc(ctx, try resolve(ctx, src_op), 32);
+    const eax = try readReg(ctx.w, .{ .gpr = 0, .width = 32 });
+    const edx = try readReg(ctx.w, .{ .gpr = 2, .width = 32 });
+    const qr = try muldiv.divide32(ctx.w, signed, edx, eax, d);
+    try writeReg(ctx.w, .{ .gpr = 0, .width = 32 }, qr.q);
+    try writeReg(ctx.w, .{ .gpr = 2, .width = 32 }, qr.r);
+}
+
+/// cwd (dx = sign of ax), cdq (edx = sign of eax), cwde (eax = sign-extended ax) and cbw (ax =
+/// sign-extended al). None writes a flag.
+fn lowerSignExt(ctx: *Ctx, mnem: []const u8) Error!void {
+    if (std.mem.eql(u8, mnem, "cwd")) {
+        const ax = try readReg(ctx.w, .{ .gpr = 0, .width = 16 });
+        try writeReg(ctx.w, .{ .gpr = 2, .width = 16 }, try alu.binop(ctx.w, "ashr", 16, ax, .{ .konst = 15 }));
+    } else if (std.mem.eql(u8, mnem, "cdq")) {
+        const eax = try readReg(ctx.w, .{ .gpr = 0, .width = 32 });
+        try writeReg(ctx.w, .{ .gpr = 2, .width = 32 }, try alu.binop(ctx.w, "ashr", 32, eax, .{ .konst = 31 }));
+    } else if (std.mem.eql(u8, mnem, "cwde")) {
+        const ax = try readReg(ctx.w, .{ .gpr = 0, .width = 16 });
+        try writeReg(ctx.w, .{ .gpr = 0, .width = 32 }, try extend(ctx.w, true, 16, ax, 32));
+    } else {
+        const al = try readReg(ctx.w, .{ .gpr = 0, .width = 8 });
+        try writeReg(ctx.w, .{ .gpr = 0, .width = 16 }, try extend(ctx.w, true, 8, al, 16));
+    }
+}
+
 /// add, adc, sub, sbb, cmp, neg, inc, dec, and, or, xor, test, not: one or two operands. Reads
 /// the operands at the destination's width, lowers the operation, and writes the destination
 /// unless the operation is cmp or test.
@@ -682,6 +790,18 @@ fn lowerAlu(ctx: *Ctx, op: alu.Op) Error!void {
     }
     const r = try alu.lower(ctx.w, op, width, a, b);
     if (alu.writesDest(op)) try writeLoc(ctx, dst, width, r);
+}
+
+test "x86: 8-bit divide is refused by name (Phase 4 deferred)" {
+    var w = ir.Writer.init(testing.allocator);
+    defer w.deinit();
+    var err_buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer err_buf.deinit();
+    const bytes = [_]u8{ 0xF6, 0xF1 }; // div cl
+    const d = decode.decodeOne(&bytes, 0x00401000);
+    try testing.expect(d.ok);
+    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer));
+    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "8- and 16-bit divide (Phase 4 deferred)") != null);
 }
 
 test "x86 register names map to encoding index and width" {

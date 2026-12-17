@@ -132,8 +132,65 @@ const shift_cases = [_]Case{
     .{ .name = "shl_eax_cl_zero", .bytes = &.{ 0x83, 0xE1, 0x00, 0xD3, 0xE0, 0xC3 }, .flag_mask = mask_arith },
 };
 
+/// Multiply, divide and sign extension (plan 04-06 task 2). mul and imul define CF and OF only, so
+/// they compare 0x801. div and idiv define no flag, so they compare none (mask 0); their value is
+/// in the registers. The constraints keep every vector clear of the faults: the divisor is odd, so
+/// it is never zero, and the dividend is shaped so the quotient fits 32 bits. The faulting inputs
+/// run in `fault_cases`, separately.
+pub const mask_muldiv: u32 = 0x801;
+pub const mask_none: u32 = 0;
+
+/// div ebx: the divisor (ebx) is made odd, and edx is reduced modulo it, so edx:eax / ebx < 2^32.
+fn constrainDivEbx(regs: *[7]u32) void {
+    const d = regs[3] | 1;
+    regs[2] = regs[2] % d;
+    regs[3] = d;
+}
+
+/// idiv ecx: edx is the sign of eax (a 32-bit dividend), and the divisor is odd and not -1, so the
+/// quotient fits and INT_MIN / -1 cannot arise.
+fn constrainIdivEcx(regs: *[7]u32) void {
+    const d = regs[1] | 1;
+    regs[1] = if (d == 0xFFFFFFFF) 3 else d;
+    regs[2] = @bitCast(@as(i32, @bitCast(regs[0])) >> 31);
+}
+
+/// idiv edi after cdq (which sets edx itself): the divisor is odd and not -1.
+fn constrainIdivEdi(regs: *[7]u32) void {
+    const d = regs[5] | 1;
+    regs[5] = if (d == 0xFFFFFFFF) 3 else d;
+}
+
+const muldiv_cases = [_]Case{
+    .{ .name = "mul_ecx", .bytes = &.{ 0xF7, 0xE1, 0xC3 }, .flag_mask = mask_muldiv },
+    .{ .name = "mul_cl", .bytes = &.{ 0xF6, 0xE1, 0xC3 }, .flag_mask = mask_muldiv },
+    .{ .name = "imul_ebx", .bytes = &.{ 0xF7, 0xEB, 0xC3 }, .flag_mask = mask_muldiv },
+    .{ .name = "imul_edx_esi", .bytes = &.{ 0x0F, 0xAF, 0xD6, 0xC3 }, .flag_mask = mask_muldiv },
+    .{ .name = "imul_edi_ecx_7", .bytes = &.{ 0x6B, 0xF9, 0x07, 0xC3 }, .flag_mask = mask_muldiv },
+    .{ .name = "div_ebx", .bytes = &.{ 0xF7, 0xF3, 0xC3 }, .flag_mask = mask_none, .constrain = &constrainDivEbx },
+    .{ .name = "idiv_ecx", .bytes = &.{ 0xF7, 0xF9, 0xC3 }, .flag_mask = mask_none, .constrain = &constrainIdivEcx },
+    .{ .name = "cdq_idiv_edi", .bytes = &.{ 0x99, 0xF7, 0xFF, 0xC3 }, .flag_mask = mask_none, .constrain = &constrainIdivEdi },
+    .{ .name = "cdq", .bytes = &.{ 0x99, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "cwde", .bytes = &.{ 0x98, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "cwd", .bytes = &.{ 0x66, 0x99, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "cbw", .bytes = &.{ 0x66, 0x98, 0xC3 }, .flag_mask = mask_arith },
+};
+
+/// The faulting inputs. Each faults on every vector, so they run apart from the value cases: the
+/// lifted harness must end by SIGILL (the trap) and the native oracle by SIGFPE. The test checks
+/// that both end abnormally; it does not require the same signal.
+///   fault_div_zero:     xor ecx, ecx; div ecx (zero divisor)
+///   fault_idiv_int_min: edx:eax = -2^31 and ecx = -1; the quotient 2^31 does not fit
+const fault_cases = [_]Case{
+    .{ .name = "fault_div_zero", .bytes = &.{ 0x31, 0xC9, 0xF7, 0xF1, 0xC3 }, .flag_mask = mask_none },
+    .{ .name = "fault_idiv_int_min", .bytes = &.{ 0xB8, 0x00, 0x00, 0x00, 0x80, 0x99, 0x83, 0xC9, 0xFF, 0xF7, 0xF9, 0xC3 }, .flag_mask = mask_none },
+};
+
+/// The fault cases take the slots after the extra slots (unresolved target, switch arms and table).
+const fault_slot0: usize = extra_slot0 + 3;
+
 /// The full table: the base cases, then the forms added by plan 04-06.
-pub const cases = base_cases ++ shift_cases;
+pub const cases = base_cases ++ shift_cases ++ muldiv_cases;
 
 /// Plan 05 cases (indices 73..77). `call_direct_add11` calls `add_11_ret` (index 54) by a rel32
 /// displacement; the two indirect calls reach it through eax and through a dword in `.data`.
@@ -275,7 +332,7 @@ pub fn caseVa(index: usize) u32 {
 /// `.data` section at RVA 0x2000 (`data_va`). The data bytes are our own deterministic pattern.
 pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
     comptime std.debug.assert(data_va == image_base + data_rva);
-    const text_size: u32 = std.mem.alignForward(u32, case_stride * (extra_slot0 + 3), 0x200);
+    const text_size: u32 = std.mem.alignForward(u32, case_stride * (fault_slot0 + fault_cases.len), 0x200);
     const data_off: usize = 0x400 + @as(usize, text_size);
     const reloc_off: usize = data_off + @as(usize, data_size);
     // One HIGHLOW block for the switch table: its entries are code addresses, so the relocation
@@ -318,6 +375,11 @@ pub fn buildFixture(gpa: std.mem.Allocator) ![]u8 {
     for (cases, 0..) |c, i| {
         std.debug.assert(c.bytes.len <= case_stride);
         const at = 0x400 + i * case_stride;
+        @memcpy(bytes[at .. at + c.bytes.len], c.bytes);
+    }
+    for (fault_cases, 0..) |c, i| {
+        std.debug.assert(c.bytes.len <= case_stride);
+        const at = slotOff(fault_slot0 + i);
         @memcpy(bytes[at .. at + c.bytes.len], c.bytes);
     }
     for (bytes[data_off..][0..@as(usize, data_size)], 0..) |*b, i| b.* = @truncate(i *% 0x9D +% 0x21);
@@ -836,4 +898,99 @@ test "vector generator writes 264 lines of ten hex fields with the edge vectors 
     try testing.expectEqual(vectors_per_case, lines);
     try testing.expect(std.mem.startsWith(u8, out.written(), "401000 0 202 0 0 0 0 0 0 0\n"));
     try testing.expect(std.mem.indexOf(u8, out.written(), "401000 0 202 ffffffff 0 0 0 0 0 0\n") != null);
+}
+
+/// The signal that ended the process, or null when it exited on its own.
+fn endingSignal(term: std.process.Child.Term) ?std.posix.SIG {
+    return switch (term) {
+        .signal => |sig| sig,
+        else => null,
+    };
+}
+
+// Faulting cases (plan 04-06 task 2). A fault stops its process, so each case runs alone and must
+// end by a signal on both sides: the lifted harness by the trap (SIGILL) and the native oracle by
+// its own fault (SIGFPE). The test checks abnormal termination, not which signal.
+test "lift corpus: fault cases end by a signal on the lifted harness and on the native oracle" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const image = try buildFixture(gpa);
+    defer gpa.free(image);
+    var diag: pe32.Diag = .{};
+    const info = try pe32.identify(image, &diag);
+    const layout = try pe32.readLayout(gpa, image, info);
+    defer layout.deinit(gpa);
+
+    var vas: [fault_cases.len]u32 = undefined;
+    for (&vas, 0..) |*v, i| v.* = caseVa(fault_slot0 + i);
+
+    var built = try inputs.fromLayout(gpa, image, layout, .{ .seeds = &vas });
+    defer built.deinit(gpa);
+    var analysis = try discover.discover(gpa, built.inputs);
+    defer analysis.deinit(gpa);
+    const switches = try lift.switchesFrom(gpa, analysis.sites);
+    defer gpa.free(switches);
+
+    var w = ir.Writer.init(gpa);
+    defer w.deinit();
+    var lift_err = std.Io.Writer.Allocating.init(gpa);
+    defer lift_err.deinit();
+    if (!lift.emitModule(gpa, &w, image, layout, &vas, &vas, switches, &lift_err.writer)) {
+        std.debug.print("lift corpus: fault cases refused: {s}", .{lift_err.written()});
+        return error.LiftRefused;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = image });
+    try tmp.dir.writeFile(io, .{ .sub_path = "module.ll", .data = w.text() });
+    var disp = std.Io.Writer.Allocating.init(gpa);
+    defer disp.deinit();
+    try writeDispatch(&disp.writer, &vas);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dispatch.c", .data = disp.written() });
+
+    const ll = try joinPath(gpa, dir_path, "module.ll");
+    defer gpa.free(ll);
+    const module_o = try joinPath(gpa, dir_path, "module.o");
+    defer gpa.free(module_o);
+    const dispatch_c = try joinPath(gpa, dir_path, "dispatch.c");
+    defer gpa.free(dispatch_c);
+    const harness_bin = try joinPath(gpa, dir_path, "harness");
+    defer gpa.free(harness_bin);
+    const oracle_bin = try joinPath(gpa, dir_path, "oracle32");
+    defer gpa.free(oracle_bin);
+    const image_path = try joinPath(gpa, dir_path, "image.exe");
+    defer gpa.free(image_path);
+
+    const cc_module = [_][]const u8{ "zig", "cc", "-c", "-O2", "-Wno-override-module", ll, "-o", module_o };
+    try runChecked(gpa, io, &cc_module);
+    const cc_harness = [_][]const u8{
+        "zig",          "cc", "-std=c11", "-D_GNU_SOURCE", "-O1",
+        "test/lift/harness.c", dispatch_c, module_o, "-o", harness_bin,
+    };
+    try runChecked(gpa, io, &cc_harness);
+    const cc_oracle = [_][]const u8{ "zig", "cc", "-target", "x86-linux-musl", "-static", "-O1", "test/lift/oracle32.c", "-o", oracle_bin };
+    try runChecked(gpa, io, &cc_oracle);
+
+    for (fault_cases, 0..) |c, i| {
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{x} 0 202 0 0 0 0 0 0 0\n", .{vas[i]});
+        try tmp.dir.writeFile(io, .{ .sub_path = "fault.txt", .data = line });
+
+        const harness_argv = [_][]const u8{ harness_bin, image_path };
+        const h_term = try runWithFiles(io, tmp.dir, &harness_argv, "fault.txt", "fh.out", "fh.err");
+        const h_sig = endingSignal(h_term) orelse {
+            std.debug.print("lift corpus: lifted {s} did not end by a signal\n", .{c.name});
+            return error.FaultNotSignalled;
+        };
+        const oracle_argv = [_][]const u8{ oracle_bin, image_path };
+        const o_term = try runWithFiles(io, tmp.dir, &oracle_argv, "fault.txt", "fo.out", "fo.err");
+        const o_sig = endingSignal(o_term) orelse {
+            std.debug.print("lift corpus: native {s} did not end by a signal\n", .{c.name});
+            return error.FaultNotSignalled;
+        };
+        std.debug.print("lift corpus: {s}: lifted ended by {t}, native ended by {t}\n", .{ c.name, h_sig, o_sig });
+    }
 }
