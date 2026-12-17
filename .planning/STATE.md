@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Integer, flag and control-flow lifting
-current_plan: 8
+current_plan: 9
 status: executing
-stopped_at: Completed 04-07-PLAN.md
-last_updated: "2026-12-17T14:42:04.000Z"
+stopped_at: Completed 04-08-PLAN.md
+last_updated: "2026-12-17T18:30:00.000Z"
 last_activity: 2026-12-17
-last_activity_desc: Completed 04-07 — decoder exports attributes, widths, segment and Zydis flag masks; string instructions with rep, repe and repne as element loops; refusal table checked before any handler; corpus 128 cases / 33792 vectors agree; thotd gated suite 358/359 (1 skipped, env-gated)
-state_head: 629aa89fda3c36305b734f429fcc6ddecc39c245
+last_activity_desc: Completed 04-08 — determinism and poison-keyword lint over the corpus and CLI output; thotd 0x00426E68 and 0x0047694C match the native CPU at the linked base; shifted-base property at 0x10000000 and 0x20000000 with a negative control, synthetic and thotd; gated suite 364/365 (1 skipped, env-gated)
+state_head: acd7fb6
 progress:
   total_phases: 11
   completed_phases: 3
   total_plans: 26
-  completed_plans: 22
-  percent: 85
+  completed_plans: 23
+  percent: 88
 ---
 
 # Project State
@@ -28,13 +28,13 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 
 ## Current Position
 
-Phase: 4 (Integer, flag and control-flow lifting) — PLANNED
-Current Plan: 8
+Phase: 4 (Integer, flag and control-flow lifting) — EXECUTING
+Current Plan: 9
 Total Plans in Phase: 9
-Status: Ready to execute (plan 04-08)
-Last activity: 2026-12-17 - Completed 04-07: decoder flag and segment exports, string instructions (rep, repe, repne), refusal table with named reasons; 128-case corpus agrees
+Status: Ready to execute (plan 04-09)
+Last activity: 2026-12-17 - Completed 04-08: determinism and lint over the corpus and CLI output; thotd 0x00426E68 and 0x0047694C against the native CPU at the linked base; shifted-base property at 0x10000000 and 0x20000000 with negative controls
 
-Progress: [█████████░] 85%
+Progress: [█████████░] 88%
 
 ## Performance Metrics
 
@@ -68,6 +68,7 @@ Progress: [█████████░] 85%
 | Phase 4 P05 | unknown | 3 tasks | 7 files |
 | Phase 4 P06 | unknown | 3 tasks | 7 files |
 | Phase 4 P07 | unknown | 3 tasks | 10 files |
+| Phase 4 P08 | unknown | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -119,6 +120,8 @@ Progress: [█████████░] 85%
 - [Phase 4 P06]: DF is a function-local alloca, clear at entry, not in FK_EFLAGS; assumed clear across guest calls. pushfd and popfd read and write it
 - [Phase 4 P06]: Corpus Case.constrain rewrites a vector's registers before it is written (divide vectors are kept clear of the faults); the corpus slot area is at 128 (extra_slot0)
 - [Phase 4 P06]: A flag case whose instruction takes flags from the stack address (sub esp) cannot be compared across the harness and native stacks; the frame uses lea
+- [Phase 4 P08]: The corpus fixture's absolute operands are HIGHLOW sites; delta-0 runs are unchanged. A shifted-base negative control (skipped fixup) makes the lifted read unmapped: SEGV at both bases, synthetic and thotd
+- [Phase 4 P08]: thotd flag masks are derived from Zydis, not typed: 0x00426E68 compares 0x0C5, 0x0047694C compares 0x001 (CF only, the rule is the intersection over all writers in the function)
 
 ### Pending Todos
 
@@ -136,6 +139,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-17T14:42:04.000Z
-Stopped at: Completed 04-07-PLAN.md
+Last session: 2026-12-17T18:30:00.000Z
+Stopped at: Completed 04-08-PLAN.md
 Resume file: None
