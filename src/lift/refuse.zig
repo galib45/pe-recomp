@@ -1,0 +1,195 @@
+const std = @import("std");
+const testing = std.testing;
+const decode = @import("../x86/decode.zig");
+const strings = @import("strings.zig");
+
+/// One refused class of mnemonics: the exact Zydis spellings and the ISA-set prefixes it covers, and
+/// the fixed reason printed after `unsupported <mnemonic>: `. A class names the phase that owns the
+/// form, or the fact that puts it out of the set (LIFT-01, plan 04-07 task 3).
+pub const Class = struct {
+    mnemonics: []const []const u8 = &.{},
+    isa_prefixes: []const []const u8 = &.{},
+    reason: []const u8,
+};
+
+/// The refusal table. Entries here are checked before any handler (x86.zig `lowerInsn`), so a refused
+/// form never reaches lowering. A mnemonic not in the table and not lowered is refused by the
+/// dispatcher with the reason in `not_in_set`.
+pub const classes = [_]Class{
+    .{ .isa_prefixes = &.{"X87"}, .mnemonics = &.{"fwait"}, .reason = "x87 (Phase 5)" },
+    .{ .isa_prefixes = &.{ "SSE", "SSSE", "MMX", "AVX", "3DNOW" }, .reason = "SSE or MMX (later phase)" },
+    .{ .mnemonics = &.{ "int", "int3", "into", "hlt", "ud2" }, .reason = "trap instruction (Phase 6)" },
+    .{ .mnemonics = &.{ "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd" }, .reason = "port I/O" },
+    .{ .mnemonics = &.{ "cli", "sti" }, .reason = "interrupt flag" },
+    .{ .mnemonics = &.{ "aaa", "aas", "daa", "das", "aam", "aad" }, .reason = "BCD (not in Phase 4 set)" },
+    .{ .mnemonics = &.{ "bound", "arpl", "verr", "verw", "sldt", "lldt", "les", "lds" }, .reason = "system or segment instruction" },
+    .{ .mnemonics = &.{ "retf", "iretd" }, .reason = "far control transfer" },
+    .{ .mnemonics = &.{ "cpuid", "rdtsc" }, .reason = "CPU identification or timing" },
+    .{ .mnemonics = &.{"enter"}, .reason = "Phase 4 has no use site" },
+};
+
+/// The reason for a mnemonic that no lowering covers.
+pub const not_in_set = "not in the Phase 4 instruction set";
+
+/// Reasons for the prefix and operand classes that the table above does not name.
+pub const reason_lock = "lock prefix";
+pub const reason_addr16 = "16-bit address size";
+pub const reason_fs_gs = "fs or gs segment (Phase 9 TEB)";
+pub const reason_cs = "segment override cs is not supported yet";
+pub const reason_ss = "segment override ss is not supported yet";
+pub const reason_rep_non_string = "rep prefix on a non-string instruction";
+pub const reason_rep_both = "rep and repne prefixes together";
+pub const reason_segment_move = "segment register move";
+pub const reason_far = "far control transfer";
+
+/// The legacy prefixes in front of the opcode, read from the instruction bytes, and the opcode byte.
+/// Zydis does not set a rep attribute on every prefixed form (`F3 C3` carries none), so the rep and
+/// far checks read the bytes too.
+const Scan = struct { f2: bool = false, f3: bool = false, opcode: u8 = 0 };
+
+fn scanPrefixes(bytes: []const u8) Scan {
+    var out: Scan = .{};
+    for (bytes) |b| switch (b) {
+        0xF2 => out.f2 = true,
+        0xF3 => out.f3 = true,
+        0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0 => {},
+        else => {
+            out.opcode = b;
+            return out;
+        },
+    };
+    return out;
+}
+
+/// The reason a decoded instruction is refused, or null when lowering may handle it. `bytes` are the
+/// instruction's own bytes. Segment, lock and address-size prefixes come from the decoder attributes;
+/// the rep prefixes and the far return opcodes come from the bytes. es is not refused: it is flat
+/// memory, because segment-register writes are refused (research assumption A5).
+pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
+    if (decode.hasAttr(insn, decode.attr_has_lock)) return reason_lock;
+    if (insn.address_width == 16) return reason_addr16;
+    if (decode.hasAttr(insn, decode.attr_has_segment_fs) or decode.hasAttr(insn, decode.attr_has_segment_gs)) return reason_fs_gs;
+    if (decode.hasAttr(insn, decode.attr_has_segment_cs)) return reason_cs;
+    if (decode.hasAttr(insn, decode.attr_has_segment_ss)) return reason_ss;
+
+    // The class table comes before the prefix and operand checks, so a mandatory SSE prefix (F3 0F 10)
+    // gives the SSE reason, and les and lds (which name ES or DS as an operand) give the class reason.
+    const mnem = decode.mnemonic(insn);
+    const isa = decode.isaName(insn);
+    for (classes) |cls| {
+        for (cls.mnemonics) |m| {
+            if (std.mem.eql(u8, m, mnem)) return cls.reason;
+        }
+        for (cls.isa_prefixes) |p| {
+            if (std.mem.startsWith(u8, isa, p)) return cls.reason;
+        }
+    }
+
+    const scan = scanPrefixes(bytes);
+    const has_rep_attr = decode.hasAttr(insn, decode.attr_has_rep) or decode.hasAttr(insn, decode.attr_has_repe) or
+        decode.hasAttr(insn, decode.attr_has_repne);
+    if (has_rep_attr or scan.f2 or scan.f3) {
+        if (scan.f2 and scan.f3) return reason_rep_both;
+        if (strings.formOf(mnem) == null or !strings.hasIntegerIsa(insn)) return reason_rep_non_string;
+    }
+    if (scan.opcode == 0xCA or scan.opcode == 0xCB) return reason_far; // retf: Zydis reports it as ret
+    if (hasSegmentRegisterOperand(insn)) return reason_segment_move;
+    if (hasPointerOperand(insn)) return reason_far;
+    return null;
+}
+
+/// True when an operand is a segment register (a mov to or from ds, es, ss, or push and pop of one).
+fn hasSegmentRegisterOperand(insn: *const decode.Insn) bool {
+    var i: usize = 0;
+    while (decode.operand(insn, i)) |op| : (i += 1) {
+        if (op.type == decode.operand_register and decode.isSegmentRegister(op.reg)) return true;
+    }
+    return false;
+}
+
+/// True when an operand is a far pointer (`call far` and `jmp far` name one).
+fn hasPointerOperand(insn: *const decode.Insn) bool {
+    var i: usize = 0;
+    while (decode.operand(insn, i)) |op| : (i += 1) {
+        if (op.type == decode.operand_pointer) return true;
+    }
+    return false;
+}
+
+/// Decode a byte sequence at 0x00401005 (the VA the lift tests refuse at) and return the reason.
+fn reasonOf(bytes: []const u8) ?[]const u8 {
+    const r = decode.decodeOne(bytes, 0x00401005);
+    if (!r.ok) return null;
+    return check(&r.insn, bytes);
+}
+
+test "refuse: every class in the table refuses its form with its reason" {
+    // One row per refused form. A row whose reason is null means the form is not refused.
+    const rows = [_]struct { bytes: []const u8, reason: []const u8 }{
+        .{ .bytes = &.{0xCC}, .reason = "trap instruction (Phase 6)" }, // int3
+        .{ .bytes = &.{ 0xCD, 0x80 }, .reason = "trap instruction (Phase 6)" }, // int 0x80
+        .{ .bytes = &.{0xCE}, .reason = "trap instruction (Phase 6)" }, // into
+        .{ .bytes = &.{0xF4}, .reason = "trap instruction (Phase 6)" }, // hlt
+        .{ .bytes = &.{ 0x0F, 0x0B }, .reason = "trap instruction (Phase 6)" }, // ud2
+        .{ .bytes = &.{0xEC}, .reason = "port I/O" }, // in al, dx
+        .{ .bytes = &.{0xEE}, .reason = "port I/O" }, // out dx, al
+        .{ .bytes = &.{0x6C}, .reason = "port I/O" }, // insb
+        .{ .bytes = &.{0x6E}, .reason = "port I/O" }, // outsb
+        .{ .bytes = &.{0xFA}, .reason = "interrupt flag" }, // cli
+        .{ .bytes = &.{0xFB}, .reason = "interrupt flag" }, // sti
+        .{ .bytes = &.{0x37}, .reason = "BCD (not in Phase 4 set)" }, // aaa
+        .{ .bytes = &.{ 0xD4, 0x0A }, .reason = "BCD (not in Phase 4 set)" }, // aam
+        .{ .bytes = &.{ 0x62, 0x00 }, .reason = "system or segment instruction" }, // bound eax, [eax]
+        .{ .bytes = &.{ 0x63, 0xC8 }, .reason = "system or segment instruction" }, // arpl ax, cx
+        .{ .bytes = &.{ 0x0F, 0x00, 0x20 }, .reason = "system or segment instruction" }, // verr [eax]
+        .{ .bytes = &.{ 0x0F, 0x00, 0x00 }, .reason = "system or segment instruction" }, // sldt [eax]
+        .{ .bytes = &.{ 0xC4, 0x00 }, .reason = "system or segment instruction" }, // les eax, [eax]
+        .{ .bytes = &.{ 0x8E, 0xD8 }, .reason = "segment register move" }, // mov ds, eax
+        .{ .bytes = &.{ 0x8C, 0xC0 }, .reason = "segment register move" }, // mov eax, es
+        .{ .bytes = &.{ 0x9A, 0, 0, 0, 0, 0, 0 }, .reason = "far control transfer" }, // call far
+        .{ .bytes = &.{ 0xEA, 0, 0, 0, 0, 0, 0 }, .reason = "far control transfer" }, // jmp far
+        .{ .bytes = &.{0xCB}, .reason = "far control transfer" }, // retf
+        .{ .bytes = &.{0xCF}, .reason = "far control transfer" }, // iretd
+        .{ .bytes = &.{ 0x0F, 0xA2 }, .reason = "CPU identification or timing" }, // cpuid
+        .{ .bytes = &.{ 0x0F, 0x31 }, .reason = "CPU identification or timing" }, // rdtsc
+        .{ .bytes = &.{ 0xC8, 0x00, 0x00, 0x00 }, .reason = "Phase 4 has no use site" }, // enter
+        .{ .bytes = &.{ 0xD9, 0xC0 }, .reason = "x87 (Phase 5)" }, // fld st0
+        .{ .bytes = &.{0x9B}, .reason = "x87 (Phase 5)" }, // fwait
+        .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .reason = "SSE or MMX (later phase)" }, // addps xmm0, xmm1
+        .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .reason = "lock prefix" }, // lock add [eax], ecx
+        .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .reason = "16-bit address size" }, // mov eax, [bx+si]
+        .{ .bytes = &.{ 0x64, 0xA1, 0, 0, 0, 0 }, .reason = "fs or gs segment (Phase 9 TEB)" }, // mov eax, fs:[0]
+        .{ .bytes = &.{ 0x65, 0xA1, 0, 0, 0, 0 }, .reason = "fs or gs segment (Phase 9 TEB)" }, // mov eax, gs:[0]
+        .{ .bytes = &.{ 0x2E, 0x8B, 0x00 }, .reason = "segment override cs is not supported yet" }, // mov eax, cs:[eax]
+        .{ .bytes = &.{ 0x36, 0x8B, 0x00 }, .reason = "segment override ss is not supported yet" }, // mov eax, ss:[eax]
+        .{ .bytes = &.{ 0xF3, 0xC3 }, .reason = "rep prefix on a non-string instruction" }, // rep ret
+        .{ .bytes = &.{ 0xF3, 0xF2, 0xA4 }, .reason = "rep and repne prefixes together" }, // rep and repne movsb
+    };
+    for (rows) |row| {
+        const got = reasonOf(row.bytes) orelse {
+            std.debug.print("refuse: no refusal for bytes {x}\n", .{row.bytes});
+            return error.TestExpectedRefusal;
+        };
+        if (!std.mem.eql(u8, got, row.reason)) {
+            std.debug.print("refuse: bytes {x}: got \"{s}\", want \"{s}\"\n", .{ row.bytes, got, row.reason });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(rows.len >= 15);
+}
+
+test "refuse: the forms the lift covers are not refused" {
+    // es is flat memory, so it is not refused. ds is the flat default. A stack-relative load has no
+    // segment attribute, because Zydis reports SS only for an explicit prefix. Rep on a string and an
+    // integer add are lowered.
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x26, 0x8B, 0x00 })); // mov eax, es:[eax]
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x3E, 0x8B, 0x00 })); // mov eax, ds:[eax]
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x01, 0xC8 })); // add eax, ecx
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xF3, 0xA5 })); // rep movsd
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xF2, 0xAE })); // repne scasb
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x8B, 0x44, 0x24, 0x04 })); // mov eax, [esp+4]
+    // bt is in no table: the table does not name it, so check returns null and the dispatcher refuses
+    // it as not_in_set (the lift test table covers that line).
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x0F, 0xA3, 0xC8 }));
+    try testing.expectEqualStrings("not in the Phase 4 instruction set", not_in_set);
+}

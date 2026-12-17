@@ -4,6 +4,7 @@ const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
 const profile = @import("profile_recomp32.zig");
 const x86 = @import("x86.zig");
+const refusal = @import("refuse.zig");
 const decode = @import("../x86/decode.zig");
 
 /// Errors of emitting one function: a write failure, or a refusal already printed to `err`.
@@ -121,12 +122,11 @@ fn refuse(err: *std.Io.Writer, va: u32, reason: []const u8) Error {
 
 /// A branch whose prefixes or operand size this plan does not lower is refused by name.
 fn checkBranch(d: *const cfg_mod.Decoded, bytes: []const u8, err: *std.Io.Writer) Error!void {
-    const pre = x86.scanPrefixes(bytes);
-    if (pre.problem) |why| {
+    if (refusal.check(&d.insn, bytes)) |why| {
         err.print("lift: 0x{x:0>8}: unsupported {s}: {s}\n", .{ d.va, decode.mnemonic(&d.insn), why }) catch {};
         return error.Refused;
     }
-    if (pre.opsize16) {
+    if (x86.scanPrefixes(bytes).opsize16) {
         err.print("lift: 0x{x:0>8}: unsupported {s}: 16-bit branch is not supported yet\n", .{ d.va, decode.mnemonic(&d.insn) }) catch {};
         return error.Refused;
     }

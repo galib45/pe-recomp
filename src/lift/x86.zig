@@ -7,6 +7,8 @@ const alu = @import("alu.zig");
 const shifts = @import("shift.zig");
 const muldiv = @import("muldiv.zig");
 const strings = @import("strings.zig");
+const refuse = @import("refuse.zig");
+const not_in_set = refuse.not_in_set;
 const profile = @import("profile_recomp32.zig");
 const Val = ir.Val;
 
@@ -89,11 +91,12 @@ fn aluOf(mnem: []const u8) ?alu.Op {
     return null;
 }
 
-/// Legacy prefixes in front of one instruction. `problem` names the first prefix this plan
-/// does not lower. 0x66 (operand size) is read through `opsize16`; 0x3E (ds) is the flat default.
+/// Legacy prefixes in front of one instruction. Only the operand-size prefix (0x66) is read from the
+/// bytes here. Every other prefix (segments, lock, rep, address size) is read from the decoder
+/// attributes by refuse.zig and strings.zig, so a refusal or a string form never depends on the raw
+/// bytes (plan 04-07 task 3).
 pub const Prefixes = struct {
     opsize16: bool = false,
-    problem: ?[]const u8 = null,
 };
 
 pub fn scanPrefixes(bytes: []const u8) Prefixes {
@@ -101,33 +104,7 @@ pub fn scanPrefixes(bytes: []const u8) Prefixes {
     for (bytes) |b| {
         switch (b) {
             0x66 => out.opsize16 = true,
-            0x3E => {},
-            0x26 => {}, // es: flat memory, because segment-register writes are refused (plan 04-07)
-            0x2E => {
-                out.problem = "segment override cs is not supported yet";
-                return out;
-            },
-            0x36 => {
-                out.problem = "segment override ss is not supported yet";
-                return out;
-            },
-            0x64 => {
-                out.problem = "segment override fs is not supported yet";
-                return out;
-            },
-            0x65 => {
-                out.problem = "segment override gs is not supported yet";
-                return out;
-            },
-            0x67 => {
-                out.problem = "16-bit address size is not supported yet";
-                return out;
-            },
-            0xF0 => {
-                out.problem = "lock prefix is not supported yet";
-                return out;
-            },
-            0xF2, 0xF3 => {}, // rep, repe and repne: read from the decoder attributes by the string lowering
+            0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x67, 0xF0, 0xF2, 0xF3 => {},
             else => return out, // the first non-prefix byte is the opcode
         }
     }
@@ -154,15 +131,10 @@ const Ctx = struct {
         return error.Refused;
     }
 
+    /// Refuse a mnemonic that no lowering covers: the same line as a table refusal, with the fixed
+    /// reason that the mnemonic is outside the Phase 4 set.
     fn refuseBare(self: Ctx) Error {
-        self.err.print("lift: 0x{x:0>8}: unsupported {s}\n", .{ self.va, self.mnem() }) catch {};
-        return error.Refused;
-    }
-
-    /// Refuse with a fixed text that already names the form (for example `call (Phase 4 plan 05)`).
-    fn refuseText(self: Ctx, text: []const u8) Error {
-        self.err.print("lift: 0x{x:0>8}: unsupported {s}\n", .{ self.va, text }) catch {};
-        return error.Refused;
+        return self.refuse(not_in_set);
     }
 
     fn operand(self: Ctx, i: usize) Error!decode.PeOperand {
@@ -184,7 +156,8 @@ pub fn lowerInsn(
     const pre = scanPrefixes(bytes);
     var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = pre.opsize16, .func_va = func_va };
     const mnem = decode.mnemonic(insn);
-    if (pre.problem) |why| return ctx.refuse(why);
+    // The refusal table runs before any handler, so a refused form never reaches one (T-04-17, T-04-18).
+    if (refuse.check(insn, bytes)) |why| return ctx.refuse(why);
 
     // One comment per instruction with its VA and mnemonic. Both are fixed tokens; the writer
     // sanitises them anyway.
@@ -192,17 +165,12 @@ pub fn lowerInsn(
     const note = std.fmt.bufPrint(&note_buf, "0x{X:0>8} {s}", .{ va, mnem }) catch "";
     try w.comment(note);
 
-    // A rep, repe or repne prefix repeats only a string instruction. Anything else with the prefix
-    // is refused here (the refusal table in refuse.zig takes this check in plan 04-07 task 3).
-    const has_rep = decode.hasAttr(insn, decode.attr_has_rep) or decode.hasAttr(insn, decode.attr_has_repe) or
-        decode.hasAttr(insn, decode.attr_has_repne);
     if (strings.formOf(mnem)) |form| {
         if (strings.hasIntegerIsa(insn)) {
             try strings.lower(w, va, form, insn);
             return .next;
         }
     }
-    if (has_rep) return ctx.refuse("rep prefix on a non-string instruction");
     if (std.mem.eql(u8, mnem, "nop")) return .next;
     if (std.mem.eql(u8, mnem, "ret")) return lowerRet(&ctx);
     if (std.mem.eql(u8, mnem, "call")) return lowerCall(&ctx);
@@ -301,7 +269,6 @@ pub fn lowerInsn(
         try lowerLeave(&ctx);
         return .next;
     }
-    if (std.mem.eql(u8, mnem, "enter")) return ctx.refuseText("enter (refused: Phase 4 has no use site)");
     return ctx.refuseBare();
 }
 
@@ -991,7 +958,7 @@ test "x86: enter is refused by name (Phase 4 has no use site)" {
     const d = decode.decodeOne(&bytes, 0x00401000);
     try testing.expect(d.ok);
     try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer));
-    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "enter (refused: Phase 4 has no use site)") != null);
+    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "unsupported enter: Phase 4 has no use site\n") != null);
 }
 
 test "x86 register names map to encoding index and width" {
@@ -1024,16 +991,13 @@ test "setcc names cover all 16 condition codes and their aliases" {
     try testing.expectEqual(@as(?u4, null), setccCode("setx"));
 }
 
-test "prefixes: 0x66 is read; ds, es, rep and repne are accepted; lock, address size and fs are refused" {
-    try testing.expect(scanPrefixes(&.{ 0x3E, 0x8B }).problem == null);
-    try testing.expect(scanPrefixes(&.{ 0x26, 0x8B }).problem == null); // es: flat
+test "prefixes: only the operand-size prefix is read from the bytes; the rest are left to the decoder attributes" {
     try testing.expect(scanPrefixes(&.{ 0x66, 0xB8 }).opsize16);
-    try testing.expect(scanPrefixes(&.{ 0xF3, 0xA5 }).problem == null); // rep: read by the strings lowering
-    try testing.expect(scanPrefixes(&.{ 0xF2, 0xAE }).problem == null);
-    try testing.expect(scanPrefixes(&.{ 0xF0, 0x01 }).problem != null);
-    try testing.expect(scanPrefixes(&.{ 0x67, 0x8B }).problem != null);
-    const fs = scanPrefixes(&.{ 0x64, 0x8B }).problem.?;
-    try testing.expect(std.mem.indexOf(u8, fs, "fs") != null);
+    try testing.expect(!scanPrefixes(&.{ 0x3E, 0x8B }).opsize16);
+    try testing.expect(!scanPrefixes(&.{ 0xF0, 0x01 }).opsize16);
+    try testing.expect(!scanPrefixes(&.{ 0xF3, 0xA5 }).opsize16);
+    // The byte scan stops at the opcode, so a prefix byte inside the operand is not read.
+    try testing.expect(!scanPrefixes(&.{ 0xB8, 0x66 }).opsize16);
 }
 
 test "decoder sign-extends the imm8 of add eax, -1 (83 C0 FF) into the 64-bit imm field" {

@@ -671,9 +671,92 @@ test "lift refuses an instruction outside the supported forms: names the VA and 
     var errw = std.Io.Writer.Allocating.init(gpa);
     defer errw.deinit();
     try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
-    try testing.expect(std.mem.indexOf(u8, errw.written(), "lift: 0x00401005: unsupported hlt\n") != null);
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "lift: 0x00401005: unsupported hlt: trap instruction (Phase 6)\n") != null);
     try testing.expectEqual(@as(usize, 0), out_w.written().len);
     try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_00401000.ll", .{})));
+}
+
+test "lift refuses each form in the refusal list by name with its reason, exits 1 and writes no file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Each row is one refused form placed after `mov eax, 0` (5 bytes), so the refused instruction is
+    // at 0x00401005 and the function ends in ret. The line is the exact refusal the CLI prints.
+    const rows = [_]struct { bytes: []const u8, line: []const u8 }{
+        .{ .bytes = &.{0xCC}, .line = "lift: 0x00401005: unsupported int3: trap instruction (Phase 6)\n" },
+        .{ .bytes = &.{ 0xCD, 0x80 }, .line = "lift: 0x00401005: unsupported int: trap instruction (Phase 6)\n" },
+        .{ .bytes = &.{0xEC}, .line = "lift: 0x00401005: unsupported in: port I/O\n" },
+        .{ .bytes = &.{0xFA}, .line = "lift: 0x00401005: unsupported cli: interrupt flag\n" },
+        .{ .bytes = &.{0x37}, .line = "lift: 0x00401005: unsupported aaa: BCD (not in Phase 4 set)\n" },
+        .{ .bytes = &.{ 0x62, 0x00 }, .line = "lift: 0x00401005: unsupported bound: system or segment instruction\n" },
+        .{ .bytes = &.{ 0x8E, 0xD8 }, .line = "lift: 0x00401005: unsupported mov: segment register move\n" },
+        .{ .bytes = &.{ 0xCF }, .line = "lift: 0x00401005: unsupported iretd: far control transfer\n" },
+        .{ .bytes = &.{ 0x0F, 0xA2 }, .line = "lift: 0x00401005: unsupported cpuid: CPU identification or timing\n" },
+        .{ .bytes = &.{ 0xC8, 0x00, 0x00, 0x00 }, .line = "lift: 0x00401005: unsupported enter: Phase 4 has no use site\n" },
+        .{ .bytes = &.{ 0xD9, 0xC0 }, .line = "lift: 0x00401005: unsupported fld: x87 (Phase 5)\n" },
+        .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .line = "lift: 0x00401005: unsupported addps: SSE or MMX (later phase)\n" },
+        .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .line = "lift: 0x00401005: unsupported add: lock prefix\n" },
+        .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .line = "lift: 0x00401005: unsupported mov: 16-bit address size\n" },
+        .{ .bytes = &.{ 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 }, .line = "lift: 0x00401005: unsupported mov: fs or gs segment (Phase 9 TEB)\n" },
+        .{ .bytes = &.{ 0x2E, 0x8B, 0x00 }, .line = "lift: 0x00401005: unsupported mov: segment override cs is not supported yet\n" },
+        .{ .bytes = &.{ 0xF3, 0xC3 }, .line = "lift: 0x00401005: unsupported ret: rep prefix on a non-string instruction\n" },
+        .{ .bytes = &.{ 0x0F, 0xA3, 0xC8 }, .line = "lift: 0x00401005: unsupported bt: not in the Phase 4 instruction set\n" },
+    };
+    for (rows) |row| {
+        var code: [16]u8 = @splat(0xC3);
+        code[0..5].* = .{ 0xB8, 0x00, 0x00, 0x00, 0x00 };
+        @memcpy(code[5 .. 5 + row.bytes.len], row.bytes);
+        code[5 + row.bytes.len] = 0xC3;
+        const image = try buildTextPe(gpa, code[0 .. 6 + row.bytes.len]);
+        defer gpa.free(image);
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const tree = try setupTree(gpa, io, &tmp, image);
+        defer gpa.free(tree.exe);
+        defer gpa.free(tree.out);
+        const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", "0x00400000", "--out", tree.out };
+
+        var out_w = std.Io.Writer.Allocating.init(gpa);
+        defer out_w.deinit();
+        var errw = std.Io.Writer.Allocating.init(gpa);
+        defer errw.deinit();
+        const rc = runWith(io, gpa, &out_w.writer, &errw.writer, &args);
+        if (rc != 1) {
+            std.debug.print("refusal row {x}: exit {d}, wanted 1; stderr: {s}", .{ row.bytes, rc, errw.written() });
+            return error.TestExpectedRefusal;
+        }
+        if (std.mem.indexOf(u8, errw.written(), row.line) == null) {
+            std.debug.print("refusal row {x}: wanted {s}got {s}", .{ row.bytes, row.line, errw.written() });
+            return error.TestExpectedRefusalLine;
+        }
+        try testing.expectEqual(@as(usize, 0), out_w.written().len);
+        try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_00401000.ll", .{})));
+    }
+}
+
+test "lift lowers an es-prefixed load as flat memory (segment writes are refused, es reads are not)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // B8 00 00 00 00 = mov eax, 0; 26 8B 00 = mov eax, es:[eax]; C3 = ret.
+    const code = [_]u8{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0x26, 0x8B, 0x00, 0xC3 };
+    const image = try buildTextPe(gpa, &code);
+    defer gpa.free(image);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", "0x00400000", "--out", tree.out };
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 0), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expectEqual(@as(usize, 0), errw.written().len);
+    const ll = try tmp.dir.readFileAlloc(io, "out/sub_00401000.ll", gpa, .unlimited);
+    defer gpa.free(ll);
+    try testing.expect(std.mem.indexOf(u8, ll, "define void @sub_00401000() {\n") != null);
 }
 
 test "lift refuses an output folder that is the input file's folder" {
