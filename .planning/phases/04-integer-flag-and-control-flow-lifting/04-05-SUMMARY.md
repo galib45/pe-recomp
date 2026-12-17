@@ -200,7 +200,7 @@ test success
 
 - `0x00411930`, `0x00412224`, `0x00415e6c` (lifted in 04-04): still lift and compile with `zig cc -c -O2 -Wno-override-module`, exit 0.
 - `0x0047694C` and `0x00426E68`: still refused, now for `imul` and `shl`, outside this plan.
-- Sweep of 80 thotd functions (size 1..160 from `analyze`): see Sweep result below.
+- Sweep of 80 thotd functions (size 1..160 from `analyze`): 50 lift and compile with `zig cc -O2`; 30 refuse by name (see Sweep result below).
 
 ## Task Commits
 
@@ -256,7 +256,13 @@ None.
 
 ## Sweep result
 
-Pending at the time this summary was written; see the line added below once the sweep completes.
+80 thotd functions (size 1..160 from `analyze`, first 80 in VA order): **50 lift and all 50 compile with `zig cc -c -O2 -Wno-override-module`**; 30 refuse by name:
+- 8 `call` with a `cs:` segment override (`unsupported call: segment override cs is not supported yet`): a segment-prefixed memory operand, refused by the existing prefix rule.
+- 7 `sar`, 6 `shl`, 2 `shr`: shifts, outside this plan.
+- 4 `fld`, 1 `fild`, 1 `daa`: x87 and BCD, Phase 5.
+- 1 `scasb` with `rep`: string ops with a rep prefix, not lowered.
+
+No refusal names a direct call to a non-start, so every call in the sample targeted a function start. The sweep is informational; the corpus is the proof.
 
 ## Self-Check: PASSED
 
