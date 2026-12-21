@@ -126,7 +126,7 @@ Decision recorded in this phase: x87 precision policy (before the first x87 lift
 ### Phase 6: Whole-program lift into a pcrecomp-style host (thotd-recomp integration)
 **Goal**: pe-recomp lifts a whole game executable and the game project builds and runs it in place of its old lifter's output, so real use drives what goes into the toolkit next.
 **Mode:** mvp
-**Depends on**: Phase 5
+**Depends on**: Phase 4 (reordered 2026-12-17: integration runs right after the integer lifter; Phase 5 x87 is pulled in only if a thotd path needs it)
 **Requirements**: INT-01
 **Success Criteria** (what must be TRUE):
   1. One command lifts every function `analyze` finds to `.ll` units under the recomp32 profile, with a `recomp_dispatch_table` (`{va, sub_XXXXXXXX}`) and `recomp_entry_va`, and unknown instructions lifted as a logged trap rather than skipped

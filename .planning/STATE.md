@@ -77,7 +77,7 @@ Progress: [█████████░] 92%
 
 - Roadmap: 11 MVP vertical-slice phases on the Linux path; Windows and Android are milestone 2 and have no phases.
 - Roadmap: Phase 4 fixes guest memory placement as build-time rebase (fixups applied to the image bytes, per pcrecomp `tools/pe/rebase.py`), with fixed 0x00400000 mapping as opt-in, default image base 0x10000000 (Linux-probed; Windows and Android unverified), and `zig cc` as the only codegen compiler.
-- Roadmap: x87 precision policy is decided in Phase 7, before any x87 lift.
+- Roadmap: x87 precision policy is decided in Phase 5, before any x87 lift. Decided 2026-12-18 by the user: 64-bit doubles with documented drift (Phase 5 P5-01).
 - Roadmap: SDL3 for the Linux backend (decided in Phase 10).
 - Phase 2: Instruction decoding uses Zydis 4.1.1 with Zycore 1.5.2, vendored C, built with `zig cc` (D-01).
 - Phase 2: `disasm <hexVA> --len <bytes>` uses absolute VA = ImageBase + RVA (D-02).

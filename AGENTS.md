@@ -186,3 +186,16 @@ Do not make direct repo edits outside a GSD workflow unless the user explicitly 
 > Profile not yet configured. Run `/gsd-profile-user` to generate your developer profile.
 > This section is managed by `generate-claude-profile` -- do not edit manually.
 <!-- GSD:profile-end -->
+
+## Git and branches
+
+Trunk-based. `main` is the only long-lived branch and the GitHub default.
+
+- **Work on `main`.** Commit each task atomically (`type(NN-MM): ...`), with the test suite green before each commit. Push `main` often. GSD runs with `git.branching_strategy: "none"`, so it does not create phase branches.
+- **Mark phases with tags, not branches.** When a phase completes, tag its last commit `phase-N` (annotated: `git tag -a phase-N -m "Phase N: <name>"`) and push the tag. Existing tags: `phase-1` to `phase-4`.
+- **Short-lived branches only for risky work** (an experiment that may be thrown away, or a change that will not keep the suite green for a while). Name them `exp/<topic>` or `fix/<topic>`, keep them to days, merge into `main` with a fast-forward or a PR, and delete them after the merge. Never stack one branch on another.
+- **Never force-push `main`**, and never rewrite its pushed history.
+- **Never commit game files or generated output.** `game/`, `*.exe`, `src/recomp/gen/`, lift output and scratch builds stay out of the repo. Before pushing, `git ls-files | grep -iE '\.exe$'` must print nothing.
+- `.planning/state.json` is local GSD runtime state and is gitignored. The rest of `.planning/` is committed.
+
+Why: the earlier per-phase branches (`gsd/phase-N-...`) were stacked on each other and never merged, so `main` fell behind and Phase 6 work landed on the Phase 4 branch. With one developer and a green suite as the gate, a single trunk plus phase tags keeps history linear and the published `main` current.

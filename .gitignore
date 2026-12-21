@@ -5,3 +5,6 @@ game/
 
 # local analysis dumps
 /output
+
+# GSD local runtime state
+.planning/state.json

@@ -11,7 +11,7 @@
   "perplexity": false,
   "jina": false,
   "git": {
-    "branching_strategy": "phase",
+    "branching_strategy": "none",
     "create_tag": true,
     "repo_tagging": "single",
     "phase_branch_template": "gsd/phase-{phase}-{slug}",
@@ -67,5 +67,18 @@
   },
   "resolve_model_ids": "omit",
   "mode": "interactive",
-  "granularity": "fine"
+  "granularity": "fine",
+  "model_profile_overrides": {
+    "opencode": {
+      "opus": "claude-agent/opus",
+      "sonnet": "claude-agent/sonnet",
+      "haiku": "claude-agent/haiku"
+    }
+  },
+  "model_overrides": {
+    "gsd-phase-researcher": "claude-agent/opus",
+    "gsd-verifier": "claude-agent/opus",
+    "gsd-code-reviewer": "claude-agent/opus",
+    "gsd-plan-checker": "claude-agent/sonnet"
+  }
 }
