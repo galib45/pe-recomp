@@ -30,8 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 
 Phase: 6 (whole-program lift into thotd-recomp) - 06-01 to 06-10 done, 06-11 ledger written; phase not passed (criteria 1 and 2 open, INT-01 Pending)
 Status: MVP reached 2026-12-30: thotd builds, reaches the title screen and plays on Linux (06-09-RUN-LOG.md)
-Gaps: 1711 of 4366 functions are not lifted (old-C bodies or 278 trap stubs; 1331 are x87); the game change is a patch (06-09-thotd.patch) not yet applied to thotd-recomp
-Next: apply the patch, then Phase 5 (x87) to drop the dependence on the old lifter
+Gaps (2026-12-30, at 1b7db56): 328 of 4366 functions fall back (91 old-C bodies, 253 trap stubs); the game change is a patch (06-09-thotd.patch) not yet applied to thotd-recomp
+Phase 5: 05-01, 05-02 and most of 05-03 to 05-06 landed in 2607f00 and 1b7db56 without per-plan summaries; 05-07 and verification open. x87 drift not measured; game rendering with lifted x87 not compared with the old build
+Next: compare frames of the x87 build with the old build, then close Phase 5
 
 ## Performance Metrics
 
