@@ -99,6 +99,11 @@ functions = [0x00403000]
 
 [output]
 extern_dispatch = [0x00401005]
+
+[setjmp]
+setjmp = 0x00404000
+longjmp = 0x00404040
+convention = "watcom"
 ```
 
 - `[entry] points`: entry-point addresses.
@@ -111,6 +116,7 @@ extern_dispatch = [0x00401005]
 - `[fallback] functions`: functions (or `extern_dispatch` addresses) not to lift; the host supplies them.
 - `[output] extern_functions`: names of host functions to declare in `recomp_funcs.h`.
 - `[output] extern_dispatch`: mid-function addresses that other code enters; `lift --all` adds them to the dispatch table and lifts a body for each. One that cannot be lifted is listed in `fallback.txt` and the host supplies it.
+- `[setjmp]`: the guest's statically linked `setjmp` and `longjmp`, and the `jmp_buf` layout they use (`watcom` is the only one so far). Both must be function starts. `lift --all` replaces their bodies, gives each direct `setjmp` call a host landing pad, and writes `pe_recomp_setjmp.c`, which the build must compile with the units. Only direct calls get a landing pad: a `longjmp` to a buffer filled any other way is reported and aborts.
 
 The config holds no byte patches. Game projects own those.
 
