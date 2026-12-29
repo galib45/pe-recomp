@@ -1,10 +1,10 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 4
-current_phase_name: Integer, flag and control-flow lifting
+current_phase: 6
+current_phase_name: Whole-program lift into a pcrecomp-style host
 current_plan: 9
-status: complete
-stopped_at: Completed 04-09-PLAN.md (Phase 4 complete)
+status: in_progress
+stopped_at: Completed 06-10 and 06-09; 06-11 open
 last_updated: "2026-12-17T15:30:00.000Z"
 last_activity: 2026-12-17
 last_activity_desc: Completed 04-09 (phase close-out) — recomp32 extern set and header compile check against thotd recomp_types.h; flag cost measured on two thotd loops (no loop flag work; eager flags stay); full suite green with and without the game file (gated 366/367, ungated 356/367, env-gated skips named)
@@ -28,13 +28,10 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 
 ## Current Position
 
-Phase: 4 (Integer, flag and control-flow lifting) — COMPLETE
-Current Plan: 9
-Total Plans in Phase: 9
-Status: Phase 4 complete (9 of 9 plans)
-Last activity: 2026-12-17 - Completed 04-09 (phase close-out): recomp32 extern set checked against thotd's recomp_types.h by a string test and a compile; flag cost measured on two thotd loops, eager flags stay; full suite green with and without the game file
-
-Progress: [█████████░] 92%
+Phase: 6 (whole-program lift into thotd-recomp) - 06-01 to 06-10 done, 06-11 (difference ledger, close-out) open
+Status: MVP reached 2026-12-30: thotd builds, reaches the title screen and plays on Linux (06-09-RUN-LOG.md)
+Gaps: 1711 of 4366 functions are not lifted (old-C bodies or 278 trap stubs; 1331 are x87); the game change is a patch (06-09-thotd.patch) not yet applied to thotd-recomp
+Next: apply the patch, then Phase 5 (x87) to drop the dependence on the old lifter
 
 ## Performance Metrics
 

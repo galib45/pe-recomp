@@ -15,6 +15,7 @@ pe-recomp is a toolkit, not a finished game port. A game project uses it as a li
   - one function (`--function`), checked against the native CPU on test vectors;
   - a whole program (`--all`), split into units, with unsupported instructions turned into logged traps or fallback declarations.
 - Integer, flag and control-flow instructions are lifted. Instructions not yet supported are refused by name, or trapped at run time with a logged reason.
+- **First whole game:** thotd-recomp builds and runs on Linux with 2655 of 4366 functions from this lift. The rest (mostly x87) still need the old lifter's C output, or are stubs that stop the game if reached. See `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/06-09-RUN-LOG.md`.
 
 ## Requirements
 
