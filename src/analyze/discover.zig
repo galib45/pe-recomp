@@ -180,6 +180,7 @@ pub const reason_table_not_file = "table not file-backed";
 pub const reason_table_no_code = "table has no code entries";
 pub const reason_table_call = "table-form call not resolved (D-09)";
 pub const reason_unclassified = "unclassified indirect form";
+pub const reason_data_operand = "start is a memory-operand or jump-table address";
 pub const reason_import_slot = "import slot (IAT)";
 
 /// Everything `discover` reads. Only `code`, `code_va`, `image_base` and `entry_va`
@@ -922,6 +923,26 @@ fn buildStatic(gpa: std.mem.Allocator, in: Inputs) !Static {
         const r = probe.probeFunctionBody(in.code, in.code_va, code_end_va, stored, probe.MAX_PROBE_WINDOW);
         if (r.accepted) try starts.append(gpa, .{ .va = stored, .clue = .probed, .from = in.image_base +% site_rva });
     }
+
+    // An address that code reads through memory (a jump-table base, a string, a constant)
+    // is data. Such a start is rejected here; a direct call still makes a start, and config
+    // seeds are kept (some thotd seeds are the only path to real functions).
+    var data_vas = std.AutoHashMap(u32, void).init(gpa);
+    defer data_vas.deinit();
+    for (ptrs.candidates) |c| {
+        const off = codeOffset(c.from, in.code_va, in.code.len) orelse continue;
+        if (c.kind == .code_start and tables.isMemoryDisp(in.code, off)) try data_vas.put(c.target, {});
+    }
+    var kept: usize = 0;
+    for (starts.items) |s| {
+        if (s.clue != .entry and s.clue != .seed and (data_vas.contains(s.va) or inTables(tbl.items, s.va))) {
+            try rejs.append(gpa, .{ .va = s.va, .from = s.from, .reason = reason_data_operand });
+            continue;
+        }
+        starts.items[kept] = s;
+        kept += 1;
+    }
+    starts.shrinkRetainingCapacity(kept);
 
     const starts_s = try starts.toOwnedSlice(gpa);
     errdefer gpa.free(starts_s);
@@ -1788,6 +1809,26 @@ test "discover (C5): a relocated code-section word that stores a code address st
     try testing.expectEqual(base + 0x1020, a.functions[1].from);
     try testing.expectEqual(@as(usize, 0), a.tables.len);
     try testing.expectEqual(@as(usize, 0), a.rejections.len);
+}
+
+test "discover (C5b): a cs: jump-table base and a memory-operand target are not starts, an immediate is" {
+    const gpa = testing.allocator;
+    var code: [0x50]u8 = undefined;
+    @memset(&code, 0xc3);
+    // 0: mov eax, [0x401030]; 6: push 0x401040; 11: jmp cs:[eax*4+0x401020].
+    @memcpy(code[0..19], &[_]u8{
+        0x8b, 0x05, 0x30, 0x10, 0x40, 0x00,
+        0x68, 0x40, 0x10, 0x40, 0x00,
+        0x2e, 0xff, 0x24, 0x85, 0x20, 0x10, 0x40, 0x00,
+    });
+    const bytes = try codeImage(gpa, &code, &.{ 0x02, 0x07, 0x0f });
+    defer gpa.free(bytes);
+    var a = try runCodeImage(gpa, bytes, code.len, base + 0x1000);
+    defer a.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), a.functions.len);
+    try testing.expectEqual(base + 0x1040, a.functions[1].va);
+    try testing.expectEqual(@as(usize, 2), a.rejections.len);
 }
 
 test "discover (C6): a block that starts on an excluded byte is ambiguous and not decoded" {

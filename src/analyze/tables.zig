@@ -166,6 +166,28 @@ fn inRun(runs: []const Run, site: u32) bool {
     return false;
 }
 
+/// True when the relocated dword at `off` is the disp32 of a memory operand with no base
+/// register: `op [disp32]`, `op [reg*n+disp32]` (any prefix) or `mov eax, moffs`. `lea` is
+/// not a memory access, so its address may still be a function.
+pub fn isMemoryDisp(code: []const u8, off: usize) bool {
+    if (off < 1) return false;
+    const last = code[off - 1];
+    if (last >= 0xa0 and last <= 0xa3) return true;
+    if (last & 0x07 != 5) return false;
+    if (off >= 2 and last & 0xc0 == 0 and hasModrm(code, off - 2)) return true;
+    return off >= 3 and code[off - 2] & 0xc7 == 0x04 and hasModrm(code, off - 3);
+}
+
+/// True when the byte at `i` is an opcode that takes a ModRM memory operand.
+fn hasModrm(code: []const u8, i: usize) bool {
+    if (i >= 1 and code[i - 1] == 0x0f) return true;
+    return switch (code[i]) {
+        0x00...0x3f => code[i] & 7 < 4,
+        0x69, 0x6b, 0x80...0x8b, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0...0xd3, 0xd8...0xdf, 0xf6, 0xf7, 0xfe, 0xff => true,
+        else => false,
+    };
+}
+
 /// Classifies every HIGHLOW site in an executable section that is not a table entry
 /// (a site inside a run). Sites in no section are left to the data pass in `discover`,
 /// which counts them, so they are not counted here.
