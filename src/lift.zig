@@ -314,8 +314,11 @@ fn liftAll(
         }) catch {};
         return 1;
     }
-    // The same check for `[fallback] functions` (plan 06-08b): a fallback VA must be a function start.
-    if (whole.firstUnknownWrap(vas, forced_fallback)) |bad| {
+    // The same check for `[fallback] functions` (plan 06-08b): a fallback VA must be a function start, or
+    // an `[output] extern_dispatch` VA whose body the host keeps.
+    for (forced_fallback) |bad| {
+        if (std.mem.indexOfScalar(u32, vas, bad) != null) continue;
+        if (std.mem.indexOfScalar(u32, extern_dispatch, bad) != null) continue;
         err.print("lift: config: {s}: fallback.functions: 0x{x:0>8} is not a function start found by analyze\n", .{
             opts.config_path orelse "(no config)", bad -% rebased.delta,
         }) catch {};
@@ -344,7 +347,8 @@ fn liftAll(
     // Units of `functions_per_unit` starts in ascending VA order. Every unit sees the full start list, so
     // a call into another unit is a declared external, not a missing function.
     const unit_count = (vas.len + whole.functions_per_unit - 1) / whole.functions_per_unit;
-    const unit_texts = gpa.alloc([]const u8, unit_count) catch {
+    // One slot more than the function units: the lifted `[output] extern_dispatch` bodies.
+    const unit_texts = gpa.alloc([]const u8, unit_count + 1) catch {
         err.print("lift: out of memory\n", .{}) catch {};
         return 1;
     };
@@ -365,9 +369,42 @@ fn liftAll(
         };
     }
 
+    // The `[output] extern_dispatch` bodies go in a unit of their own, after the function units, so those
+    // are the same text with and without the list. The unit is written only when it defines something.
+    var lifted_extern: usize = 0;
+    if (extern_dispatch.len > 0) {
+        const known = std.mem.concat(gpa, u32, &.{ vas, extern_dispatch }) catch {
+            err.print("lift: out of memory\n", .{}) catch {};
+            return 1;
+        };
+        defer gpa.free(known);
+        const fallbacks_before = fallbacks.items.len;
+        var w = ir.Writer.init(gpa);
+        defer w.deinit();
+        if (!emitModuleMode(gpa, &w, rebased.bytes, rlayout, extern_dispatch, known, switches, .{
+            .whole_program = true,
+            .unit = @intCast(made),
+            .traps = &traps,
+            .wrapped = wrapped,
+            .trace_enter = opts.trace_enter,
+            .forced_fallback = forced_fallback,
+            .fallbacks = &fallbacks,
+            .mid_function = true,
+        }, err)) return 1;
+        lifted_extern = extern_dispatch.len - (fallbacks.items.len - fallbacks_before);
+        if (lifted_extern > 0) {
+            unit_texts[made] = gpa.dupe(u8, w.text()) catch {
+                err.print("lift: out of memory\n", .{}) catch {};
+                return 1;
+            };
+            made += 1;
+        }
+        out.print("lift: extern_dispatch: {d} of {d} bodies lifted\n", .{ lifted_extern, extern_dispatch.len }) catch {};
+    }
+
     // The entry point of the rebased image: the function the host starts (recomp_entry_va).
     const program: whole.Program = .{
-        .units = unit_texts,
+        .units = unit_texts[0..made],
         .vas = vas,
         .entry_va = rlayout.image_base +% rlayout.entry_rva,
         .input = input,
@@ -544,6 +581,9 @@ const Mode = struct {
     forced_fallback: []const u32 = &.{},
     /// The fallback functions of this unit (plan 06-08b). Whole-program only; null in function mode.
     fallbacks: ?*std.ArrayList(whole.Fallback) = null,
+    /// The VAs are `[output] extern_dispatch` entries, not function starts. One that cannot be lifted
+    /// without a trap is a fallback: no trap-stub, and no `int` trap left in the body.
+    mid_function: bool = false,
 };
 
 /// The resolved table-form jumps of an analysis, as the CFG wants them (plan 05). Unresolved sites
@@ -696,6 +736,7 @@ fn emitOne(
     // file-backed code is a trap-stub in whole-program mode (plan 06-04), not a module failure.
     const range = codeRange(bytes, layout, va, if (mode.whole_program) &sink.writer else err) catch |e| {
         if (!mode.whole_program) return e;
+        if (mode.mid_function) return emitFallback(gpa, w, va, stub_outside_code, mode);
         return emitStub(gpa, w, va, stub_outside_code, mode);
     };
     while (true) {
@@ -715,6 +756,7 @@ fn emitOne(
             // A failure that is not a trap at one instruction makes the whole function a trap-stub (plan 06-04).
             if (mode.whole_program and (e == error.TooLarge or e == error.Inconsistent)) {
                 const reason = if (e == error.TooLarge) diag.reason else stub_inconsistent;
+                if (mode.mid_function) return emitFallback(gpa, w, va, reason, mode);
                 return emitStub(gpa, w, va, reason, mode);
             }
             if (mode.whole_program and trappable(e)) {
@@ -744,6 +786,7 @@ fn emitOne(
         // its text, its tail targets and its traps are dropped. The reason is the first trap in VA order.
         // An `int` stays a trap in the lifted body, at its own VA.
         if (mode.whole_program) {
+            if (mode.mid_function and trapped.items.len > 0) return emitFallback(gpa, w, va, trapped.items[0].reason, mode);
             if (firstFallbackReason(trapped.items)) |reason| return emitFallback(gpa, w, va, reason, mode);
         }
 

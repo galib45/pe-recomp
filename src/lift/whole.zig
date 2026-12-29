@@ -24,7 +24,8 @@ pub const Trap = struct {
 
 /// One fallback function (plan 06-08b, D-18): a function whose body is not lifted. Its unit holds only
 /// `declare void @sub_<VA8>()`, so the game supplies the body. `reason` is the first trap's reason in VA
-/// order, or `config [fallback] functions` when the config named it.
+/// order, or `config [fallback] functions` when the config named it. An `[output] extern_dispatch` VA whose
+/// body could not be lifted is listed the same way: `fallback.txt` is every `sub_` the host must define.
 pub const Fallback = struct {
     va: u32,
     reason: []const u8,
@@ -55,6 +56,7 @@ pub const Program = struct {
     fallbacks: []const Fallback = &.{},
     /// `[output] extern_dispatch` VAs (generic), sorted ascending in the emitted coordinates. Each is a
     /// mid-function entry: dispatched as `sub_<VA8>` and declared in recomp_funcs.h, never a function start.
+    /// The body is in the last unit, or the host's when `fallbacks` lists the VA.
     extern_dispatch: []const u32 = &.{},
 };
 
@@ -167,7 +169,7 @@ pub fn writeFuncsH(w: *std.Io.Writer, vas: []const u32, extra: []const u32, wrap
     try w.writeAll("#pragma once\n#include <stdint.h>\n\n");
     var buf: [8]u8 = undefined;
     for (vas) |va| try w.print("void sub_{s}(void);\n", .{ir.va8(&buf, va)});
-    // `[output] extern_dispatch` entries: the game supplies these bodies, like the fallback bodies.
+    // `[output] extern_dispatch` entries: lifted, or supplied by the game when fallback.txt lists them.
     for (extra) |va| try w.print("void sub_{s}(void);\n", .{ir.va8(&buf, va)});
     for (wrapped) |va| try w.print("void __wrap_sub_{s}(void);\n", .{ir.va8(&buf, va)});
     for (externs) |name| try w.print("void {s}(void);\n", .{name});

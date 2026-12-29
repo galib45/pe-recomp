@@ -22,7 +22,8 @@ pub const Config = struct {
     extern_functions: []const []const u8 = &.{},
     /// `[output] extern_dispatch` (generic, `lift --all` only): mid-function VAs that other code jumps or
     /// returns to. Each is declared `void sub_<VA8>(void);` in recomp_funcs.h and dispatched through
-    /// `{VA, sub_<VA8>}` in recomp_dispatch.c; the game supplies the body. Given in the input's coordinates,
+    /// `{VA, sub_<VA8>}` in recomp_dispatch.c. The lift writes the body, or lists the VA in fallback.txt and the
+    /// game supplies it. Given in the input's coordinates,
     /// in config order; the lift shifts them by the rebase delta. A VA that is a function start is refused.
     extern_dispatch: []const u32 = &.{},
     /// `[wrap] functions` (plan 06-05): function VAs whose calls go through `__wrap_sub_<VA8>` in every unit

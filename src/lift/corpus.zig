@@ -3143,10 +3143,66 @@ test "whole: [output] extern_dispatch adds a mid-function VA to the table and th
     try testing.expect(std.mem.indexOf(u8, d, "  { 0x00401000u, sub_00401000 },\n  { 0x00401010u, sub_00401010 },\n  { 0x00401013u, sub_00401013 },\n") != null);
     try testing.expect(std.mem.indexOf(u8, d, "const uint32_t recomp_dispatch_count = 3;\n") != null);
 
+    // The body is lifted into a unit of its own, so the host supplies nothing.
+    const u = try tmp.dir.readFileAlloc(io, "out/units/unit_0001.ll", gpa, .unlimited);
+    defer gpa.free(u);
+    try testing.expect(std.mem.indexOf(u8, u, "define void @sub_00401013() {\n") != null);
+    const f = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(f);
+    try testing.expectEqualStrings("", f);
+
     // The manifest still counts functions, not dispatch entries: the extern entry is not a function.
     const m = try tmp.dir.readFileAlloc(io, "out/manifest.txt", gpa, .unlimited);
     defer gpa.free(m);
     try testing.expect(std.mem.indexOf(u8, m, "functions=2\n") != null);
+}
+
+test "whole: an [output] extern_dispatch body that cannot be lifted, or that the config keeps, is a host fallback" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // 0x401000: call 0x401010; ret. 0x401010: inc eax; inc eax; jmp 0x401018. 0x401018: inc eax; ret. After it, reached
+    // by no code: 0x401020: inc eax; hlt; ret. 0x401028: inc eax; int 3; ret.
+    var code: [0x30]u8 = @splat(0xCC);
+    code[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
+    code[0x10..0x14].* = .{ 0x40, 0x40, 0xEB, 0x04 };
+    code[0x18..0x1A].* = .{ 0x40, 0xC3 };
+    code[0x20..0x23].* = .{ 0x40, 0xF4, 0xC3 };
+    code[0x28..0x2B].* = .{ 0x40, 0xCC, 0xC3 };
+    const image = try buildTextImage(gpa, &code);
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const list = "[output]\nextern_dispatch = [0x00401011, 0x00401018, 0x00401020, 0x00401028]\n";
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, "[fallback]\nfunctions = [0x00401018]\n" ++ list, "out"));
+    const u = try tmp.dir.readFileAlloc(io, "out/units/unit_0001.ll", gpa, .unlimited);
+    defer gpa.free(u);
+    try testing.expect(std.mem.indexOf(u8, u, "define void @sub_00401011() {\n") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, u, "\ndefine void @sub_"));
+    // The body reaches another entry of the list by a tail call, so the host's version of it runs.
+    try testing.expect(std.mem.indexOf(u8, u, "musttail call void @sub_00401018()") != null);
+    for ([_][]const u8{ "00401018", "00401020", "00401028" }) |va| {
+        var buf: [64]u8 = undefined;
+        const decl = try std.fmt.bufPrint(&buf, "declare void @sub_{s}()\n", .{va});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, u, decl));
+    }
+    const f = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(f);
+    var lines = std.mem.tokenizeScalar(u8, f, '\n');
+    try testing.expectEqualStrings("0x00401018 config [fallback] functions", lines.next().?);
+    try testing.expect(std.mem.startsWith(u8, lines.next().?, "0x00401020 "));
+    try testing.expect(std.mem.startsWith(u8, lines.next().?, "0x00401028 "));
+    try testing.expectEqual(@as(?[]const u8, null), lines.next());
+    const t = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("", t);
+
+    // With no liftable entry there is no extra unit.
+    try testing.expectEqual(@as(u8, 0), try runAllConfigured(gpa, io, &tmp, image, "[output]\nextern_dispatch = [0x00401020]\n", "out2"));
+    const m = try tmp.dir.readFileAlloc(io, "out2/manifest.txt", gpa, .unlimited);
+    defer gpa.free(m);
+    try testing.expect(std.mem.indexOf(u8, m, "units=1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, m, "fallback=1\n") != null);
 }
 
 test "whole: without [output] extern_dispatch the dispatch table and header name only the function starts" {

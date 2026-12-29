@@ -108,9 +108,9 @@ extern_dispatch = [0x00401005]
 - `[code] allow_writable_executable`: section names allowed to be lifted despite being both writable and executable. Without this, lifting such a section is refused.
 - `[image] base`: the build base; `--base` does the same on the command line.
 - `[wrap] functions`: calls to these go to `__wrap_sub_<VA>`, which the host defines.
-- `[fallback] functions`: functions not to lift; the host supplies them.
+- `[fallback] functions`: functions (or `extern_dispatch` addresses) not to lift; the host supplies them.
 - `[output] extern_functions`: names of host functions to declare in `recomp_funcs.h`.
-- `[output] extern_dispatch`: mid-function addresses that other code enters; `lift --all` adds them to the dispatch table and the host supplies them.
+- `[output] extern_dispatch`: mid-function addresses that other code enters; `lift --all` adds them to the dispatch table and lifts a body for each. One that cannot be lifted is listed in `fallback.txt` and the host supplies it.
 
 The config holds no byte patches. Game projects own those.
 
