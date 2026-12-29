@@ -164,7 +164,29 @@ fn constrainIdivEdi(regs: *[7]u32) void {
     regs[5] = if (d == 0xFFFFFFFF) 3 else d;
 }
 
+/// div bx: the divisor is odd, and dx is reduced modulo it. The upper halves stay random.
+fn constrainDivBx(regs: *[7]u32) void {
+    regs[3] |= 1;
+    regs[2] = (regs[2] & 0xFFFF0000) | (regs[2] & 0xFFFF) % (regs[3] & 0xFFFF);
+}
+
+/// div cl: the divisor is odd, and ah is reduced modulo it.
+fn constrainDivCl(regs: *[7]u32) void {
+    regs[1] |= 1;
+    regs[0] = (regs[0] & 0xFFFF00FF) | ((regs[0] >> 8 & 0xFF) % (regs[1] & 0xFF)) << 8;
+}
+
+/// idiv by cx or cl after a sign extension: odd and not -1.
+fn constrainIdivCx(regs: *[7]u32) void {
+    regs[1] |= 1;
+    if (regs[1] & 0xFF == 0xFF) regs[1] ^= 0xF0;
+}
+
 const muldiv_cases = [_]Case{
+    .{ .name = "div_bx", .bytes = &.{ 0x66, 0xF7, 0xF3, 0xC3 }, .flag_mask = mask_none, .constrain = &constrainDivBx },
+    .{ .name = "div_cl", .bytes = &.{ 0xF6, 0xF1, 0xC3 }, .flag_mask = mask_none, .constrain = &constrainDivCl },
+    .{ .name = "cwd_idiv_cx", .bytes = &.{ 0x66, 0x99, 0x66, 0xF7, 0xF9, 0xC3 }, .flag_mask = mask_none, .constrain = &constrainIdivCx },
+    .{ .name = "cbw_idiv_cl", .bytes = &.{ 0x66, 0x98, 0xF6, 0xF9, 0xC3 }, .flag_mask = mask_none, .constrain = &constrainIdivCx },
     .{ .name = "mul_ecx", .bytes = &.{ 0xF7, 0xE1, 0xC3 }, .flag_mask = mask_muldiv },
     .{ .name = "mul_cl", .bytes = &.{ 0xF6, 0xE1, 0xC3 }, .flag_mask = mask_muldiv },
     .{ .name = "imul_ebx", .bytes = &.{ 0xF7, 0xEB, 0xC3 }, .flag_mask = mask_muldiv },
@@ -183,10 +205,14 @@ const muldiv_cases = [_]Case{
 /// lifted harness must end by SIGILL (the trap) and the native oracle by SIGFPE. The test checks
 /// that both end abnormally; it does not require the same signal.
 ///   fault_div_zero:     xor ecx, ecx; div ecx (zero divisor)
+///   fault_div_cl_fit, fault_idiv_cx_min: the 8- and 16-bit quotients that do not fit
 ///   fault_idiv_int_min: edx:eax = -2^31 and ecx = -1; the quotient 2^31 does not fit
 const fault_cases = [_]Case{
     .{ .name = "fault_div_zero", .bytes = &.{ 0x31, 0xC9, 0xF7, 0xF1, 0xC3 }, .flag_mask = mask_none },
     .{ .name = "fault_idiv_int_min", .bytes = &.{ 0xB8, 0x00, 0x00, 0x00, 0x80, 0x99, 0x83, 0xC9, 0xFF, 0xF7, 0xF9, 0xC3 }, .flag_mask = mask_none },
+    // 0x1000 / 1 does not fit al; -0x8000 / -1 does not fit ax.
+    .{ .name = "fault_div_cl_fit", .bytes = &.{ 0xB8, 0x00, 0x10, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xF6, 0xF1, 0xC3 }, .flag_mask = mask_none },
+    .{ .name = "fault_idiv_cx_min", .bytes = &.{ 0xB8, 0x00, 0x80, 0x00, 0x00, 0x66, 0x99, 0x83, 0xC9, 0xFF, 0x66, 0xF7, 0xF9, 0xC3 }, .flag_mask = mask_none },
 };
 
 /// The fault cases take the slots after the extra slots (unresolved target, switch arms and table).
@@ -199,6 +225,13 @@ const fault_slot0: usize = extra_slot0 + 3;
 pub const mask_cf: u32 = 0x001;
 
 const flag_cases = [_]Case{
+    // 16-bit stack forms: two words make the dword that the 32-bit pop reads.
+    .{ .name = "push16_reg_pop", .bytes = &.{ 0x66, 0x50, 0x66, 0x51, 0x5A, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "push16_imm_pop16", .bytes = &.{ 0x66, 0x6A, 0x80, 0x66, 0x68, 0x34, 0x12, 0x66, 0x58, 0x66, 0x5B, 0xC3 }, .flag_mask = mask_arith },
+    // push word [0x00402012]; push esi; pop cx; pop dx; pop bx; ret.
+    .{ .name = "push16_mem_pop16", .bytes = &.{ 0x66, 0xFF, 0x35, 0x12, 0x20, 0x40, 0x00, 0x56, 0x66, 0x59, 0x66, 0x5A, 0x66, 0x5B, 0xC3 }, .flag_mask = mask_arith },
+    // push es as a word; push ax; pop edx: the selector is the high half of edx.
+    .{ .name = "push16_sreg_pop", .bytes = &.{ 0x66, 0x06, 0x66, 0x50, 0x5A, 0xC3 }, .flag_mask = mask_arith },
     .{ .name = "stc_ret", .bytes = &.{ 0xF9, 0xC3 }, .flag_mask = mask_cf },
     .{ .name = "clc_ret", .bytes = &.{ 0xF8, 0xC3 }, .flag_mask = mask_cf },
     .{ .name = "cmc_ret", .bytes = &.{ 0xF5, 0xC3 }, .flag_mask = mask_cf },

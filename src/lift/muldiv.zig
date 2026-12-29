@@ -99,17 +99,19 @@ fn trapIf(w: *ir.Writer, bad: Val) !void {
     try w.line("divok_{d}:", .{n});
 }
 
-/// Divide the 64-bit value edx:eax by `divisor` (32 bits): unsigned for div, signed for idiv.
-/// Every fault is checked before the division: a zero divisor; INT64_MIN / -1 in the signed form;
-/// and after the division, a quotient that does not fit 32 bits. The flags are undefined on x86
-/// and are written as zero.
-pub fn divide32(w: *ir.Writer, signed: bool, edx: Val, eax: Val, divisor: Val) !Quotient {
-    const hi = try bin(w, "shl", "i64", try cast(w, "zext", "i32", edx, "i64"), .{ .konst = 32 });
-    const dividend = try bin(w, "or", "i64", hi, try cast(w, "zext", "i32", eax, "i64"));
-    const d = try cast(w, if (signed) "sext" else "zext", "i32", divisor, "i64");
+/// Divide hi:lo by `divisor`, each `width` bits (8, 16 or 32): unsigned for div, signed for idiv.
+/// Every fault is checked before the division: a zero divisor; INT64_MIN / -1 in the signed 32-bit
+/// form; and after the division, a quotient that does not fit `width` bits. The flags are undefined on
+/// x86 and are written as zero.
+pub fn divide(w: *ir.Writer, signed: bool, width: u8, hi: Val, lo: Val, divisor: Val) !Quotient {
+    const ty = alu.intTy(width);
+    // The high half carries the sign; at 32 bits the shift already puts it at the top of the i64.
+    const top = try bin(w, "shl", "i64", try cast(w, if (signed and width < 32) "sext" else "zext", ty, hi, "i64"), .{ .konst = width });
+    const dividend = try bin(w, "or", "i64", top, try cast(w, "zext", ty, lo, "i64"));
+    const d = try cast(w, if (signed) "sext" else "zext", ty, divisor, "i64");
 
     try trapIf(w, try cmp(w, "eq", "i64", d, .{ .konst = 0 }));
-    if (signed) {
+    if (signed and width == 32) {
         const at_min = try cmp(w, "eq", "i64", dividend, .{ .konst = std.math.minInt(i64) });
         const at_neg1 = try cmp(w, "eq", "i64", d, .{ .konst = -1 });
         try trapIf(w, try bin(w, "and", "i1", at_min, at_neg1));
@@ -118,22 +120,22 @@ pub fn divide32(w: *ir.Writer, signed: bool, edx: Val, eax: Val, divisor: Val) !
     const q = try bin(w, if (signed) "sdiv" else "udiv", "i64", dividend, d);
     const r = try bin(w, if (signed) "srem" else "urem", "i64", dividend, d);
     const fits = if (signed) blk: {
-        const back = try cast(w, "sext", "i32", try cast(w, "trunc", "i64", q, "i32"), "i64");
+        const back = try cast(w, "sext", ty, try cast(w, "trunc", "i64", q, ty), "i64");
         break :blk try cmp(w, "eq", "i64", q, back);
-    } else try cmp(w, "ule", "i64", q, .{ .konst = 0xFFFFFFFF });
+    } else try cmp(w, "ule", "i64", q, .{ .konst = (@as(i64, 1) << @intCast(width)) - 1 });
     try trapIf(w, try bin(w, "xor", "i1", fits, .{ .konst = 1 }));
 
     for (flags.all_flags) |f| try flags.store(w, f, .{ .konst = 0 });
     return .{
-        .q = try cast(w, "trunc", "i64", q, "i32"),
-        .r = try cast(w, "trunc", "i64", r, "i32"),
+        .q = try cast(w, "trunc", "i64", q, ty),
+        .r = try cast(w, "trunc", "i64", r, ty),
     };
 }
 
 test "divide traps on a zero divisor and on a quotient that does not fit, before the division" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
-    _ = try divide32(&w, false, .{ .tmp = 1 }, .{ .tmp = 2 }, .{ .tmp = 3 });
+    _ = try divide(&w, false, 32, .{ .tmp = 1 }, .{ .tmp = 2 }, .{ .tmp = 3 });
     const t = w.text();
     // Two checks for unsigned: zero, and the quotient range. Each is one trap block.
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, t, "call void @llvm.trap()"));
@@ -148,7 +150,7 @@ test "divide traps on a zero divisor and on a quotient that does not fit, before
 test "signed divide adds the INT64_MIN / -1 check and never emits a poison keyword" {
     var w = ir.Writer.init(testing.allocator);
     defer w.deinit();
-    _ = try divide32(&w, true, .{ .tmp = 1 }, .{ .tmp = 2 }, .{ .tmp = 3 });
+    _ = try divide(&w, true, 32, .{ .tmp = 1 }, .{ .tmp = 2 }, .{ .tmp = 3 });
     const t = w.text();
     try testing.expectEqual(@as(usize, 3), std.mem.count(u8, t, "call void @llvm.trap()"));
     try testing.expect(std.mem.indexOf(u8, t, "sdiv i64") != null);

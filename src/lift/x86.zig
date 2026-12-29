@@ -677,52 +677,25 @@ fn lowerXchg(ctx: *Ctx) Error!void {
     try writeLoc(ctx, b, width, va);
 }
 
-/// push r32, push m32, push imm (sign-extended to 32 bits). The source is read before esp
-/// moves, so `push esp` pushes the old value and a memory source uses the old esp.
+/// push r, push m, push imm (sign-extended) and push of a segment register, at 32 bits or, with the
+/// operand-size prefix, 16. The source is read before esp moves, so `push esp` pushes the old value and
+/// a memory source uses the old esp.
 fn lowerPush(ctx: *Ctx) Error!void {
-    if (ctx.opsize16) return ctx.refuse("16-bit push is not supported yet");
+    const width: u8 = if (ctx.opsize16) 16 else 32;
     const op = try ctx.operand(0);
-    if (segmentOf(op)) |sel| return pushValue(ctx, .{ .konst = sel });
-    const src = try resolve(ctx, op);
-    var v: Val = undefined;
-    switch (src) {
-        .reg => |r| {
-            if (r.width != 32) return ctx.refuse("16-bit push is not supported yet");
-            v = try readReg(ctx.w, r);
-        },
-        .imm => v = immVal(op, 32),
-        .ptr => |p| {
-            const t = ctx.w.tmp();
-            try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, p });
-            v = .{ .tmp = t };
-        },
-    }
-    const old = try loadGpr(ctx.w, esp_index);
-    const new = try alu.binop(ctx.w, "sub", 32, old, .{ .konst = 4 });
-    const slot = try guestPtr(ctx.w, new);
-    try ctx.w.line("  store i32 {f}, ptr %t{d}, align 1", .{ v, slot });
-    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
+    if (segmentOf(op)) |sel| return pushWidth(ctx, width, .{ .konst = sel });
+    try pushWidth(ctx, width, try readLoc(ctx, try resolve(ctx, op), width));
 }
 
-/// pop r32, pop m32. The value comes from the old esp; esp moves up by 4; then the destination
-/// is written. A memory destination computes its address after esp moved (Intel SDM), and a
-/// register destination written last makes `pop esp` end with the popped value.
+/// pop r, pop m and pop of a segment register, at 32 or 16 bits. The value comes from the old esp; esp
+/// moves up; then the destination is written. A memory destination computes its address after esp moved
+/// (Intel SDM), and a register destination written last makes `pop esp` end with the popped value.
 fn lowerPop(ctx: *Ctx) Error!void {
-    if (ctx.opsize16) return ctx.refuse("16-bit pop is not supported yet");
+    const width: u8 = if (ctx.opsize16) 16 else 32;
     const op = try ctx.operand(0);
-    if (segmentOf(op) != null) {
-        _ = try popValue(ctx);
-        return;
-    }
-    const old = try loadGpr(ctx.w, esp_index);
-    const from = try guestPtr(ctx.w, old);
-    const t = ctx.w.tmp();
-    try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, from });
-    const v: Val = .{ .tmp = t };
-    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 });
-    try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
-    const dst = try resolve(ctx, op);
-    try writeLoc(ctx, dst, 32, v);
+    const v = try popWidth(ctx, width);
+    if (segmentOf(op) != null) return;
+    try writeLoc(ctx, try resolve(ctx, op), width, v);
 }
 
 /// setcc r/m8: the flag condition as 0 or 1 in the byte.
@@ -816,17 +789,19 @@ fn lowerImul(ctx: *Ctx) Error!void {
     try writeLoc(ctx, dst, width, r);
 }
 
-/// div and idiv with a 32-bit source: edx:eax divided by the source, the quotient to eax and the
-/// remainder to edx. The 8- and 16-bit forms are refused by name (plan 04-06: deferred).
+/// div and idiv: ax, dx:ax or edx:eax divided by the source. The quotient goes to al, ax or eax and the
+/// remainder to ah, dx or edx.
 fn lowerDiv(ctx: *Ctx, signed: bool) Error!void {
     const src_op = try ctx.operand(0);
-    if ((try widthOf(ctx, src_op)) != 32) return ctx.refuse("8- and 16-bit divide (Phase 4 deferred)");
-    const d = try readLoc(ctx, try resolve(ctx, src_op), 32);
-    const eax = try readReg(ctx.w, .{ .gpr = 0, .width = 32 });
-    const edx = try readReg(ctx.w, .{ .gpr = 2, .width = 32 });
-    const qr = try muldiv.divide32(ctx.w, signed, edx, eax, d);
-    try writeReg(ctx.w, .{ .gpr = 0, .width = 32 }, qr.q);
-    try writeReg(ctx.w, .{ .gpr = 2, .width = 32 }, qr.r);
+    const width = try widthOf(ctx, src_op);
+    const d = try readLoc(ctx, try resolve(ctx, src_op), width);
+    const lo: RegRef = .{ .gpr = 0, .width = width };
+    const hi: RegRef = if (width == 8) .{ .gpr = 0, .width = 8, .high = true } else .{ .gpr = 2, .width = width };
+    const a = try readReg(ctx.w, lo);
+    const b = try readReg(ctx.w, hi);
+    const qr = try muldiv.divide(ctx.w, signed, width, b, a, d);
+    try writeReg(ctx.w, lo, qr.q);
+    try writeReg(ctx.w, hi, qr.r);
 }
 
 /// cwd (dx = sign of ax), cdq (edx = sign of eax), cwde (eax = sign-extended ax) and cbw (ax =
@@ -847,24 +822,32 @@ fn lowerSignExt(ctx: *Ctx, mnem: []const u8) Error!void {
     }
 }
 
-/// A 32-bit push: esp moves down 4, then the value is stored at the new esp (as `lowerPush` does).
-fn pushValue(ctx: *Ctx, v: Val) Error!void {
+/// A push of `width` bits: esp moves down, then the value is stored at the new esp.
+fn pushWidth(ctx: *Ctx, width: u8, v: Val) Error!void {
     const old = try loadGpr(ctx.w, esp_index);
-    const new = try alu.binop(ctx.w, "sub", 32, old, .{ .konst = 4 });
+    const new = try alu.binop(ctx.w, "sub", 32, old, .{ .konst = width / 8 });
     const slot = try guestPtr(ctx.w, new);
-    try ctx.w.line("  store i32 {f}, ptr %t{d}, align 1", .{ v, slot });
+    try ctx.w.line("  store {s} {f}, ptr %t{d}, align 1", .{ alu.intTy(width), v, slot });
     try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
 }
 
-/// A 32-bit pop: the value is read at the old esp, then esp moves up 4. Returns the value.
-fn popValue(ctx: *Ctx) Error!Val {
+fn pushValue(ctx: *Ctx, v: Val) Error!void {
+    return pushWidth(ctx, 32, v);
+}
+
+/// A pop of `width` bits: the value is read at the old esp, then esp moves up. Returns the value.
+fn popWidth(ctx: *Ctx, width: u8) Error!Val {
     const old = try loadGpr(ctx.w, esp_index);
     const from = try guestPtr(ctx.w, old);
     const t = ctx.w.tmp();
-    try ctx.w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, from });
-    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = 4 });
+    try ctx.w.line("  %t{d} = load {s}, ptr %t{d}, align 1", .{ t, alu.intTy(width), from });
+    const new = try alu.binop(ctx.w, "add", 32, old, .{ .konst = width / 8 });
     try ctx.w.line("  store i32 {f}, ptr %r_esp, align 4", .{new});
     return .{ .tmp = t };
+}
+
+fn popValue(ctx: *Ctx) Error!Val {
+    return popWidth(ctx, 32);
 }
 
 /// pushfd: the packed flags with DF at bit 10 and the fixed bits, pushed as one dword.
@@ -1018,21 +1001,6 @@ fn lowerAlu(ctx: *Ctx, op: alu.Op) Error!void {
     }
     const r = try alu.lower(ctx.w, op, width, a, b);
     if (alu.writesDest(op)) try writeLoc(ctx, dst, width, r);
-}
-
-test "x86: 8-bit divide is refused by name (Phase 4 deferred)" {
-    var w = ir.Writer.init(testing.allocator);
-    defer w.deinit();
-    var err_buf = std.Io.Writer.Allocating.init(testing.allocator);
-    defer err_buf.deinit();
-    const bytes = [_]u8{ 0xF6, 0xF1 }; // div cl
-    const d = decode.decodeOne(&bytes, 0x00401000);
-    try testing.expect(d.ok);
-    var diag: refuse.Diag = .{};
-    try testing.expectError(error.Refused, lowerInsn(&w, 0x00401000, 0x00401000, &bytes, &d.insn, &err_buf.writer, &diag));
-    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "8- and 16-bit divide (Phase 4 deferred)") != null);
-    try testing.expectEqual(@as(u32, 0x00401000), diag.va);
-    try testing.expectEqualStrings("8- and 16-bit divide (Phase 4 deferred)", diag.reason);
 }
 
 test "x86: a store of fs or gs writes the fixed selector" {
