@@ -8,6 +8,7 @@ const shifts = @import("shift.zig");
 const muldiv = @import("muldiv.zig");
 const strings = @import("strings.zig");
 const refuse = @import("refuse.zig");
+const x87 = @import("x87.zig");
 /// The refusal record type, named here because `Ctx` has a method called `refuse`.
 const Diag = refuse.Diag;
 const not_in_set = refuse.not_in_set;
@@ -171,6 +172,17 @@ pub fn lowerInsn(
     const note = std.fmt.bufPrint(&note_buf, "0x{X:0>8} {s}", .{ va, mnem }) catch "";
     try w.comment(note);
 
+    if (x87.formOf(bytes)) |d| {
+        var ptr: ?u32 = null;
+        var i: usize = 0;
+        while (decode.operand(insn, i)) |op| : (i += 1) {
+            if (op.type != decode.operand_memory) continue;
+            ptr = try guestPtr(w, try effectiveAddress(&ctx, op));
+            break;
+        }
+        try x87.lower(w, d, ptr);
+        return .next;
+    }
     if (strings.formOf(mnem)) |form| {
         if (strings.hasIntegerIsa(insn)) {
             try strings.lower(w, va, form, insn);

@@ -10,6 +10,7 @@ const ir = @import("lift/ir.zig");
 const manifest = @import("lift/manifest.zig");
 const profile = @import("lift/profile_recomp32.zig");
 const alu = @import("lift/alu.zig");
+const x87 = @import("lift/x87.zig");
 const shifts = @import("lift/shift.zig");
 const cfg_graph = @import("lift/cfg.zig");
 const emit = @import("lift/emit.zig");
@@ -659,6 +660,7 @@ fn emitModuleBody(
         if (std.mem.indexOfScalar(u32, vas, t) != null) continue;
         try profile.emitDeclare(w, t);
     }
+    try x87.emitSupport(w);
 }
 
 /// Build and emit one function. In function mode the first refusal (from the CFG or the lowering) is
@@ -1121,7 +1123,7 @@ test "lift refuses each form in the refusal list by name with its reason, exits 
         .{ .bytes = &.{ 0xCF }, .line = "lift: 0x00401005: unsupported iretd: far control transfer\n" },
         .{ .bytes = &.{ 0x0F, 0xA2 }, .line = "lift: 0x00401005: unsupported cpuid: CPU identification or timing\n" },
         .{ .bytes = &.{ 0xC8, 0x10, 0x00, 0x01 }, .line = "lift: 0x00401005: unsupported enter: enter with nesting level above 0 (not lifted)\n" },
-        .{ .bytes = &.{ 0xD9, 0xC0 }, .line = "lift: 0x00401005: unsupported fld: x87 (Phase 5)\n" },
+        .{ .bytes = &.{ 0xD9, 0xFA }, .line = "lift: 0x00401005: unsupported fsqrt: x87 (Phase 5)\n" },
         .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .line = "lift: 0x00401005: unsupported addps: SSE or MMX (later phase)\n" },
         .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .line = "lift: 0x00401005: unsupported add: lock prefix\n" },
         .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .line = "lift: 0x00401005: unsupported mov: 16-bit address size\n" },

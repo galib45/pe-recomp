@@ -33,6 +33,11 @@ uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi;
 ptrdiff_t g_mem_base;
 uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
 uint32_t g_cur_func;
+/* The x87 state (recomp_types.h). g_st_i64 is weak there; this host defines it. */
+double g_st[8];
+int g_fp_top;
+uint16_t g_fpu_cw;
+int64_t g_st_i64[8];
 
 typedef void (*recomp_func_t)(void);
 struct dispatch_entry {
@@ -215,9 +220,18 @@ int main(int argc, char **argv) {
         g_flag_b = 0;
         g_flag_cf = ef & 1u;
         g_cur_func = va;
+        /* An empty x87 stack and precision control 53 bits, as oracle32.c loads natively. */
+        memset(g_st, 0, sizeof g_st);
+        memset(g_st_i64, 0, sizeof g_st_i64);
+        g_fp_top = 0;
+        g_fpu_cw = 0x027F;
 
         fn();
 
+        if (g_fp_top != 0) {
+            fprintf(stderr, "harness: 0x%08x left g_fp_top = %d\n", va, g_fp_top);
+            return 1;
+        }
         printf("%u %u %u %u %u %u %u %d %u\n", g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp,
                (int32_t)(g_esp - STACK_TOP), g_flag_a & mask);
         /* g_cur_func after the vector: the entry function's own VA, restored after every call. */

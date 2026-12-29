@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const decode = @import("../x86/decode.zig");
 const strings = @import("strings.zig");
+const x87 = @import("x87.zig");
 
 /// One refused class of mnemonics: the exact Zydis spellings and the ISA-set prefixes it covers, and
 /// the fixed reason printed after `unsupported <mnemonic>: `. A class names the phase that owns the
@@ -102,7 +103,10 @@ pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
         if (level != 0) return reason_enter_nesting;
     }
     const isa = decode.isaName(insn);
+    // The x87 forms that x87.zig lowers pass the class table by encoding; the rest of X87 stays refused.
+    const lowered_x87 = x87.formOf(bytes) != null;
     for (classes) |cls| {
+        if (lowered_x87) break;
         for (cls.mnemonics) |m| {
             if (std.mem.eql(u8, m, mnem)) return cls.reason;
         }
@@ -179,8 +183,11 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{ 0x0F, 0xA2 }, .reason = "CPU identification or timing" }, // cpuid
         .{ .bytes = &.{ 0x0F, 0x31 }, .reason = "CPU identification or timing" }, // rdtsc
         .{ .bytes = &.{ 0xC8, 0x10, 0x00, 0x01 }, .reason = reason_enter_nesting }, // enter 0x10, 1
-        .{ .bytes = &.{ 0xD9, 0xC0 }, .reason = "x87 (Phase 5)" }, // fld st0
-        .{ .bytes = &.{0x9B}, .reason = "x87 (Phase 5)" }, // fwait
+        .{ .bytes = &.{ 0xD9, 0xFA }, .reason = "x87 (Phase 5)" }, // fsqrt
+        .{ .bytes = &.{ 0xDF, 0xE0 }, .reason = "x87 (Phase 5)" }, // fnstsw ax
+        .{ .bytes = &.{ 0xD8, 0xD1 }, .reason = "x87 (Phase 5)" }, // fcom st1
+        .{ .bytes = &.{ 0xDE, 0xD9 }, .reason = "x87 (Phase 5)" }, // fcompp
+        .{ .bytes = &.{ 0xD9, 0x30 }, .reason = "x87 (Phase 5)" }, // fnstenv [eax]
         .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .reason = "SSE or MMX (later phase)" }, // addps xmm0, xmm1
         .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .reason = "lock prefix" }, // lock add [eax], ecx
         .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .reason = "16-bit address size" }, // mov eax, [bx+si]

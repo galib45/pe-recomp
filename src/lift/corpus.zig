@@ -2026,7 +2026,7 @@ test "whole: dispatch sorted, unique, equal to the declared set" {
 
 /// A PE32 image whose `.text` holds `code` at RVA 0x1000 (VA 0x00401000), with the entry at its start.
 /// The whole-program trap tests use it (plan 06-03). The caller frees the result.
-fn buildTextImage(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
+pub fn buildTextImage(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
     const n: u32 = @intCast(code.len);
     const bytes = try pe32.build(gpa, .{
         .sections = &.{.{
@@ -2109,8 +2109,8 @@ test "whole: each refusal row makes its function a fallback whose reason is the 
         .{ .bytes = &.{0x0F, 0xA2}, .reason = "CPU identification or timing" },
         .{ .bytes = &.{0x0F, 0x31}, .reason = "CPU identification or timing" },
         .{ .bytes = &.{0xC8, 0x10, 0x00, 0x01}, .reason = "enter with nesting level above 0 (not lifted)" },
-        .{ .bytes = &.{0xD9, 0xC0}, .reason = "x87 (Phase 5)" },
-        .{ .bytes = &.{0x9B}, .reason = "x87 (Phase 5)" },
+        .{ .bytes = &.{ 0xD9, 0xFA }, .reason = "x87 (Phase 5)" },
+        .{ .bytes = &.{ 0xDF, 0xE0 }, .reason = "x87 (Phase 5)" },
         .{ .bytes = &.{0x0F, 0x58, 0xC1}, .reason = "SSE or MMX (later phase)" },
         .{ .bytes = &.{0xF0, 0x01, 0x08}, .reason = "lock prefix" },
         .{ .bytes = &.{0x67, 0x8B, 0x00}, .reason = "16-bit address size" },
@@ -2213,9 +2213,9 @@ test "lift: ss: memory operand still refuses with reason_ss" {
 test "whole: an x87 instruction makes its function a fallback with the x87 reason" {
     const gpa = testing.allocator;
     const io = testing.io;
-    // B8 00 00 00 00 = mov eax, 0 at 0x00401000; D9 C0 = fld st0 at 0x00401005 (x87, refused); C3 = ret.
+    // B8 00 00 00 00 = mov eax, 0 at 0x00401000; D9 FA = fsqrt at 0x00401005 (x87, refused); C3 = ret.
     // The function has a trap, so it is not lifted (plan 06-08b, D-18): the unit has only the declare.
-    const image = try buildTextImage(gpa, &.{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xD9, 0xC0, 0xC3 });
+    const image = try buildTextImage(gpa, &.{ 0xB8, 0x00, 0x00, 0x00, 0x00, 0xD9, 0xFA, 0xC3 });
     defer gpa.free(image);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2224,7 +2224,7 @@ test "whole: an x87 instruction makes its function a fallback with the x87 reaso
     defer gpa.free(unit);
     try testing.expect(std.mem.indexOf(u8, unit, "  ; 0x00401000 mov\n") == null);
     try testing.expect(std.mem.indexOf(u8, unit, "declare void @sub_00401000()\n") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "0x00401005 fld") == null);
+    try testing.expect(std.mem.indexOf(u8, unit, "0x00401005 fsqrt") == null);
     const fallback = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
     defer gpa.free(fallback);
     try testing.expectEqualStrings("0x00401000 x87 (Phase 5)\n", fallback);
@@ -2313,7 +2313,7 @@ fn defineBlock(unit: []const u8, header: []const u8) ?[]const u8 {
 test "whole: a fallback beside a clean function leaves the clean define byte-identical; the fallback is in the dispatch and fallback.txt (plan 06-08b)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    // Run A: the entry calls 0x00401010 (add eax, 17; ret). Run B adds 0x00401020 (fld st0; ret, x87) to the
+    // Run A: the entry calls 0x00401010 (add eax, 17; ret). Run B adds 0x00401020 (fsqrt; ret, x87) to the
     // entry's calls. The entry is not compared: only the clean function's define block is.
     var code_a: [0x20]u8 = @splat(0xCC);
     code_a[0..6].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3 };
@@ -2321,7 +2321,7 @@ test "whole: a fallback beside a clean function leaves the clean define byte-ide
     var code_b: [0x30]u8 = @splat(0xCC);
     code_b[0..11].* = .{ 0xE8, 0x0B, 0x00, 0x00, 0x00, 0xE8, 0x16, 0x00, 0x00, 0x00, 0xC3 };
     code_b[0x10..0x14].* = .{ 0x83, 0xC0, 0x11, 0xC3 };
-    code_b[0x20..0x23].* = .{ 0xD9, 0xC0, 0xC3 };
+    code_b[0x20..0x23].* = .{ 0xD9, 0xFA, 0xC3 };
     const image_a = try buildTextImage(gpa, &code_a);
     defer gpa.free(image_a);
     const image_b = try buildTextImage(gpa, &code_b);

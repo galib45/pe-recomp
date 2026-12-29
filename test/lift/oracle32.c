@@ -253,7 +253,17 @@ int main(int argc, char **argv) {
         guest_in[6] = v->ebp;
         guest_in[7] = v->ef;
         guest_target = v->va;
+        /* x87 at 53-bit precision with an empty stack (05-PRECISION-POLICY.md, oracle rule i). */
+        const uint16_t cw53 = 0x027F;
+        uint16_t env[14];
+        __asm__ volatile("fninit; fldcw %0" : : "m"(cw53));
         guest_run();
+        __asm__ volatile("fnstenv %0; fninit" : "=m"(env));
+        if (env[4] != 0xFFFF) { /* a fixture must leave every tag empty */
+            static const char msg[] = "oracle32: the x87 stack is not empty after a vector\n";
+            syscall(SYS_write, 2, msg, sizeof msg - 1);
+            syscall(SYS_exit, 1);
+        }
         int32_t esp_delta = (int32_t)(guest_esp_after - guest_esp_before);
         int n = snprintf(outbuf + out_len, out_cap - out_len, "%u %u %u %u %u %u %u %d %u\n", guest_out[0],
                          guest_out[1], guest_out[2], guest_out[3], guest_out[4], guest_out[5], guest_out[6],
