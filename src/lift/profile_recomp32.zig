@@ -68,6 +68,20 @@ pub fn emitPrelude(w: *ir.Writer) !void {
     try w.line("", .{});
 }
 
+/// Read the host's fs base (recomp_types.h FS_BASE: `extern RECOMP_HOSTDATA uint32_t g_fs_base;`), a
+/// guest address. The host may move it, so each access reads it again.
+pub fn emitFsBase(w: *ir.Writer) !ir.Val {
+    const t = w.tmp();
+    try w.line("  %t{d} = load i32, ptr @g_fs_base, align 4", .{t});
+    return .{ .tmp = t };
+}
+
+/// Declare `@g_fs_base` at the end of a module that reads it; a module that does not is unchanged.
+pub fn emitFsBaseDeclare(w: *ir.Writer) !void {
+    if (std.mem.indexOf(u8, w.text(), "ptr @g_fs_base,") == null) return;
+    try w.line("@g_fs_base = external global i32", .{});
+}
+
 /// `define void @sub_<VA8>() {`, the function symbol recomp32 expects.
 pub fn emitFunctionHeader(w: *ir.Writer, va: u32) !void {
     var buf: [8]u8 = undefined;

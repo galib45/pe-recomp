@@ -24,7 +24,7 @@ pub const classes = [_]Class{
     .{ .mnemonics = &.{ "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd" }, .reason = "port I/O" },
     .{ .mnemonics = &.{ "cli", "sti" }, .reason = "interrupt flag" },
     .{ .mnemonics = &.{ "aaa", "aas", "daa", "das", "aam", "aad" }, .reason = "BCD (not in Phase 4 set)" },
-    .{ .mnemonics = &.{ "bound", "arpl", "verr", "verw", "sldt", "lldt", "les", "lds" }, .reason = "system or segment instruction" },
+    .{ .mnemonics = &.{ "bound", "arpl", "verr", "verw", "sldt", "lldt", "lss", "lfs", "lgs" }, .reason = "system or segment instruction" },
     .{ .mnemonics = &.{ "retf", "iretd" }, .reason = "far control transfer" },
     .{ .mnemonics = &.{ "cpuid", "rdtsc" }, .reason = "CPU identification or timing" },
 };
@@ -47,7 +47,8 @@ pub const reason_int = "software interrupt";
 /// Reasons for the prefix and operand classes that the table above does not name.
 pub const reason_lock = "lock prefix";
 pub const reason_addr16 = "16-bit address size";
-pub const reason_fs_gs = "fs or gs segment (Phase 9 TEB)";
+pub const reason_gs = "gs segment is not supported yet";
+pub const reason_fs_string = "fs segment on a string instruction";
 pub const reason_ss = "segment override ss is not supported yet";
 pub const reason_rep_non_string = "rep prefix on a non-string instruction";
 pub const reason_rep_both = "rep and repne prefixes together";
@@ -93,16 +94,16 @@ fn scanPrefixes(bytes: []const u8) Scan {
 /// The reason a decoded instruction is refused, or null when lowering may handle it. `bytes` are the
 /// instruction's own bytes. Segment, lock and address-size prefixes come from the decoder attributes;
 /// the rep prefixes and the far return opcodes come from the bytes. es and cs are not refused: they
-/// are flat memory: es and ds always hold the flat selector (`flatSelector`), and the
+/// are flat memory: es and ds always hold the flat selector (`selectorOf`), and the
 /// Linux host defines no CS base (plan 06-07 Task 1). ss stays refused: no check was run for it.
 pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
     if (decode.hasAttr(insn, decode.attr_has_lock)) return reason_lock;
     if (insn.address_width == 16) return reason_addr16;
-    if (decode.hasAttr(insn, decode.attr_has_segment_fs) or decode.hasAttr(insn, decode.attr_has_segment_gs)) return reason_fs_gs;
+    if (decode.hasAttr(insn, decode.attr_has_segment_gs)) return reason_gs;
     if (decode.hasAttr(insn, decode.attr_has_segment_ss)) return reason_ss;
 
     // The class table comes before the prefix and operand checks, so a mandatory SSE prefix (F3 0F 10)
-    // gives the SSE reason, and les and lds (which name ES or DS as an operand) give the class reason.
+    // gives the SSE reason, and lss, lfs and lgs (which name a segment operand) give the class reason.
     const mnem = decode.mnemonic(insn);
     // enter is lifted only for nesting level 0 (D-19). A missing level fails closed.
     if (std.mem.eql(u8, mnem, "enter")) {
@@ -122,6 +123,9 @@ pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
         }
     }
 
+    // The string lowering computes its own addresses, with no segment base.
+    if (decode.hasAttr(insn, decode.attr_has_segment_fs) and strings.formOf(mnem) != null) return reason_fs_string;
+
     const scan = scanPrefixes(bytes);
     const has_rep_attr = decode.hasAttr(insn, decode.attr_has_rep) or decode.hasAttr(insn, decode.attr_has_repe) or
         decode.hasAttr(insn, decode.attr_has_repne);
@@ -135,28 +139,33 @@ pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The constant selector of a flat segment, or null for fs and gs. The values are the ones a 32-bit
-/// process sees on a 64-bit Windows or Linux host.
-pub fn flatSelector(reg: u32) ?u16 {
+/// The fixed selector of a segment register, or null for any other register. The values are the ones a
+/// 32-bit process sees on 64-bit Windows; the flat ones are the same on 64-bit Linux.
+pub fn selectorOf(reg: u32) ?u16 {
     return switch (reg) {
         decode.register_es, decode.register_es + 2, decode.register_es + 3 => 0x2B, // es, ss, ds
         decode.register_es + 1 => 0x23, // cs
-        else => null, // fs, gs
+        decode.register_fs => 0x53,
+        decode.register_fs + 1 => 0x2B, // gs
+        else => null,
     };
 }
 
-/// True when a segment register operand has no lowering. mov and push read es, cs, ss and ds; mov and
-/// pop write es and ds only.
+/// True when a segment register operand has no lowering. mov and push read all six. mov, les and lds
+/// write es and ds. pop also writes fs and gs, because it ends a push/pop save and the value is dropped;
+/// a mov to fs or gs may set another base, so it stays refused.
 fn refusedSegmentOperand(insn: *const decode.Insn, mnem: []const u8) bool {
     var i: usize = 0;
     while (decode.operand(insn, i)) |op| : (i += 1) {
         if (op.type != decode.operand_register or !decode.isSegmentRegister(op.reg)) continue;
-        if (flatSelector(op.reg) == null) return true;
         if (std.mem.eql(u8, mnem, "push")) continue;
         const is_mov = std.mem.eql(u8, mnem, "mov");
         if (is_mov and i == 1) continue;
-        if (!is_mov and !std.mem.eql(u8, mnem, "pop")) return true;
-        if (op.reg != decode.register_es and op.reg != decode.register_es + 3) return true;
+        const is_pop = std.mem.eql(u8, mnem, "pop");
+        const is_far = std.mem.eql(u8, mnem, "les") or std.mem.eql(u8, mnem, "lds");
+        if (!is_mov and !is_pop and !is_far) return true;
+        if (op.reg == decode.register_es or op.reg == decode.register_es + 3) continue;
+        if (!is_pop or op.reg < decode.register_fs) return true;
     }
     return false;
 }
@@ -197,11 +206,12 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{ 0x63, 0xC8 }, .reason = "system or segment instruction" }, // arpl ax, cx
         .{ .bytes = &.{ 0x0F, 0x00, 0x20 }, .reason = "system or segment instruction" }, // verr [eax]
         .{ .bytes = &.{ 0x0F, 0x00, 0x00 }, .reason = "system or segment instruction" }, // sldt [eax]
-        .{ .bytes = &.{ 0xC4, 0x00 }, .reason = "system or segment instruction" }, // les eax, [eax]
+        .{ .bytes = &.{ 0x0F, 0xB2, 0x00 }, .reason = "system or segment instruction" }, // lss eax, [eax]
+        .{ .bytes = &.{ 0x0F, 0xB4, 0x00 }, .reason = "system or segment instruction" }, // lfs eax, [eax]
         .{ .bytes = &.{ 0x8E, 0xE0 }, .reason = "segment register move" }, // mov fs, eax
         .{ .bytes = &.{ 0x8E, 0xD0 }, .reason = "segment register move" }, // mov ss, eax
-        .{ .bytes = &.{ 0x0F, 0xA0 }, .reason = "segment register move" }, // push fs
-        .{ .bytes = &.{ 0x8C, 0xE8 }, .reason = "segment register move" }, // mov eax, gs
+        .{ .bytes = &.{ 0x8E, 0xE8 }, .reason = "segment register move" }, // mov gs, eax
+        .{ .bytes = &.{0x17}, .reason = "segment register move" }, // pop ss
         .{ .bytes = &.{ 0x9A, 0, 0, 0, 0, 0, 0 }, .reason = "far control transfer" }, // call far
         .{ .bytes = &.{ 0xEA, 0, 0, 0, 0, 0, 0 }, .reason = "far control transfer" }, // jmp far
         .{ .bytes = &.{0xCB}, .reason = "far control transfer" }, // retf
@@ -217,8 +227,8 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .reason = "SSE or MMX (later phase)" }, // addps xmm0, xmm1
         .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .reason = "lock prefix" }, // lock add [eax], ecx
         .{ .bytes = &.{ 0x67, 0x8B, 0x00 }, .reason = "16-bit address size" }, // mov eax, [bx+si]
-        .{ .bytes = &.{ 0x64, 0xA1, 0, 0, 0, 0 }, .reason = "fs or gs segment (Phase 9 TEB)" }, // mov eax, fs:[0]
-        .{ .bytes = &.{ 0x65, 0xA1, 0, 0, 0, 0 }, .reason = "fs or gs segment (Phase 9 TEB)" }, // mov eax, gs:[0]
+        .{ .bytes = &.{ 0x64, 0xA4 }, .reason = reason_fs_string }, // movsb es:[edi], fs:[esi]
+        .{ .bytes = &.{ 0x65, 0xA1, 0, 0, 0, 0 }, .reason = reason_gs }, // mov eax, gs:[0]
         .{ .bytes = &.{ 0x36, 0x8B, 0x00 }, .reason = "segment override ss is not supported yet" }, // mov eax, ss:[eax]
         .{ .bytes = &.{ 0xF3, 0xC3 }, .reason = "rep prefix on a non-string instruction" }, // rep ret
         .{ .bytes = &.{ 0xF3, 0xF2, 0xA4 }, .reason = "rep and repne prefixes together" }, // rep and repne movsb
@@ -244,6 +254,7 @@ test "refuse: the forms the lift covers are not refused" {
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x3E, 0x8B, 0x00 })); // mov eax, ds:[eax]
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x2E, 0x8B, 0x00 })); // mov eax, cs:[eax]
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x2E, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00 })); // mov eax, cs:[0x00402010]
+    try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0x64, 0xA1, 0, 0, 0, 0 })); // mov eax, fs:[0]
     // ss stays refused: no check was run for it (plan 06-07, decision D-08).
     try testing.expectEqualStrings("segment override ss is not supported yet", reason_ss);
     try testing.expectEqual(@as(?[]const u8, null), reasonOf(&.{ 0xC8, 0x38, 0x00, 0x00 })); // enter 0x38, 0 (D-19)

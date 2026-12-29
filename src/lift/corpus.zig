@@ -297,6 +297,20 @@ const segment_cases = [_]Case{
     // push es; pop es; mov eax, ds; mov es, ax; mov ecx, es; push ds; pop edx; movzx edx, dx; ret.
     // The upper half of a pushed selector slot differs between CPUs, so the movzx leaves it out.
     .{ .name = "segment_round_trip", .bytes = &.{ 0x06, 0x07, 0x8C, 0xD8, 0x8E, 0xC0, 0x8C, 0xC1, 0x1E, 0x5A, 0x0F, 0xB7, 0xD2, 0xC3 }, .flag_mask = mask_arith },
+    // mov [0x00402150], ds; movzx eax, word [0x00402150]; ret.
+    .{ .name = "store_ds_word", .bytes = &.{ 0x8C, 0x1D, 0x50, 0x21, 0x40, 0x00, 0x0F, 0xB7, 0x05, 0x50, 0x21, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "push_pop_fs_gs", .bytes = &.{ 0x0F, 0xA0, 0x0F, 0xA1, 0x0F, 0xA8, 0x0F, 0xA9, 0xC3 }, .flag_mask = mask_arith },
+    // push ds; push ecx; les edx, [esp]; pop ecx; pop eax; movzx eax, ax; ret. The same with lds.
+    .{ .name = "les_push_pop", .bytes = &.{ 0x1E, 0x51, 0xC4, 0x14, 0x24, 0x59, 0x58, 0x0F, 0xB7, 0xC0, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "lds_push_pop", .bytes = &.{ 0x1E, 0x51, 0xC5, 0x14, 0x24, 0x59, 0x58, 0x0F, 0xB7, 0xC0, 0xC3 }, .flag_mask = mask_arith },
+    // Both hosts put the fs base at `.data` (0x00402000).
+    .{ .name = "fs_load_abs", .bytes = &.{ 0x64, 0xA1, 0x10, 0x00, 0x00, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "fs_load_reg", .bytes = &.{ 0x31, 0xC0, 0x64, 0x8B, 0x00, 0xC3 }, .flag_mask = mask_logic },
+    // mov fs:[0x140], ecx; mov edx, [0x00402140]; ret: the store is visible at the linear address.
+    .{ .name = "fs_store", .bytes = &.{ 0x64, 0x89, 0x0D, 0x40, 0x01, 0x00, 0x00, 0x8B, 0x15, 0x40, 0x21, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    .{ .name = "fs_push_pop_mem", .bytes = &.{ 0x64, 0xFF, 0x35, 0x20, 0x00, 0x00, 0x00, 0x59, 0xC3 }, .flag_mask = mask_arith },
+    // lea eax, fs:[ecx+8]: no segment base.
+    .{ .name = "fs_lea", .bytes = &.{ 0x64, 0x8D, 0x41, 0x08, 0xC3 }, .flag_mask = mask_arith },
 };
 
 /// `enter` at nesting level 0 (plan 06-08b, D-19). Each case ends in `leave; ret`: the harness calls
@@ -320,7 +334,7 @@ const loop_index: usize = 77;
 /// the switch table (four dwords of arm VAs, each with a HIGHLOW relocation). The fault cases
 /// follow them (`fault_slot0`). The constant leaves room for every case added by plans 04-06 and
 /// 04-07 (128 cases in all).
-const extra_slot0: usize = 144;
+const extra_slot0: usize = 176;
 comptime {
     std.debug.assert(cases.len <= extra_slot0);
 }
@@ -2122,9 +2136,9 @@ test "whole: each refusal row makes its function a fallback whose reason is the 
         .{ .bytes = &.{0x63, 0xC8}, .reason = "system or segment instruction" },
         .{ .bytes = &.{0x0F, 0x00, 0x20}, .reason = "system or segment instruction" },
         .{ .bytes = &.{0x0F, 0x00, 0x00}, .reason = "system or segment instruction" },
-        .{ .bytes = &.{0xC4, 0x00}, .reason = "system or segment instruction" },
+        .{ .bytes = &.{0x0F, 0xB2, 0x00}, .reason = "system or segment instruction" },
         .{ .bytes = &.{0x8E, 0xE0}, .reason = "segment register move" },
-        .{ .bytes = &.{0x8C, 0xE0}, .reason = "segment register move" },
+        .{ .bytes = &.{0x8E, 0xE8}, .reason = "segment register move" },
         .{ .bytes = &.{0x9A, 0, 0, 0, 0, 0, 0}, .reason = "far control transfer" },
         .{ .bytes = &.{0xEA, 0, 0, 0, 0, 0, 0}, .reason = "far control transfer" },
         .{ .bytes = &.{0xCB}, .reason = "far control transfer" },
@@ -2137,8 +2151,8 @@ test "whole: each refusal row makes its function a fallback whose reason is the 
         .{ .bytes = &.{0x0F, 0x58, 0xC1}, .reason = "SSE or MMX (later phase)" },
         .{ .bytes = &.{0xF0, 0x01, 0x08}, .reason = "lock prefix" },
         .{ .bytes = &.{0x67, 0x8B, 0x00}, .reason = "16-bit address size" },
-        .{ .bytes = &.{0x64, 0xA1, 0x00, 0x00, 0x00, 0x00}, .reason = "fs or gs segment (Phase 9 TEB)" },
-        .{ .bytes = &.{0x65, 0xA1, 0x00, 0x00, 0x00, 0x00}, .reason = "fs or gs segment (Phase 9 TEB)" },
+        .{ .bytes = &.{0x64, 0xA4}, .reason = "fs segment on a string instruction" },
+        .{ .bytes = &.{0x65, 0xA1, 0x00, 0x00, 0x00, 0x00}, .reason = "gs segment is not supported yet" },
         .{ .bytes = &.{0x36, 0x8B, 0x00}, .reason = "segment override ss is not supported yet" },
         .{ .bytes = &.{0xF3, 0xC3}, .reason = "rep prefix on a non-string instruction" },
         .{ .bytes = &.{0xF3, 0xF2, 0xA4}, .reason = "rep and repne prefixes together" },

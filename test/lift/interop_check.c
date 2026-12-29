@@ -14,6 +14,7 @@ _Static_assert(sizeof(g_mem_base) == sizeof(ptrdiff_t), "g_mem_base must be ptrd
 /* The guest registers and g_cur_func are 32-bit: i32 in the lifted IR. */
 _Static_assert(sizeof(g_eax) == 4, "guest registers are 32-bit");
 _Static_assert(sizeof(g_cur_func) == 4, "g_cur_func is 32-bit");
+_Static_assert(sizeof(g_fs_base) == 4, "g_fs_base is a 32-bit guest address");
 /* A recompiled function is a void(void) pointer: the lifted functions are void() and musttail-able. */
 _Static_assert(__builtin_types_compatible_p(recomp_func_t, void (*)(void)),
                "recomp_func_t must be void (*)(void)");

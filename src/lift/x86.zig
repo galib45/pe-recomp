@@ -178,7 +178,7 @@ pub fn lowerInsn(
         var i: usize = 0;
         while (decode.operand(insn, i)) |op| : (i += 1) {
             if (op.type != decode.operand_memory) continue;
-            ptr = try guestPtr(w, try effectiveAddress(&ctx, op));
+            ptr = try guestPtr(w, try memAddress(&ctx, op));
             break;
         }
         try x87.lower(w, d, ptr);
@@ -207,6 +207,10 @@ pub fn lowerInsn(
     }
     if (std.mem.eql(u8, mnem, "lea")) {
         try lowerLea(&ctx);
+        return .next;
+    }
+    if (std.mem.eql(u8, mnem, "les") or std.mem.eql(u8, mnem, "lds")) {
+        try lowerLoadFar(&ctx);
         return .next;
     }
     if (std.mem.eql(u8, mnem, "xchg")) {
@@ -391,7 +395,7 @@ fn addrReg(ctx: *Ctx, zreg: u32) Error!Val {
 /// The 32-bit effective address base + index*scale + disp, computed with wrapping add and mul
 /// and no flags. Always returns a temporary or a constant of i32. A ds:, es: or cs: prefix changes
 /// nothing here: every memory operand is flat guest memory, and the Linux host's CS base is 0
-/// (plan 06-07). The prefix is not read, so no segment base is referenced.
+/// (plan 06-07). The fs base is not part of it (`memAddress` adds it), so lea uses this directly.
 fn effectiveAddress(ctx: *Ctx, op: decode.PeOperand) Error!Val {
     var acc: ?Val = null;
     if (op.mem_base != decode.register_none) acc = try addrReg(ctx, op.mem_base);
@@ -412,6 +416,14 @@ fn effectiveAddress(ctx: *Ctx, op: decode.PeOperand) Error!Val {
     return acc.?;
 }
 
+/// The 32-bit guest address a memory operand reads or writes: the effective address, plus the host's
+/// `g_fs_base` for an fs: operand. gs: operands are refused by `refuse.check`.
+fn memAddress(ctx: *Ctx, op: decode.PeOperand) Error!Val {
+    const ea = try effectiveAddress(ctx, op);
+    if (op.mem_segment != decode.register_fs) return ea;
+    return alu.binop(ctx.w, "add", 32, try profile.emitFsBase(ctx.w), ea);
+}
+
 /// A pointer into guest memory at the 32-bit address `ea`: the address is zero-extended to
 /// i64 and offset from the once-per-function `%mem` (research Pattern 2). The GEP has no
 /// bounds attribute, and the access is align 1.
@@ -429,7 +441,7 @@ fn resolve(ctx: *Ctx, op: decode.PeOperand) Error!Loc {
         return .{ .reg = r };
     }
     if (op.type == decode.operand_memory) {
-        const ea = try effectiveAddress(ctx, op);
+        const ea = try memAddress(ctx, op);
         return .{ .ptr = try guestPtr(ctx.w, ea) };
     }
     if (op.type == decode.operand_immediate) return .{ .imm = op };
@@ -512,7 +524,7 @@ pub fn lowerSwitch(w: *ir.Writer, va: u32, insn: *const decode.Insn, targets: []
     var ctx: Ctx = .{ .w = w, .va = va, .insn = insn, .err = err, .opsize16 = false, .diag = diag };
     const op = try ctx.operand(0);
     if (op.type != decode.operand_memory) return ctx.refuse("table switch needs a memory operand");
-    const ea = try effectiveAddress(&ctx, op);
+    const ea = try memAddress(&ctx, op);
     const p = try guestPtr(w, ea);
     const t = w.tmp();
     try w.line("  %t{d} = load i32, ptr %t{d}, align 1", .{ t, p });
@@ -590,10 +602,10 @@ pub fn noteInsn(w: *ir.Writer, va: u32, insn: *const decode.Insn) !void {
     try w.comment(note);
 }
 
-/// The flat selector of a segment register operand, or null when `op` is not one.
+/// The fixed selector of a segment register operand, or null when `op` is not one.
 fn segmentOf(op: decode.PeOperand) ?u16 {
     if (op.type != decode.operand_register) return null;
-    return refuse.flatSelector(op.reg);
+    return refuse.selectorOf(op.reg);
 }
 
 fn lowerMov(ctx: *Ctx) Error!void {
@@ -614,6 +626,15 @@ fn lowerMov(ctx: *Ctx) Error!void {
     const src = try resolve(ctx, src_op);
     const v = try readLoc(ctx, src, width);
     try writeLoc(ctx, dst, width, v);
+}
+
+/// les and lds: the offset goes into the register. The segments are flat, so the selector after it is
+/// dropped, as `mov es, m16` drops it.
+fn lowerLoadFar(ctx: *Ctx) Error!void {
+    const dst_op = try ctx.operand(0);
+    const width = try widthOf(ctx, dst_op);
+    const v = try readLoc(ctx, try resolve(ctx, try ctx.operand(1)), width);
+    try writeLoc(ctx, try resolve(ctx, dst_op), width, v);
 }
 
 /// movzx and movsx: widen an 8- or 16-bit source into the destination width.
@@ -1012,6 +1033,25 @@ test "x86: 8-bit divide is refused by name (Phase 4 deferred)" {
     try testing.expect(std.mem.indexOf(u8, err_buf.written(), "8- and 16-bit divide (Phase 4 deferred)") != null);
     try testing.expectEqual(@as(u32, 0x00401000), diag.va);
     try testing.expectEqualStrings("8- and 16-bit divide (Phase 4 deferred)", diag.reason);
+}
+
+test "x86: a store of fs or gs writes the fixed selector" {
+    const rows = [_]struct { bytes: []const u8, store: []const u8 }{
+        .{ .bytes = &.{ 0x8C, 0x60, 0x26 }, .store = "store i16 83, ptr" }, // mov [eax+0x26], fs
+        .{ .bytes = &.{ 0x66, 0x8C, 0x68, 0x28 }, .store = "store i16 43, ptr" }, // mov [eax+0x28], gs
+        .{ .bytes = &.{ 0x0F, 0xA0 }, .store = "store i32 83, ptr" }, // push fs
+    };
+    for (rows) |row| {
+        var w = ir.Writer.init(testing.allocator);
+        defer w.deinit();
+        var err_buf = std.Io.Writer.Allocating.init(testing.allocator);
+        defer err_buf.deinit();
+        const d = decode.decodeOne(row.bytes, 0x00401000);
+        try testing.expect(d.ok);
+        var diag: refuse.Diag = .{};
+        _ = try lowerInsn(&w, 0x00401000, 0x00401000, row.bytes, &d.insn, &err_buf.writer, &diag);
+        try testing.expect(std.mem.indexOf(u8, w.text(), row.store) != null);
+    }
 }
 
 test "x86: enter with a nonzero nesting level is refused by name (D-19)" {

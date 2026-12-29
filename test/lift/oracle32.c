@@ -150,6 +150,15 @@ static void map_image(const unsigned char *img, size_t n) {
     }
 }
 
+/* Point fs at the fixture's .data section, with a 4 GiB limit. musl's own thread area is in gs. */
+static void set_fs(uint32_t base) {
+    struct {
+        uint32_t entry, base, limit, flags;
+    } desc = {(uint32_t)-1, base, 0xFFFFF, 0x51}; /* 32-bit, limit in pages, usable */
+    if (syscall(SYS_set_thread_area, &desc) != 0) fail("cannot set the fs base");
+    __asm__ volatile("movw %w0, %%fs" : : "r"(desc.entry * 8 + 3));
+}
+
 /* Run one code page through the trampoline with the given flags in. Returns CF after return. */
 static int flag_probe(const unsigned char *code, size_t len, uint32_t ef_in, uint32_t mask) {
     unsigned char *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -228,6 +237,7 @@ int main(int argc, char **argv) {
 
     /* 2. Map the image at its linked VAs. */
     map_image(img, img_n);
+    set_fs(0x00402000u);
 
     /* 3. The flag selftest runs before strict mode, because it maps an executable page. */
     if (selftest() != 0) fail("selftest failed: EFLAGS capture is wrong");

@@ -33,6 +33,8 @@ uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi;
 ptrdiff_t g_mem_base;
 uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
 uint32_t g_cur_func;
+/* The fs base: the fixture's .data section, as oracle32.c sets it natively. */
+uint32_t g_fs_base = 0x00402000u;
 /* The x87 state (recomp_types.h). g_st_i64 is weak there; this host defines it. */
 double g_st[8];
 int g_fp_top;
