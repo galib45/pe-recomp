@@ -20,6 +20,14 @@ scripts/pe_recomp_run.sh --test 240   # lift, build, run 240 s without a screen,
 
 On this machine, `~/.cache/pe-recomp-p11/repro.sh` sets the paths, builds pe-recomp, and takes the same arguments.
 
+## Logging old-C calls
+
+`THOTD_LOG_OLDC=1 scripts/pe_recomp_run.sh --build`, then run `zig-out/thotd_recomp game/thotd.exe 2> oldc.log`. Each old-C body writes `[oldc] <VA>` the first time it runs.
+
+At pe-recomp `f8dc45d`, an 80 s headless run (menus and attract mode only) called 16 of the 44 old bodies: 0057BC33 0059368D 005936C6 0058781F 00593666 0058E221 00563440 005796F4 0058D054 00411940 0041196C 00411A60 00587F8A 0058E914 0043E304 004776C8. No trap stub was hit. The counts elsewhere in this log are from the earlier `bedf30c` run.
+
+The patch also corrects seed 0x0044B070 to 0x0044B071.
+
 ## The crash
 
 SIGSEGV in `sub_004C15B4`, called from `sub_004C0DB0`, from `sub_0043E304`. It came 84 to 91 s into the attract mode.

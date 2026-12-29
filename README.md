@@ -150,6 +150,20 @@ Generated output is not committed to this repository. Projects that consume it s
 
 The first whole-game build is thotd-recomp on Linux. The change to that project, the commands and the known gaps are in `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/` (`06-09-thotd.patch`, `06-09-RUN-LOG.md`, `06-DIFFERENCES.md`).
 
+### Logging which old-lifter functions still run
+
+The game build still copies some function bodies from the old lifter. To see which of them a playthrough actually calls, build with `THOTD_LOG_OLDC=1`. Run these in a thotd-recomp checkout with the patch applied:
+
+```sh
+export PE_RECOMP=<pe-recomp>/zig-out/bin/pe-recomp
+export THOTD_OLD_GEN=<folder with the old lifter's recomp_NNNN.c>   # default: src/recomp/gen
+THOTD_LOG_OLDC=1 scripts/pe_recomp_run.sh --build
+./zig-out/thotd_recomp "$PWD/game/thotd.exe" 2> oldc.log
+grep '^\[oldc\]' oldc.log    # one line per old body, the first time it runs
+```
+
+Traps are written to the same log. A function missing from it has only not run yet, so play as much of the game as you can. Build again without the variable to turn the logging off.
+
 ## Licence
 
 No licence has been chosen yet. Third-party code under `third_party/` keeps its own licence (Zydis, Zycore and Capstone); see the `LICENSE` files there.
