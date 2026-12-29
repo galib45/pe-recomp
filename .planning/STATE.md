@@ -4,7 +4,7 @@ current_phase: 6
 current_phase_name: Whole-program lift into a pcrecomp-style host
 current_plan: 9
 status: in_progress
-stopped_at: Completed 06-10 and 06-09; 06-11 open
+stopped_at: 06-11 ledger written; Phase 6 criteria 1 and 2 open
 last_updated: "2026-12-17T15:30:00.000Z"
 last_activity: 2026-12-17
 last_activity_desc: Completed 04-09 (phase close-out) — recomp32 extern set and header compile check against thotd recomp_types.h; flag cost measured on two thotd loops (no loop flag work; eager flags stay); full suite green with and without the game file (gated 366/367, ungated 356/367, env-gated skips named)
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 
 ## Current Position
 
-Phase: 6 (whole-program lift into thotd-recomp) - 06-01 to 06-10 done, 06-11 (difference ledger, close-out) open
+Phase: 6 (whole-program lift into thotd-recomp) - 06-01 to 06-10 done, 06-11 ledger written; phase not passed (criteria 1 and 2 open, INT-01 Pending)
 Status: MVP reached 2026-12-30: thotd builds, reaches the title screen and plays on Linux (06-09-RUN-LOG.md)
 Gaps: 1711 of 4366 functions are not lifted (old-C bodies or 278 trap stubs; 1331 are x87); the game change is a patch (06-09-thotd.patch) not yet applied to thotd-recomp
 Next: apply the patch, then Phase 5 (x87) to drop the dependence on the old lifter
@@ -129,6 +129,9 @@ Next: apply the patch, then Phase 5 (x87) to drop the dependence on the old lift
 - [Phase 4 P09]: DF is assumed clear across guest calls (function-local alloca, cleared at entry, not published through FK_EFLAGS); Phase 6 decides whether DF crosses the host boundary
 - [Phase 4 P09]: The only name the phase added beyond recomp_types.h is `pe_recomp_unresolved(uint32_t)`; Phase 6 confirms it or picks the host's name
 
+- Phase 6: decisions D-01 to D-20 are in phases/06-*/06-PLANNING-DECISIONS.md; differences and proof table in 06-DIFFERENCES.md
+- Phase 6: recorded suite at 5a9714a is gated 441 passed, 1 skipped; ungated not recorded
+
 ### Pending Todos
 
 None yet.
@@ -147,6 +150,11 @@ None yet.
 | `pe_recomp_unresolved` name | Phase 6 | Confirm or pick the host's name | 2026-12-17 | Milestone 1 |
 | DF across the host boundary; import thunk bridging | Phase 6 | Undecided | 2026-12-17 | Milestone 1 |
 | Data-dependent exit flags cost | Phase 6 (if the exit stores matter) | Not measured; the Phase 4 loops have constant exit flags | 2026-12-17 | Milestone 1 |
+| Criterion 1: functions with unknown instructions are fallbacks, not logged traps (D-18) | Phase 6 | Open: reword or lift more | 2026-12-30 | Milestone 1 |
+| Criterion 2: old-C bodies, trap stubs, host edits, unapplied patch | Phase 6 / 5 | Open | 2026-12-30 | Milestone 1 |
+| x87 lifting | Phase 5 | Open | 2026-12-30 | Milestone 1 |
+| setjmp/longjmp generic mechanism | Phase 9 | Open; old C used | 2026-12-30 | Milestone 1 |
+| analyze cross-check of runtime misses; DF across calls | Phase 6 | Not done / undecided | 2026-12-30 | Milestone 1 |
 
 ## Session Continuity
 
