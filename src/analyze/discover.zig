@@ -390,9 +390,12 @@ const Walker = struct {
     excluded: []const bool,
     /// Every address reached by a decoded instruction, in any pass. Owned by `discover`.
     code_refs: *CodeRefs,
-    /// One flag per code byte: set once a decoded instruction covers it. Bounds the
-    /// walk to one decode per byte (T-03-02).
+    /// One flag per code byte: set once a decoded instruction covers it.
     covered: []bool,
+    /// One flag per code byte: set once an instruction was decoded at that byte. Bounds the walk to
+    /// one decode per byte (T-03-02). It is not `covered`: data taken as code can decode over the
+    /// first bytes of a real function, whose own walk must still run from its own first byte.
+    heads: []bool,
     /// Function starts keyed by VA.
     records: std.AutoHashMap(u32, Record),
     /// Starts not yet walked. The lowest VA is taken first.
@@ -436,7 +439,10 @@ const Walker = struct {
         iat_va_end: u32,
     ) !Walker {
         const covered = try gpa.alloc(bool, code.len);
+        errdefer gpa.free(covered);
         @memset(covered, false);
+        const heads = try gpa.alloc(bool, code.len);
+        @memset(heads, false);
         return .{
             .gpa = gpa,
             .code = code,
@@ -444,6 +450,7 @@ const Walker = struct {
             .excluded = excluded,
             .code_refs = code_refs,
             .covered = covered,
+            .heads = heads,
             .records = std.AutoHashMap(u32, Record).init(gpa),
             .pending = Pending.initContext({}),
             .rejections = .empty,
@@ -464,6 +471,7 @@ const Walker = struct {
     /// by then, so nothing is freed twice.
     fn deinit(self: *Walker) void {
         self.gpa.free(self.covered);
+        self.gpa.free(self.heads);
         self.records.deinit();
         self.pending.deinit(self.gpa);
         self.rejections.deinit(self.gpa);
@@ -540,7 +548,7 @@ const Walker = struct {
     }
 
     /// Decode one straight-line block from `block_off`, stopping at a return, ud2,
-    /// an unconditional branch, an uncovered byte run end, an undecodable byte, or an
+    /// an unconditional branch, an instruction already decoded, an undecodable byte, or an
     /// excluded byte (D-07). `owner` is the function VA that owns this block (0 for queued blocks).
     /// Block ownership: the first function to decode a block owns it. Starts are processed in
     /// ascending VA order, and the covered map makes the first decode final.
@@ -558,7 +566,7 @@ const Walker = struct {
         }
         // Reset register write set at block start
         self.current_block_writes = 0;
-        while (off < self.code.len and !self.covered[off]) {
+        while (off < self.code.len and !self.heads[off]) {
             const va: u32 = self.code_va +% @as(u32, @truncate(off));
             // A block may not start on an excluded byte.
             if (self.excluded[off]) return self.markAmbiguous(va);
@@ -602,6 +610,7 @@ const Walker = struct {
                 return self.markAmbiguous(va);
             }
             @memset(self.covered[off .. off + len], true);
+            self.heads[off] = true;
             self.decoded += 1;
             try self.code_refs.put(va, {});
 
@@ -1829,6 +1838,29 @@ test "discover (C5b): a cs: jump-table base and a memory-operand target are not 
     try testing.expectEqual(@as(usize, 2), a.functions.len);
     try testing.expectEqual(base + 0x1040, a.functions[1].va);
     try testing.expectEqual(@as(usize, 2), a.rejections.len);
+}
+
+test "discover (C5c): data decoded as code over the first bytes of a function does not hide its calls" {
+    const gpa = testing.allocator;
+    // 0: push 0x401010; call 0x401011; ret. 0x10: a data byte, B8, which decodes as a 5-byte mov over
+    // 0x11..0x14. The function at 0x11: push edx; call 0x401020; ret. 0x20: ret.
+    var code: [0x30]u8 = undefined;
+    @memset(&code, 0xc3);
+    @memcpy(code[0..5], &[_]u8{ 0x68, 0x10, 0x10, 0x40, 0x00 });
+    @memcpy(code[5..10], &[_]u8{ 0xe8, 0x07, 0x00, 0x00, 0x00 });
+    code[0x10] = 0xb8;
+    code[0x11] = 0x52;
+    @memcpy(code[0x12..0x17], &[_]u8{ 0xe8, 0x09, 0x00, 0x00, 0x00 });
+    const bytes = try codeImage(gpa, &code, &.{0x01});
+    defer gpa.free(bytes);
+    var a = try runCodeImage(gpa, bytes, code.len, base + 0x1000);
+    defer a.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 4), a.functions.len);
+    try testing.expectEqual(base + 0x1010, a.functions[1].va);
+    try testing.expectEqual(base + 0x1011, a.functions[2].va);
+    try testing.expectEqual(base + 0x1020, a.functions[3].va);
+    try testing.expectEqual(Clue.call, a.functions[3].clue);
 }
 
 test "discover (C6): a block that starts on an excluded byte is ambiguous and not decoded" {

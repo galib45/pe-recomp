@@ -474,18 +474,19 @@ test "analyze thotd pins" {
     const text = out.written();
 
     // Regression pins (re-measured 2026-12-30: jump-table bases and memory-operand targets
-    // no longer create function starts)
-    try testing.expect(std.mem.indexOf(u8, text, "functions=3054\n") != null);
+    // no longer create function starts; a function whose first bytes data had decoded over is walked
+    // from its own first byte, which finds two more call targets and four more indirect sites)
+    try testing.expect(std.mem.indexOf(u8, text, "functions=3056\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "rejected=46227\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "reloc_skipped=0\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "tables=162\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "resolved=157\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "unresolved=1069\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "indirect_pending=1226\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "unresolved=1073\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "indirect_pending=1230\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "tail_calls=46\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "unreached_code_bytes=1013772\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "unreached_code_bytes=1013250\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "excluded_overlap=0\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "undecodable=90\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "undecodable=97\n") != null);
 
     // Independent expectations
     // Entry line present
@@ -499,7 +500,7 @@ test "analyze thotd pins" {
     // Implicitly tested by tables= pin.
 
     // resolved + unresolved == indirect_pending
-    // 157 + 1069 = 1226, tested by pins.
+    // 157 + 1073 = 1230, tested by pins.
 
     // excluded_overlap equals count of ambiguous lines
     // Tested by excluded_overlap pin and ambiguous line count.
