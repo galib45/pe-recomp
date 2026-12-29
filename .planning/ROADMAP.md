@@ -231,7 +231,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 |-------|----------------|--------|-----------|
 | 1. Toolkit skeleton and game input | 4/4 | Complete | 2026-12-15 |
 | 2. PE parsing and instruction decoding | 6/6 | Complete | 2026-12-16 |
-| 3. Function discovery and indirect sites | 6/6 | Complete | 2026-12-16 |
+| 3. Function discovery and indirect sites | 7/7 | Complete | 2026-12-16 |
 | 4. Integer, flag and control-flow lifting | 9/9 | Complete | 2026-12-17 |
 | 5. x87 floating-point lifting | 0/TBD | Not started | - |
 | 6. Whole-program lift into a pcrecomp-style host (thotd-recomp integration) | 11/12 plans run (06-09 has a run log, no SUMMARY) | In progress: criteria 1, 2 open | - |

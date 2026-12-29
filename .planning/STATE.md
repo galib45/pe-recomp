@@ -5,9 +5,9 @@ current_phase_name: Whole-program lift into a pcrecomp-style host
 current_plan: 9
 status: in_progress
 stopped_at: 06-11 ledger written; Phase 6 criteria 1 and 2 open
-last_updated: "2026-12-17T15:30:00.000Z"
-last_activity: 2026-12-17
-last_activity_desc: Completed 04-09 (phase close-out) — recomp32 extern set and header compile check against thotd recomp_types.h; flag cost measured on two thotd loops (no loop flag work; eager flags stay); full suite green with and without the game file (gated 366/367, ungated 356/367, env-gated skips named)
+last_updated: "2026-12-30T01:55:00.000Z"
+last_activity: 2026-12-30
+last_activity_desc: Linux MVP build of thotd (06-09), RT-01 probe (06-10), 06-11 ledger, x87 lifting started (05-01, 05-02)
 state_head: 95dcf74
 progress:
   total_phases: 11
@@ -24,7 +24,7 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working native Linux binary, with the lifter proven correct per function and each build's gaps reported.
-**Current focus:** Phase 5 - x87 floating-point lifting (Phase 4 complete)
+**Current focus:** Phase 5 - x87 floating-point lifting (Phase 6 open on criteria 1 and 2)
 
 ## Current Position
 

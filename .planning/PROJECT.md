@@ -41,6 +41,7 @@ Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working na
 ## Context
 
 - **Existing work:** `/home/galib/recomp-builds/thotd-recomp` is a working static recompilation of The House of the Dead. It uses a Python lifter that writes C, plus a C host runtime (SDL2 on Linux and Android, the Windows API on Windows), built with zig. It is in early alpha. Its README and `AGENTS.md` describe the current pipeline. It is the comparison baseline and the first game project to consume this toolkit.
+- **Current state (2026-12-30):** thotd-recomp builds, reaches its title screen and plays on Linux using pe-recomp's lift for 2655 of 4366 functions; the rest use the old lifter's C or trap stubs. x87 lifting (Phase 5) has started.
 - **References:** pcrecomp (sp00nznet), the recomp-kit fork, xboxrecomp, n64recomp and rexglue. All are for studying design only.
 - **Distribution formats differ per title:** The House of the Dead ships as a `.cue`/`.bin` disc image; others may ship as ISO, zip or an extracted folder. Each game project handles its own format.
 - **Known gap:** the existing thotd-recomp has not yet been played start to finish. Its Windows, Android and some host features are only partly verified.
@@ -60,6 +61,7 @@ Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working na
 | Output via textual LLVM IR, compiled with `zig cc` | Lets one lifted program target Linux, Windows and Android through LLVM backends; no LLVM C API link | — Pending |
 | Zig for the tool, C for runtimes | Chosen by the user; C runtimes match the reference projects | — Pending |
 | Guest image rebased at build time from the `.reloc` table; fixed 0x00400000 mapping is opt-in | Correctness then depends only on the relocation table, not on decoding each operand; avoids runtime delta (`GVA`) at every address use; verified by a shifted-base test (2026-12-15 experiment on thotd: 50,632 of 50,632 fixups consistent). Default image base 0x10000000: free on this Linux host for a 16 MB span at every candidate tested, clear of the Wine range 0x00332000–0x00430000, and below the 0x70000000 region used by Android's ART boot image. Windows and Android still need a reservation check | — Pending |
+| x87 lifted as 64-bit doubles with documented drift (2026-12-18) | Shares one stack with the host header and the fallback C; faster route than 80-bit | — Pending |
 | Toolkit, not a single game | Game projects (such as thotd-recomp) own distribution formats, patches and playthrough verification | — Pending |
 | Milestone 1 verified by per-function oracle and coverage report | Verifies the lifter directly, without needing a full game run | — Pending |
 | Reference projects for learning only, no code copied | Keeps the project's own design and licensing clean | — Pending |
@@ -83,4 +85,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-15 after requirements scoping*
+*Last updated: 2026-12-30 after the first whole-game build*

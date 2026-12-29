@@ -4,7 +4,7 @@ A static-recompilation toolkit. It lifts 32-bit x86 Windows (PE) programs to LLV
 
 pe-recomp is a toolkit, not a finished game port. A game project uses it as a library-like tool and supplies its own distribution handling, patches and verification. The first such project is `thotd-recomp`, a recompilation of *The House of the Dead*, which is used as the comparison baseline.
 
-**Status:** early and experimental. The integer lifter is checked against the native CPU. x87 floating-point, Win32 shims and SEH/setjmp support are not finished. The current integration runs with a hybrid build, where functions that cannot yet be lifted fall back to C code from the game project.
+**Status:** early and experimental. The integer lifter is checked against the native CPU. x87 floating-point lifting is partly done; Win32 shims and SEH/setjmp support are not started. The current integration runs with a hybrid build, where functions that cannot yet be lifted fall back to C code from the game project.
 
 ## What works today
 
@@ -14,7 +14,9 @@ pe-recomp is a toolkit, not a finished game port. A game project uses it as a li
 - **Lift** functions to textual LLVM IR (`.ll`):
   - one function (`--function`), checked against the native CPU on test vectors;
   - a whole program (`--all`), split into units, with unsupported instructions turned into logged traps or fallback declarations.
-- Integer, flag and control-flow instructions are lifted. Instructions not yet supported are refused by name, or trapped at run time with a logged reason.
+- Integer, flag and control-flow instructions are lifted.
+- x87 loads, stores, conversions, constants and arithmetic are being added, each form checked against the native CPU; compares are not lifted yet. The lifted code uses 64-bit doubles, so results can differ from real 80-bit x87 (see `.planning/phases/05-x87-floating-point-lifting/05-PRECISION-POLICY.md`).
+- Instructions not yet supported are refused by name, or trapped at run time with a logged reason.
 - **First whole game:** thotd-recomp builds and runs on Linux with 2655 of 4366 functions from this lift. The rest (mostly x87) still need the old lifter's C output, or are stubs that stop the game if reached. See `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/06-09-RUN-LOG.md`.
 
 ## Requirements
@@ -40,6 +42,9 @@ Some tests need a game file or a game's header and are skipped unless you provid
 ```sh
 # game-gated tests (read the executable)
 zig build test -Dgame=<path-to-game.exe>
+
+# tests that compile against pcrecomp's recomp32 headers
+PE_RECOMP_RECOMP32_DIR=<pcrecomp>/runtime/recomp32 zig build test
 ```
 
 Pass the game path with `-Dgame`, not only through an exported `PE_RECOMP_GAME`. Test steps are cached, so an exported variable alone can leave the gated tests reported as cached and never run. `-Dgame` makes the file an input, so the tests rerun when it changes.
@@ -54,7 +59,7 @@ pe-recomp lift <exe> --function <hexVA> [--base <hexVA>] [--config <file>] [--ou
 pe-recomp lift <exe> --all [--base <hexVA>] [--config <file>] [--out <dir>] [--trace-enter]
 ```
 
-- `--base` sets the address the image is rebased to. The default is `0x10000000`. The lifter checks the whole image range can be reserved on the build machine and names the range if it can't.
+- `--base` sets the address the image is rebased to (or `[image] base` in the config). The default is `0x10000000`. The lifter checks the whole image range can be reserved on the build machine and names the range if it can't.
 - `--trace-enter` adds an entry log to each lifted function. It is off by default.
 
 ### Inspect
@@ -65,7 +70,7 @@ pe-recomp lift <exe> --all [--base <hexVA>] [--config <file>] [--out <dir>] [--t
 
 ## Config
 
-Each game project supplies a per-game config in TOML. It is read as data only; nothing in it is executed. Lists of addresses (entry points, extra function seeds, skip ranges, fallback functions, wrapped functions, extern symbols) live here.
+Each game project supplies a per-game config in TOML. It is read as data only; nothing in it is executed. Lists of addresses and names live here.
 
 ```toml
 [entry]
@@ -82,6 +87,18 @@ names = ["ExitProcess"]
 
 [code]
 allow_writable_executable = ["BEGTEXT"]
+
+[image]
+base = 0x00400000
+
+[wrap]
+functions = [0x00402000]
+
+[fallback]
+functions = [0x00403000]
+
+[output]
+extern_dispatch = [0x00401005]
 ```
 
 - `[entry] points`: entry-point addresses.
@@ -89,6 +106,11 @@ allow_writable_executable = ["BEGTEXT"]
 - `[skip] ranges`: byte ranges that are data inside code. `end` is exclusive and must be greater than `start`.
 - `[stubs] names`: imports to stub by name. Names use only letters, digits and underscore.
 - `[code] allow_writable_executable`: section names allowed to be lifted despite being both writable and executable. Without this, lifting such a section is refused.
+- `[image] base`: the build base; `--base` does the same on the command line.
+- `[wrap] functions`: calls to these go to `__wrap_sub_<VA>`, which the host defines.
+- `[fallback] functions`: functions not to lift; the host supplies them.
+- `[output] extern_functions`: names of host functions to declare in `recomp_funcs.h`.
+- `[output] extern_dispatch`: mid-function addresses that other code enters; `lift --all` adds them to the dispatch table and the host supplies them.
 
 The config holds no byte patches. Game projects own those.
 
@@ -117,11 +139,16 @@ Constructs outside this subset are rejected by name, with the file and line, for
 
 - `units/unit_NNNN.ll`: the lifted functions, 400 per unit;
 - `recomp_dispatch.c` and `recomp_funcs.h`: the dispatch table and declarations for a host;
-- `refusals.txt`: every instruction that became a trap, with its reason;
-- `fallback.txt`: functions the game must supply itself;
+- `pe_recomp_rt.c`: the small runtime the lifted code calls;
+- `fallback.txt`: functions that were not lifted (any refused instruction), with the reason; the game must supply them;
+- `refusals.txt`: instructions that became run-time traps in lifted functions;
 - `manifest.txt`: counts and settings.
 
 Generated output is not committed to this repository. Projects that consume it should write it to their own build directories.
+
+## Using it in a game project
+
+The first whole-game build is thotd-recomp on Linux. The change to that project, the commands and the known gaps are in `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/` (`06-09-thotd.patch`, `06-09-RUN-LOG.md`, `06-DIFFERENCES.md`).
 
 ## Licence
 
