@@ -41,7 +41,7 @@ Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working na
 ## Context
 
 - **Existing work:** `/home/galib/recomp-builds/thotd-recomp` is a working static recompilation of The House of the Dead. It uses a Python lifter that writes C, plus a C host runtime (SDL2 on Linux and Android, the Windows API on Windows), built with zig. It is in early alpha. Its README and `AGENTS.md` describe the current pipeline. It is the comparison baseline and the first game project to consume this toolkit.
-- **Current state (2026-12-30):** thotd-recomp builds, reaches its title screen and plays on Linux using pe-recomp's lift for 4010 of 4171 functions; the rest use the old lifter's C or trap stubs. Most x87 forms lift (Phase 5, close-out open).
+- **Current state (2026-12-30):** thotd-recomp builds on Linux using pe-recomp's lift for 4010 of 4171 functions and reaches its title screen; 22 bodies still come from the old lifter and there are 146 trap stubs. Its Win32 host is still pcrecomp's. Gameplay with the current build is unverified.
 - **References:** pcrecomp (sp00nznet), the recomp-kit fork, xboxrecomp, n64recomp and rexglue. All are for studying design only.
 - **Distribution formats differ per title:** The House of the Dead ships as a `.cue`/`.bin` disc image; others may ship as ISO, zip or an extracted folder. Each game project handles its own format.
 - **Known gap:** the existing thotd-recomp has not yet been played start to finish. Its Windows, Android and some host features are only partly verified.

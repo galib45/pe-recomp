@@ -29,6 +29,19 @@
 | N5 | The tool is built PIE so its own image does not occupy 0x00400000 | generic | e7eba91 (after the 06-10 SUMMARY) | 10 | no dedicated test; the 0x00400000 lift tests exercise the probe |
 | N6 | Stray read at 0x004C1681: host maps 64 KB at 0x00100000 (old build crashes too) | game | thotd patch: src/linux/main.c | 09 | none: 900 s attract run (06-09-RUN-LOG) |
 
+## Later changes (2026-12-30, after this ledger)
+
+The rows above describe the build at 5a9714a. Since then:
+
+| id | change | class |
+|---|---|---|
+| D1 | Most x87 forms lift | generic |
+| D7, D8 | setjmp/longjmp is now generic (`[setjmp]` config, 5d7e2ab); the game gives the two addresses and `[fallback] functions` is empty | generic mechanism, game addresses |
+| N2, N3 | pe-recomp lifts mid-function entry bodies; the game script keeps alias-thunk hosts on old C (without this the game hung on a black screen) | generic / game |
+| D13 | fs:, segment moves, les/lds, 16-bit push/pop, 8/16-bit divide, fprem and `int` traps added | generic |
+
+Current counts: 4010 of 4171 functions from pe-recomp, 22 old-C bodies, 146 trap stubs. Criteria 1 and 2 remain open for the same reasons. Criterion 2 also needs `pe_recomp_setjmp.c` added to the game build.
+
 ## Suite record
 
 At 5a9714a, gated (with the game): 441 passed, 1 skipped (recorded result, not rerun for this plan). No ungated count was recorded at that commit, so plan 06-11's both-suites truth is not met.

@@ -122,10 +122,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | VER-02 | Phase 10 | Pending |
 
 **Coverage:**
-- v1 requirements: 22 total
-- Mapped to phases: 22
+- v1 requirements: 23 total
+- Mapped to phases: 23
 - Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-12-15*
-*Last updated: 2026-12-15 after initialization*
+*Last updated: 2026-12-30 (requirement count corrected; checkboxes change only on phase verification)*

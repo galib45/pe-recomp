@@ -4,17 +4,17 @@ current_phase: 6
 current_phase_name: Whole-program lift into a pcrecomp-style host
 current_plan: 9
 status: in_progress
-stopped_at: 06-11 ledger written; Phase 6 criteria 1 and 2 open
+stopped_at: black screen fixed; waiting on a playthrough
 last_updated: "2026-12-30T01:55:00.000Z"
 last_activity: 2026-12-30
-last_activity_desc: Linux MVP build of thotd (06-09), RT-01 probe (06-10), 06-11 ledger, x87 lifting started (05-01, 05-02)
+last_activity_desc: x87, setjmp, fs, mid-function entries landed; thotd title screen verified
 state_head: 95dcf74
 progress:
   total_phases: 11
   completed_phases: 4
-  total_plans: 26
-  completed_plans: 24
-  percent: 92
+  total_plans: 45
+  completed_plans: 37
+  percent: 82
 ---
 
 # Project State
@@ -24,16 +24,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-15)
 
 **Core value:** Lift a user-supplied 32-bit Windows executable to LLVM IR and build a working native Linux binary, with the lifter proven correct per function and each build's gaps reported.
-**Current focus:** Phase 5 - x87 floating-point lifting (Phase 6 open on criteria 1 and 2)
+**Current focus:** Phase 6 close-out: playthrough of the thotd build; Phase 5 verification
 
 ## Current Position
 
-Phase: 6 (whole-program lift into thotd-recomp) - 06-01 to 06-10 done, 06-11 ledger written; phase not passed (criteria 1 and 2 open, INT-01 Pending)
-Status: MVP reached 2026-12-30: thotd builds, reaches the title screen and plays on Linux (06-09-RUN-LOG.md)
-Gaps (2026-12-30, at 41a062a): 161 of 4171 functions fall back; the game build copies 20 old-C bodies and has 146 trap stubs. A run that reported one old-body call was hung on a black screen (alias thunk into a lifted mid-function entry); fixed in the patch. The title screen now renders like the old build; 30 s calls 00587F8A (x87 fyl2x) and 0058E914. Always check frames, not just that the process is alive. Gameplay not covered. The game change is a patch (06-09-thotd.patch) not yet applied to thotd-recomp. Log old-C calls with THOTD_LOG_OLDC=1 (see README)
-Landed without GSD plans or summaries: fs: and segment forms, 16-bit push/pop, 8/16-bit divide, fprem, lifted mid-function entries, guest setjmp/longjmp ([setjmp] config). Roadmap still places SEH and calling conventions in Phase 9
-Phase 5: 05-01, 05-02 and most of 05-03 to 05-06 landed without per-plan summaries; 05-07 and verification open. x87 drift not measured; rendering not compared with the old build
-Next: compare frames of the x87 build with the old build, then close Phase 5
+Phase: 6 (whole-program lift into thotd-recomp) - 06-01 to 06-11 run; not passed (criteria 1 and 2 open, INT-01 Pending)
+Status: thotd builds on Linux and its title screen renders like the old build (2026-12-30, patch at 69e3b55). Gameplay with this version unverified
+Counts: 4010 of 4171 functions from pe-recomp; 22 old-C bodies; 146 trap stubs. Calls seen in a 30 s run: 00587F8A (x87 fyl2x), 0058E914 (kept old C because an alias thunk enters it)
+Suite: 452 passed, 1 skipped (gated, at the setjmp merge; no pe-recomp source change since)
+Landed without GSD plans or summaries: most of Phase 5 (05-03 to 05-06), fs: and segment forms, 16-bit push/pop, 8/16-bit divide, fprem, lifted mid-function entries, setjmp/longjmp
+Not measured: x87 precision drift. Not applied: 06-09-thotd.patch to thotd-recomp
+Next: a logged playthrough (THOTD_LOG_OLDC=1, see README); then criterion 1 wording, Phase 5 close-out
 
 ## Performance Metrics
 

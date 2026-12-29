@@ -4,7 +4,7 @@ A static-recompilation toolkit. It lifts 32-bit x86 Windows (PE) programs to LLV
 
 pe-recomp is a toolkit, not a finished game port. A game project uses it as a library-like tool and supplies its own distribution handling, patches and verification. The first such project is `thotd-recomp`, a recompilation of *The House of the Dead*, which is used as the comparison baseline.
 
-**Status:** early and experimental. The integer lifter is checked against the native CPU. most x87 floating-point instructions now lift, with accuracy not yet checked in the game; Win32 shims and SEH/setjmp support are not started. The current integration runs with a hybrid build, where functions that cannot yet be lifted fall back to C code from the game project.
+**Status:** early and experimental. The integer and x87 lifting is checked instruction by instruction against the native CPU. `setjmp`/`longjmp` and `fs:` access are supported. Calling conventions, SEH exception handling, Win32 shims and the runtime library are not started. The one whole-game build still depends on its game project's host code and, for a few functions, on C from that project's previous lifter.
 
 ## What works today
 
@@ -14,10 +14,10 @@ pe-recomp is a toolkit, not a finished game port. A game project uses it as a li
 - **Lift** functions to textual LLVM IR (`.ll`):
   - one function (`--function`), checked against the native CPU on test vectors;
   - a whole program (`--all`), split into units, with unsupported instructions turned into logged traps or fallback declarations.
-- Integer, flag and control-flow instructions are lifted.
-- x87 loads, stores, conversions, constants and arithmetic and compares are lifted, each form checked against the native CPU at 53-bit precision; some rarer forms (`fsqrt`, `fprem`, `fcomi` and others) are still refused. The lifted code uses 64-bit doubles, so results can differ from real 80-bit x87 (see `.planning/phases/05-x87-floating-point-lifting/05-PRECISION-POLICY.md`).
+- Integer, flag and control-flow instructions are lifted, including `fs:` access, flat segment-register moves, mid-function entry points and `setjmp`/`longjmp`.
+- x87 loads, stores, conversions, constants and arithmetic and compares are lifted, each form checked against the native CPU at 53-bit precision; some rarer forms (`fsqrt`, `fyl2x`, `fcomi` and others) are still refused. The lifted code uses 64-bit doubles, so results can differ from real 80-bit x87 (see `.planning/phases/05-x87-floating-point-lifting/05-PRECISION-POLICY.md`).
 - Instructions not yet supported are refused by name, or trapped at run time with a logged reason.
-- **First whole game:** thotd-recomp builds and runs on Linux using this lift, with 4010 of 4171 functions from pe-recomp. The build still copies 20 function bodies from the old lifter and has 146 trap stubs; a 100 s headless run (menus and attract mode) called one old body. See `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/06-09-RUN-LOG.md`.
+- **First whole game:** thotd-recomp builds on Linux using this lift, with 4010 of 4171 functions from pe-recomp. It reaches the title screen, which looks the same as the old build's. The build still copies 22 function bodies from the old lifter and has 146 trap stubs. Gameplay with this version has not been verified. See `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/06-09-RUN-LOG.md`.
 
 ## Requirements
 

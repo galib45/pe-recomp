@@ -234,7 +234,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | 3. Function discovery and indirect sites | 7/7 | Complete | 2026-12-16 |
 | 4. Integer, flag and control-flow lifting | 9/9 | Complete | 2026-12-17 |
 | 5. x87 floating-point lifting | 05-01 to 05-06 code landed, 05-07 and verification open | In progress | - |
-| 6. Whole-program lift into a pcrecomp-style host (thotd-recomp integration) | 11/12 plans run (06-09 has a run log, no SUMMARY) | In progress: criteria 1, 2 open | - |
+| 6. Whole-program lift into a pcrecomp-style host (thotd-recomp integration) | 11 of 12 summarized (06-09 has a run log, no SUMMARY) | In progress: criteria 1, 2 open | - |
 | 7. Per-function oracle | 0/TBD | Not started | - |
 | 8. Win32 import shims and logging stubs | 0/TBD | Not started | - |
 | 9. Calling conventions and SEH frames | 0/TBD | Not started | - |
