@@ -111,7 +111,7 @@ pub fn rebaseOpts(
 }
 
 /// SizeOfImage as the loader computes it: the largest section end, rounded up to a page.
-fn sizeOfImage(layout: pe32.Layout) u64 {
+pub fn sizeOfImage(layout: pe32.Layout) u64 {
     var end: u64 = 0;
     for (layout.sections) |s| {
         end = @max(end, @as(u64, s.virtual_address) + pe32.effectiveSectionSize(s));

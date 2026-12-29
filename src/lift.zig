@@ -150,6 +150,15 @@ pub fn runWith(
     };
     defer rlayout.deinit(gpa);
 
+    // RT-01 reservability (plan 06-10, option A): the host maps the whole image span at its base, so a
+    // busy span is refused here, before any output is written, for --all and --function alike.
+    const span_size = rebase.sizeOfImage(rlayout);
+    if (!spanReservable(chosen_base, span_size)) {
+        const span_end = @as(u64, chosen_base) + span_size;
+        err.print("lift: 0x{x:0>8}..0x{x:0>8}: guest range not reservable\n", .{ chosen_base, span_end }) catch {};
+        return 1;
+    }
+
     // The function VA is given in the input's coordinates; the code is emitted at VA + delta.
     const emitted_va = opts.function_va +% rebased.delta;
 
@@ -238,6 +247,25 @@ pub fn runWith(
     out.print("lift: wrote {s}/{s}\n", .{ opts.out_dir, ll_name }) catch {};
     out.print("lift: wrote {s}/manifest.txt\n", .{opts.out_dir}) catch {};
     return 0;
+}
+
+/// True when base..base+size can be mapped at its exact address in this process (plan 06-10, RT-01).
+/// Probes with MAP_FIXED_NOREPLACE and unmaps at once. A kernel that ignores the flag and returns another
+/// address counts as busy. Non-Linux hosts are not probed and report reservable.
+fn spanReservable(base: u32, size: u64) bool {
+    if (builtin.os.tag != .linux) return true;
+    const len = std.math.cast(usize, size) orelse return false;
+    const want: usize = base;
+    const mem = std.posix.mmap(
+        @ptrFromInt(want),
+        len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true },
+        -1,
+        0,
+    ) catch return false;
+    std.posix.munmap(mem);
+    return @intFromPtr(mem.ptr) == want;
 }
 
 /// `lift <exe> --all`: every function start analyze finds on the rebased copy is emitted in whole-program
@@ -950,6 +978,44 @@ test "lift with no arguments exits 2 and names the command" {
     try testing.expectEqual(@as(u8, 2), runWith(io, testing.allocator, &out.writer, &errw.writer, &args));
     try testing.expect(std.mem.indexOf(u8, errw.written(), "usage: pe-recomp lift") != null);
     try testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "lift refuses a busy guest span: names the range, exits 1 and writes no file (RT-01, plan 06-10)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const code = [_]u8{ 0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3 };
+    const image = try buildTextPe(gpa, &code);
+    defer gpa.free(image);
+
+    // Occupy the page at the fixture's own base so the span is busy in this process. The fixed
+    // mapping is probed the same way the lift probes it; if this process cannot take the page, skip.
+    const busy = std.posix.mmap(
+        @ptrFromInt(0x00400000),
+        std.heap.page_size_min,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true },
+        -1,
+        0,
+    ) catch return error.SkipZigTest;
+    defer std.posix.munmap(busy);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try setupTree(gpa, io, &tmp, image);
+    defer gpa.free(tree.exe);
+    defer gpa.free(tree.out);
+    const args = [_][]const u8{ tree.exe, "--function", "0x00401000", "--base", "0x00400000", "--out", tree.out };
+
+    var out_w = std.Io.Writer.Allocating.init(gpa);
+    defer out_w.deinit();
+    var errw = std.Io.Writer.Allocating.init(gpa);
+    defer errw.deinit();
+    try testing.expectEqual(@as(u8, 1), runWith(io, gpa, &out_w.writer, &errw.writer, &args));
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "lift: 0x00400000..0x") != null);
+    try testing.expect(std.mem.indexOf(u8, errw.written(), "guest range not reservable\n") != null);
+    try testing.expectEqual(@as(usize, 0), out_w.written().len);
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/sub_00401000.ll", .{})));
+    try testing.expect(std.meta.isError(tmp.dir.statFile(io, "out/manifest.txt", .{})));
 }
 
 test "lift tracer: mov imm32 then ret writes a deterministic sub_00401000.ll that zig cc accepts" {
