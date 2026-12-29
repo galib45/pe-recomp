@@ -105,6 +105,23 @@ fn cCmpInt(r: *[7]u32) void {
     if (r[4] % 6 == 0) r[1] = 0x7FF80000;
 }
 
+/// Small halves over small odd integers, so zero remainders and every sign and quotient occur.
+fn cRem(r: *[7]u32) void {
+    const a: u64 = @bitCast(@as(f64, @floatFromInt(@as(i32, @bitCast(r[0])) >> 22)) / 2);
+    const b: u64 = @bitCast(@as(f64, @floatFromInt((@as(i32, @bitCast(r[2])) >> 27) | 1)));
+    r[0] = @truncate(a);
+    r[1] = @truncate(a >> 32);
+    r[2] = @truncate(b);
+    r[3] = @truncate(b >> 32);
+}
+/// Any two finite doubles whose exponents are less than 64 apart.
+fn cRemWide(r: *[7]u32) void {
+    r[1] = dbl(r[1], 1003, 63);
+    r[3] = dbl(r[3], 1003, 1);
+}
+
+const fprem = [_]u8{ 0xD9, 0xF8 };
+
 /// `fnstsw ax`, keep C0, C2, C3 and TOP (C1 and the exception flags are not modelled), store at [esp].
 const sw_a = [_]u8{ 0xDF, 0xE0 } ++ [_]u8{ 0x25, 0x00, 0x7D, 0xFF, 0xFF } ++ [_]u8{ 0x89, 0x04, 0x24 };
 const drop = [_]u8{ 0xDD, 0xD8 };
@@ -144,6 +161,12 @@ const fixtures = compares ++ [_]Fixture{
     .{ .name = "fxch_st1", .code = &(ab ++ [_]u8{ 0xD9, 0xC9 } ++ both), .constrain = &cDbl },
     .{ .name = "fxch_st2", .code = &(ab ++ [_]u8{ 0xD9, 0xE8, 0xD9, 0xCA } ++ both ++ [_]u8{ 0xDD, 0xD8 }), .constrain = &cDbl },
     .{ .name = "ffree_fninit", .code = &(ab ++ [_]u8{ 0xDD, 0xC1 } ++ st_a ++ [_]u8{ 0xDB, 0xE3 } ++ m(0xD9, 7, 8)), .constrain = &cDbl },
+    .{ .name = "fprem", .code = &(ld_b ++ ld_a ++ fprem ++ both), .constrain = &cDbl },
+    .{ .name = "fprem_small", .code = &(ld_b ++ ld_a ++ fprem ++ both), .constrain = &cRem },
+    .{ .name = "fprem_wide", .code = &(ld_b ++ ld_a ++ fprem ++ both), .constrain = &cRemWide },
+    .{ .name = "fprem_sw", .code = &(ld_b ++ ld_a ++ fprem ++ sw_a ++ drop ++ drop), .constrain = &cDbl },
+    .{ .name = "fprem_small_sw", .code = &(ld_b ++ ld_a ++ fprem ++ sw_a ++ drop ++ drop), .constrain = &cRem },
+    .{ .name = "fprem_wide_sw", .code = &(ld_b ++ ld_a ++ fprem ++ sw_a ++ drop ++ drop), .constrain = &cRemWide },
 } ++ arithReg() ++ arithMem(0xD8, "m32", &cDblFlt) ++ arithMem(0xDC, "m64", &cDbl) ++
     arithMem(0xDA, "i32", &cDbl) ++ arithMem(0xDE, "i16", &cDbl) ++ consts() ++ [_]Fixture{
     .{ .name = "fchs", .code = &(ld_a ++ [_]u8{ 0xD9, 0xE0 } ++ st_a), .constrain = &cDbl },

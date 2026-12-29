@@ -221,7 +221,7 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{ 0xC8, 0x10, 0x00, 0x01 }, .reason = reason_enter_nesting }, // enter 0x10, 1
         .{ .bytes = &.{ 0xD9, 0xFA }, .reason = "x87 (Phase 5)" }, // fsqrt
         .{ .bytes = &.{ 0xD9, 0xF1 }, .reason = "x87 (Phase 5)" }, // fyl2x
-        .{ .bytes = &.{ 0xD9, 0xF8 }, .reason = "x87 (Phase 5)" }, // fprem
+        .{ .bytes = &.{ 0xD9, 0xF5 }, .reason = "x87 (Phase 5)" }, // fprem1
         .{ .bytes = &.{ 0xD9, 0xE5 }, .reason = "x87 (Phase 5)" }, // fxam
         .{ .bytes = &.{ 0xD9, 0x30 }, .reason = "x87 (Phase 5)" }, // fnstenv [eax]
         .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .reason = "SSE or MMX (later phase)" }, // addps xmm0, xmm1

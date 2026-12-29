@@ -40,6 +40,8 @@ pub const Form = union(enum) {
     fcom_mem: struct { mem: Mem, pop: bool },
     fcom_st: struct { pops: u2, ucom: bool },
     ftst,
+    /// ST(0) = the remainder of ST(0) / ST(1), quotient truncated. Sets the condition bits.
+    fprem,
     fnstsw_ax,
     fnstsw_mem,
 };
@@ -151,6 +153,7 @@ fn regForm(op: u8, modrm: u8) ?Form {
             0xEC => .{ .konst = .lg2 },
             0xED => .{ .konst = .ln2 },
             0xEE => .{ .konst = .zero },
+            0xF8 => .fprem,
             0xFC => .frndint,
             else => null,
         },
@@ -285,7 +288,7 @@ fn compare(w: *ir.Writer, b: ?u32, pops: u2) !void {
 /// True for a form that writes the condition bits.
 pub fn isCompare(form: Form) bool {
     return switch (form) {
-        .fcom_mem, .fcom_st, .ftst => true,
+        .fcom_mem, .fcom_st, .ftst, .fprem => true,
         else => false,
     };
 }
@@ -396,6 +399,16 @@ pub fn lower(w: *ir.Writer, d: Decoded, ptr: ?u32) !void {
             try compare(w, b, f.pops);
         },
         .ftst => try compare(w, null, 0),
+        .fprem => {
+            const a = try readSt(w, 0);
+            const b = try readSt(w, 1);
+            const r = w.tmp();
+            try w.line("  %t{d} = frem double %t{d}, %t{d}", .{ r, a, b });
+            const cc = w.tmp();
+            try w.line("  %t{d} = call i32 @pe_x87_prem_cc(double %t{d}, double %t{d}, double %t{d})", .{ cc, a, b, r });
+            try w.line("  store i32 %t{d}, ptr %x87_cc, align 4", .{cc});
+            try writeResult(w, 0, r);
+        },
         .fnstsw_ax, .fnstsw_mem => {
             const cc = w.tmp();
             try w.line("  %t{d} = load i32, ptr %x87_cc, align 4", .{cc});
@@ -437,6 +450,7 @@ const support =
     \\declare double @llvm.floor.f64(double)
     \\declare double @llvm.ceil.f64(double)
     \\declare double @llvm.trunc.f64(double)
+    \\declare i32 @llvm.fptosi.sat.i32.f64(double)
     \\define internal void @pe_x87_push(double %v, i64 %sh) {
     \\  call void @llvm.memmove.p0.p0.i64(ptr align 8 getelementptr (i8, ptr @g_st, i64 8), ptr align 8 @g_st, i64 56, i1 false)
     \\  call void @llvm.memmove.p0.p0.i64(ptr align 8 getelementptr (i8, ptr @g_st_i64, i64 8), ptr align 8 @g_st_i64, i64 56, i1 false)
@@ -466,6 +480,24 @@ const support =
     \\  %c2 = select i1 %eq, i32 16384, i32 %c1
     \\  %c3 = select i1 %un, i32 17664, i32 %c2
     \\  ret i32 %c3
+    \\}
+    \\; fprem: C0 and C3 are bits 2 and 1 of the quotient's magnitude (C1, bit 0, is not modelled). The
+    \\; remainder by 8b less the remainder by b is b times those bits. C2 is always clear: the CPU stops
+    \\; early and sets it when the exponents are 64 or more apart, and a loop on it ends at this value.
+    \\define internal i32 @pe_x87_prem_cc(double %a, double %b, double %r) {
+    \\  %b8 = fmul double %b, 8.0
+    \\  %r8 = frem double %a, %b8
+    \\  %d = fsub double %r8, %r
+    \\  %f = fdiv double %d, %b
+    \\  %m = call double @llvm.fabs.f64(double %f)
+    \\  %n = call double @llvm.roundeven.f64(double %m)
+    \\  %q = call i32 @llvm.fptosi.sat.i32.f64(double %n)
+    \\  %q2 = and i32 %q, 4
+    \\  %c0 = shl i32 %q2, 6
+    \\  %q1 = and i32 %q, 2
+    \\  %c3 = shl i32 %q1, 13
+    \\  %cc = or i32 %c0, %c3
+    \\  ret i32 %cc
     \\}
     \\; The status word: the condition bits, and TOP (bits 11-13), which goes down as g_fp_top goes up.
     \\define internal i32 @pe_x87_sw(i32 %cc) {
