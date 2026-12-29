@@ -47,6 +47,8 @@ pub const reason_ss = "segment override ss is not supported yet";
 pub const reason_rep_non_string = "rep prefix on a non-string instruction";
 pub const reason_rep_both = "rep and repne prefixes together";
 pub const reason_segment_move = "segment register move";
+/// A compare in another function set the bits this one reads (P5-06).
+pub const reason_x87_status = "x87 status read without a compare in the function (Phase 5)";
 pub const reason_far = "far control transfer";
 /// `enter imm16, level` with a nonzero nesting level (plan 06-08b, D-19). Level 0 is lifted.
 pub const reason_enter_nesting = "enter with nesting level above 0 (not lifted)";
@@ -184,9 +186,9 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{ 0x0F, 0x31 }, .reason = "CPU identification or timing" }, // rdtsc
         .{ .bytes = &.{ 0xC8, 0x10, 0x00, 0x01 }, .reason = reason_enter_nesting }, // enter 0x10, 1
         .{ .bytes = &.{ 0xD9, 0xFA }, .reason = "x87 (Phase 5)" }, // fsqrt
-        .{ .bytes = &.{ 0xDF, 0xE0 }, .reason = "x87 (Phase 5)" }, // fnstsw ax
-        .{ .bytes = &.{ 0xD8, 0xD1 }, .reason = "x87 (Phase 5)" }, // fcom st1
-        .{ .bytes = &.{ 0xDE, 0xD9 }, .reason = "x87 (Phase 5)" }, // fcompp
+        .{ .bytes = &.{ 0xD9, 0xF1 }, .reason = "x87 (Phase 5)" }, // fyl2x
+        .{ .bytes = &.{ 0xD9, 0xF8 }, .reason = "x87 (Phase 5)" }, // fprem
+        .{ .bytes = &.{ 0xD9, 0xE5 }, .reason = "x87 (Phase 5)" }, // fxam
         .{ .bytes = &.{ 0xD9, 0x30 }, .reason = "x87 (Phase 5)" }, // fnstenv [eax]
         .{ .bytes = &.{ 0x0F, 0x58, 0xC1 }, .reason = "SSE or MMX (later phase)" }, // addps xmm0, xmm1
         .{ .bytes = &.{ 0xF0, 0x01, 0x08 }, .reason = "lock prefix" }, // lock add [eax], ecx

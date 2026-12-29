@@ -2110,7 +2110,7 @@ test "whole: each refusal row makes its function a fallback whose reason is the 
         .{ .bytes = &.{0x0F, 0x31}, .reason = "CPU identification or timing" },
         .{ .bytes = &.{0xC8, 0x10, 0x00, 0x01}, .reason = "enter with nesting level above 0 (not lifted)" },
         .{ .bytes = &.{ 0xD9, 0xFA }, .reason = "x87 (Phase 5)" },
-        .{ .bytes = &.{ 0xDF, 0xE0 }, .reason = "x87 (Phase 5)" },
+        .{ .bytes = &.{ 0xD9, 0xF1 }, .reason = "x87 (Phase 5)" },
         .{ .bytes = &.{0x0F, 0x58, 0xC1}, .reason = "SSE or MMX (later phase)" },
         .{ .bytes = &.{0xF0, 0x01, 0x08}, .reason = "lock prefix" },
         .{ .bytes = &.{0x67, 0x8B, 0x00}, .reason = "16-bit address size" },

@@ -173,6 +173,7 @@ pub fn lowerInsn(
     try w.comment(note);
 
     if (x87.formOf(bytes)) |d| {
+        if (x87.isStatusRead(d.form) and !w.x87_cc) return ctx.refuse(refuse.reason_x87_status);
         var ptr: ?u32 = null;
         var i: usize = 0;
         while (decode.operand(insn, i)) |op| : (i += 1) {

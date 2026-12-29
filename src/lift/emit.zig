@@ -4,6 +4,7 @@ const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
 const profile = @import("profile_recomp32.zig");
 const x86 = @import("x86.zig");
+const x87 = @import("x87.zig");
 const refusal = @import("refuse.zig");
 const flags = @import("flags.zig");
 const decode = @import("../x86/decode.zig");
@@ -86,6 +87,12 @@ pub fn emitFunctionWith(
 
     try w.line("; function 0x{X:0>8}", .{g.function_va});
     try profile.emitFunctionHeader(w, g.function_va);
+    w.x87_cc = for (g.blocks) |*blk| {
+        const has = for (blk.insns) |*d| {
+            if (x87.formOf(d.raw[0..d.raw_len])) |x| if (x87.isCompare(x.form)) break true;
+        } else false;
+        if (has) break true;
+    } else false;
     try profile.emitEntry(w, g.function_va, opts.whole, opts.trace_enter);
     var k: u32 = 0;
     for (g.blocks) |blk| {

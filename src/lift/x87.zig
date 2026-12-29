@@ -7,7 +7,8 @@ const ir = @import("ir.zig");
 /// (`@g_st_i64`) and `@g_fp_top`, all in the shared globals, so a C fallback body sees the same stack.
 /// Forms are keyed by encoding, never by mnemonic (P5-10). Tags, exception flags, NaN payloads and the
 /// precision-control field are not modelled (P5-05): `ffree` changes no value and `fwait` does nothing.
-/// RC is honoured for integer stores, `frndint` and m32 stores; arithmetic always rounds to nearest.
+/// Compares keep C0, C2 and C3 in a per-function local (P5-06), so a status read in a function with no
+/// compare is refused. RC is honoured for integer stores, `frndint` and m32 stores; arithmetic always rounds to nearest.
 pub const Mem = enum { f32, f64, f80, i16, i32, i64 };
 pub const Op = enum { add, mul, sub, subr, div, divr };
 pub const Const = enum { one, l2t, l2e, pi, lg2, ln2, zero };
@@ -34,6 +35,13 @@ pub const Form = union(enum) {
     fwait,
     fninit,
     fnop,
+    /// Compares set C0, C2 and C3. Unordered and ordered compares differ only in the IE flag, which is
+    /// not modelled; `ucom` keeps them apart for the fixture check.
+    fcom_mem: struct { mem: Mem, pop: bool },
+    fcom_st: struct { pops: u2, ucom: bool },
+    ftst,
+    fnstsw_ax,
+    fnstsw_mem,
 };
 
 pub const Decoded = struct { form: Form, i: u3 };
@@ -54,7 +62,7 @@ pub fn formOf(bytes: []const u8) ?Decoded {
     return .{ .form = form, .i = if (modrm < 0xC0) 0 else @truncate(modrm) };
 }
 
-/// /2 and /3 are the compares, which are not lowered.
+/// Null for /2 and /3, the compares.
 fn memOp(reg: u3) ?Op {
     return switch (reg) {
         0 => .add,
@@ -76,7 +84,8 @@ fn memForm(op: u8, reg: u3) ?Form {
                 0xDC => .f64,
                 else => .i16,
             };
-            return .{ .arith_mem = .{ .op = memOp(reg) orelse return null, .mem = mem } };
+            const o = memOp(reg) orelse return .{ .fcom_mem = .{ .mem = mem, .pop = reg == 3 } };
+            return .{ .arith_mem = .{ .op = o, .mem = mem } };
         },
         0xD9 => return switch (reg) {
             0 => .{ .fld_mem = .f32 },
@@ -95,6 +104,7 @@ fn memForm(op: u8, reg: u3) ?Form {
         0xDD => return switch (reg) {
             0 => .{ .fld_mem = .f64 },
             2, 3 => .{ .fst_mem = .{ .mem = .f64, .pop = reg == 3 } },
+            7 => .fnstsw_mem,
             else => null,
         },
         0xDF => return switch (reg) {
@@ -111,13 +121,15 @@ fn memForm(op: u8, reg: u3) ?Form {
 fn regForm(op: u8, modrm: u8) ?Form {
     const reg: u3 = @truncate(modrm >> 3);
     switch (op) {
-        0xD8 => return .{ .arith_st0_op = memOp(reg) orelse return null },
+        0xD8 => return .{ .arith_st0_op = memOp(reg) orelse return .{ .fcom_st = .{ .pops = @intCast(reg - 2), .ucom = false } } },
+        0xDA => return if (modrm == 0xE9) .{ .fcom_st = .{ .pops = 2, .ucom = true } } else null,
+        0xDF => return if (modrm == 0xE0) .fnstsw_ax else null,
         // With ST(i) as the destination the encodings swap: E0 is ST(0) - ST(i), E8 is ST(i) - ST(0).
         0xDC, 0xDE => {
             const o: Op = switch (reg) {
                 0 => .add,
                 1 => .mul,
-                2, 3 => return null,
+                2, 3 => return if (op == 0xDE and modrm == 0xD9) .{ .fcom_st = .{ .pops = 2, .ucom = false } } else null,
                 4 => .subr,
                 5 => .sub,
                 6 => .divr,
@@ -131,6 +143,7 @@ fn regForm(op: u8, modrm: u8) ?Form {
             0xD0 => .fnop,
             0xE0 => .fchs,
             0xE1 => .fabs,
+            0xE4 => .ftst,
             0xE8 => .{ .konst = .one },
             0xE9 => .{ .konst = .l2t },
             0xEA => .{ .konst = .l2e },
@@ -146,6 +159,7 @@ fn regForm(op: u8, modrm: u8) ?Form {
             0 => .ffree,
             2 => .{ .fst_st = .{ .pop = false } },
             3 => .{ .fst_st = .{ .pop = true } },
+            4, 5 => .{ .fcom_st = .{ .pops = @intCast(reg - 4), .ucom = true } },
             else => null,
         },
         else => return null,
@@ -255,6 +269,32 @@ fn arith(w: *ir.Writer, op: Op, a: u32, b: u32) !u32 {
     return t;
 }
 
+/// Compare ST(0) with a double temporary, or with zero, into the function's condition bits (P5-06).
+fn compare(w: *ir.Writer, b: ?u32, pops: u2) !void {
+    const a = try readSt(w, 0);
+    const t = w.tmp();
+    if (b) |v| {
+        try w.line("  %t{d} = call i32 @pe_x87_cmp(double %t{d}, double %t{d})", .{ t, a, v });
+    } else {
+        try w.line("  %t{d} = call i32 @pe_x87_cmp(double %t{d}, double 0.0)", .{ t, a });
+    }
+    try w.line("  store i32 %t{d}, ptr %x87_cc, align 4", .{t});
+    for (0..pops) |_| try pop(w);
+}
+
+/// True for a form that writes the condition bits.
+pub fn isCompare(form: Form) bool {
+    return switch (form) {
+        .fcom_mem, .fcom_st, .ftst => true,
+        else => false,
+    };
+}
+
+/// True for a form that reads them.
+pub fn isStatusRead(form: Form) bool {
+    return form == .fnstsw_ax or form == .fnstsw_mem;
+}
+
 fn constBits(c: Const) u64 {
     return @bitCast(@as(f64, switch (c) {
         .one => 1.0,
@@ -347,7 +387,36 @@ pub fn lower(w: *ir.Writer, d: Decoded, ptr: ?u32) !void {
                 try w.line("  store i16 %t{d}, ptr %t{d}, align 1", .{ t, ptr.? });
             }
         },
+        .fcom_mem => |f| {
+            const b = try loadMem(w, f.mem, ptr.?);
+            try compare(w, b.value, @intFromBool(f.pop));
+        },
+        .fcom_st => |f| {
+            const b = try readSt(w, i);
+            try compare(w, b, f.pops);
+        },
+        .ftst => try compare(w, null, 0),
+        .fnstsw_ax, .fnstsw_mem => {
+            const cc = w.tmp();
+            try w.line("  %t{d} = load i32, ptr %x87_cc, align 4", .{cc});
+            const sw = w.tmp();
+            try w.line("  %t{d} = call i32 @pe_x87_sw(i32 %t{d})", .{ sw, cc });
+            if (ptr) |p| {
+                const t = w.tmp();
+                try w.line("  %t{d} = trunc i32 %t{d} to i16", .{ t, sw });
+                try w.line("  store i16 %t{d}, ptr %t{d}, align 1", .{ t, p });
+            } else {
+                const eax = w.tmp();
+                try w.line("  %t{d} = load i32, ptr %r_eax, align 4", .{eax});
+                const high = w.tmp();
+                try w.line("  %t{d} = and i32 %t{d}, -65536", .{ high, eax });
+                const new = w.tmp();
+                try w.line("  %t{d} = or i32 %t{d}, %t{d}", .{ new, high, sw });
+                try w.line("  store i32 %t{d}, ptr %r_eax, align 4", .{new});
+            }
+        },
         .fninit => {
+            if (w.x87_cc) try w.line("  store i32 0, ptr %x87_cc, align 4", .{});
             try w.line("  store i16 895, ptr @g_fpu_cw, align 2", .{});
             try w.line("  store i32 0, ptr @g_fp_top, align 4", .{});
         },
@@ -387,6 +456,25 @@ const support =
     \\  %new = sub i32 %top, 1
     \\  store i32 %new, ptr @g_fp_top, align 4
     \\  ret void
+    \\}
+    \\; C0 (bit 8) for less, C3 (bit 14) for equal, C0, C2 and C3 for unordered.
+    \\define internal i32 @pe_x87_cmp(double %a, double %b) {
+    \\  %lt = fcmp olt double %a, %b
+    \\  %eq = fcmp oeq double %a, %b
+    \\  %un = fcmp uno double %a, %b
+    \\  %c1 = select i1 %lt, i32 256, i32 0
+    \\  %c2 = select i1 %eq, i32 16384, i32 %c1
+    \\  %c3 = select i1 %un, i32 17664, i32 %c2
+    \\  ret i32 %c3
+    \\}
+    \\; The status word: the condition bits, and TOP (bits 11-13), which goes down as g_fp_top goes up.
+    \\define internal i32 @pe_x87_sw(i32 %cc) {
+    \\  %n = load i32, ptr @g_fp_top, align 4
+    \\  %neg = sub i32 0, %n
+    \\  %top = and i32 %neg, 7
+    \\  %pos = shl i32 %top, 11
+    \\  %sw = or i32 %cc, %pos
+    \\  ret i32 %sw
     \\}
     \\define internal i16 @pe_x87_rc() {
     \\  %cw = load i16, ptr @g_fpu_cw, align 2

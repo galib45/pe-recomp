@@ -86,6 +86,10 @@ pub fn emitEntry(w: *ir.Writer, start_va: u32, whole: bool, trace: bool) !void {
         try w.line("  %r_{s} = alloca i32, align 4", .{name});
     }
     try flags.emitAllocas(w);
+    if (w.x87_cc) {
+        try w.line("  %x87_cc = alloca i32, align 4", .{});
+        try w.line("  store i32 0, ptr %x87_cc, align 4", .{});
+    }
     try w.line("  store i32 {d}, ptr @g_cur_func, align 4", .{@as(i32, @bitCast(start_va))});
     for (reg_names) |name| {
         const t = w.tmp();

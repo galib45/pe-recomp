@@ -74,7 +74,62 @@ fn cNarrow(r: *[7]u32) void {
     r[2] = 0x027F | (r[2] & 0xC00);
 }
 
-const fixtures = [_]Fixture{
+/// Less, equal, greater and unordered: a third of the vectors set B = A, and some make A a quiet NaN.
+fn cCmp(r: *[7]u32) void {
+    const pick = r[4] % 6;
+    cDbl(r);
+    if (pick < 2) {
+        r[2] = r[0];
+        r[3] = r[1];
+    }
+    if (pick == 2) r[1] = 0x7FF80000;
+}
+/// As cCmp for an m32 B: A is a float value half of the time, so it can equal B.
+fn cCmpFlt(r: *[7]u32) void {
+    const pick = r[4] % 6;
+    cDblFlt(r);
+    if (pick < 3) {
+        const bits: u64 = @bitCast(@as(f64, @as(f32, @bitCast(r[2]))));
+        r[0] = @truncate(bits);
+        r[1] = @truncate(bits >> 32);
+    }
+    if (pick == 3) r[1] = 0x7FF80000;
+}
+/// Small integers on both sides, for the integer compares and ftst (zero included).
+fn cCmpInt(r: *[7]u32) void {
+    const a = @as(i32, @bitCast(r[0])) >> 30;
+    const bits: u64 = @bitCast(@as(f64, @floatFromInt(a)));
+    r[0] = @truncate(bits);
+    r[1] = @truncate(bits >> 32);
+    r[2] = @bitCast(@as(i32, @bitCast(r[2])) >> 30);
+    if (r[4] % 6 == 0) r[1] = 0x7FF80000;
+}
+
+/// `fnstsw ax`, keep C0, C2, C3 and TOP (C1 and the exception flags are not modelled), store at [esp].
+const sw_a = [_]u8{ 0xDF, 0xE0 } ++ [_]u8{ 0x25, 0x00, 0x7D, 0xFF, 0xFF } ++ [_]u8{ 0x89, 0x04, 0x24 };
+const drop = [_]u8{ 0xDD, 0xD8 };
+
+const compares = [_]Fixture{
+    .{ .name = "fcom_st1", .code = &(ab ++ [_]u8{ 0xD8, 0xD1 } ++ sw_a ++ drop ++ drop), .constrain = &cCmp },
+    .{ .name = "fcomp_st1", .code = &(ab ++ [_]u8{ 0xD8, 0xD9 } ++ sw_a ++ st_b), .constrain = &cCmp },
+    .{ .name = "fcompp", .code = &(ab ++ [_]u8{ 0xDE, 0xD9 } ++ sw_a), .constrain = &cCmp },
+    .{ .name = "fucom_st1", .code = &(ab ++ [_]u8{ 0xDD, 0xE1 } ++ sw_a ++ drop ++ drop), .constrain = &cCmp },
+    .{ .name = "fucomp_st1", .code = &(ab ++ [_]u8{ 0xDD, 0xE9 } ++ sw_a ++ st_b), .constrain = &cCmp },
+    .{ .name = "fucompp", .code = &(ab ++ [_]u8{ 0xDA, 0xE9 } ++ sw_a), .constrain = &cCmp },
+    .{ .name = "fcom_m32", .code = &(ld_a ++ m(0xD8, 2, 8) ++ sw_a ++ drop), .constrain = &cCmpFlt },
+    .{ .name = "fcomp_m32", .code = &(ld_a ++ m(0xD8, 3, 8) ++ sw_a), .constrain = &cCmpFlt },
+    .{ .name = "fcom_m64", .code = &(ld_a ++ m(0xDC, 2, 8) ++ sw_a ++ drop), .constrain = &cCmp },
+    .{ .name = "fcomp_m64", .code = &(ld_a ++ m(0xDC, 3, 8) ++ sw_a), .constrain = &cCmp },
+    .{ .name = "ficom_m32", .code = &(ld_a ++ m(0xDA, 2, 8) ++ sw_a ++ drop), .constrain = &cCmpInt },
+    .{ .name = "ficomp_m32", .code = &(ld_a ++ m(0xDA, 3, 8) ++ sw_a), .constrain = &cCmpInt },
+    .{ .name = "ficom_m16", .code = &(ld_a ++ m(0xDE, 2, 8) ++ sw_a ++ drop), .constrain = &cCmpInt },
+    .{ .name = "ficomp_m16", .code = &(ld_a ++ m(0xDE, 3, 8) ++ sw_a), .constrain = &cCmpInt },
+    .{ .name = "ftst", .code = &(ld_a ++ [_]u8{ 0xD9, 0xE4 } ++ sw_a ++ drop), .constrain = &cCmpInt },
+    // fnstsw m16, then and word [esp], 0x7D00.
+    .{ .name = "fnstsw_m16", .code = &(ld_a ++ m(0xDC, 3, 8) ++ m(0xDD, 7, 0) ++ [_]u8{ 0x66, 0x81, 0x24, 0x24, 0x00, 0x7D }), .constrain = &cCmp },
+};
+
+const fixtures = compares ++ [_]Fixture{
     .{ .name = "fld_fstp_m64", .code = &(ab ++ both), .constrain = &cDbl },
     .{ .name = "fld_fstp_m32", .code = &(m(0xD9, 0, 0) ++ m(0xD9, 0, 4) ++ m(0xD9, 3, 0) ++ st_b), .constrain = &cFlt },
     .{ .name = "fst_m32_m64", .code = &(ab ++ m(0xD9, 2, 0) ++ m(0xDD, 2, 8) ++ [_]u8{ 0xDD, 0xD8, 0xDD, 0xD8 }), .constrain = &cDbl },
@@ -220,9 +275,10 @@ test "x87: every encoding the lowering accepts has an oracle fixture" {
         while (at < f.code.len) {
             const r = decode.decodeOne(f.code[at..], 0);
             try testing.expect(r.ok);
-            covered[n] = (x87.formOf(f.code[at..]) orelse return error.NotLowered).form;
-            n += 1;
             at += r.insn.length;
+            const d = x87.formOf(f.code[at - r.insn.length ..]) orelse continue; // integer glue
+            covered[n] = d.form;
+            n += 1;
         }
     }
     var op: u16 = 0xD8;

@@ -16,3 +16,4 @@ Named drift, not checked by the fixtures:
 - NaN payloads and signs (a native `fld` quiets a signalling NaN; the model copies an m64).
 - Arithmetic, `fchs`, `fabs` or `frndint` on a value loaded by `fild m64` above 2^53 starts from the rounded double.
 - Tags, stack faults and exception flags. `ffree` changes no value, and `fwait` does nothing.
+- Status word: only C0, C2, C3 and TOP are modelled. A compare's bits are local to its function (P5-06), and a function that reads the status word with no compare of its own stays a fallback. A read after a call that itself compares gives the caller's own bits.

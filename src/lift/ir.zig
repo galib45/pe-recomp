@@ -16,6 +16,8 @@ pub const Writer = struct {
     next_tmp: u32 = 0,
     /// How this module names the callees of calls, tail jumps and declares (plan 06-05).
     callees: callee.Namer = .{},
+    /// The function being emitted has an x87 compare, so its entry block declares `%x87_cc`.
+    x87_cc: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Writer {
         return .{ .buf = std.Io.Writer.Allocating.init(gpa) };
