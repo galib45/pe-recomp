@@ -81,6 +81,9 @@ pub fn build(b: *std.Build) void {
         .name = "pe-recomp",
         .root_module = root_module,
     });
+    // `lift` probes the guest's image span in its own address space (RT-01). A fixed-address binary
+    // sits at 0x01000000, inside a game's span, so the tool and the tests that lift in-process are PIE.
+    exe.pie = true;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -90,6 +93,7 @@ pub fn build(b: *std.Build) void {
 
     // Root module tests (existing unit tests)
     const unit_tests = b.addTest(.{ .root_module = root_module });
+    unit_tests.pie = true;
 
     // Oracle test module: separate module with Capstone, not linked into the product.
     const oracle_test_module = b.createModule(.{
@@ -157,6 +161,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const oracle_tests = b.addTest(.{ .root_module = oracle_test_module });
+    oracle_tests.pie = true;
 
     // -Dgame=<path>: export PE_RECOMP_GAME to both test run steps and make the game
     // file a cache input, so env-gated tests rerun when the path or contents change

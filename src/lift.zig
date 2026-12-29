@@ -968,6 +968,10 @@ fn setupTree(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []
     return .{ .exe = exe, .out = out_dir };
 }
 
+test "the tool itself does not occupy a game-sized span at 0x00400000 (RT-01)" {
+    try std.testing.expect(spanReservable(0x0040_0000, 0x0100_0000));
+}
+
 test "lift with no arguments exits 2 and names the command" {
     const io = testing.io;
     var out = std.Io.Writer.Allocating.init(testing.allocator);
