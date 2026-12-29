@@ -590,9 +590,25 @@ pub fn noteInsn(w: *ir.Writer, va: u32, insn: *const decode.Insn) !void {
     try w.comment(note);
 }
 
+/// The flat selector of a segment register operand, or null when `op` is not one.
+fn segmentOf(op: decode.PeOperand) ?u16 {
+    if (op.type != decode.operand_register) return null;
+    return refuse.flatSelector(op.reg);
+}
+
 fn lowerMov(ctx: *Ctx) Error!void {
     const dst_op = try ctx.operand(0);
     const src_op = try ctx.operand(1);
+    // The segments are flat, so a write to es or ds is dropped (its memory source is still read) and a
+    // read gives the constant selector. A register destination is zero-extended; memory takes 16 bits.
+    if (segmentOf(dst_op) != null) {
+        _ = try readLoc(ctx, try resolve(ctx, src_op), 16);
+        return;
+    }
+    if (segmentOf(src_op)) |sel| {
+        const sel_width: u8 = if (dst_op.type == decode.operand_register) try widthOf(ctx, dst_op) else 16;
+        return writeLoc(ctx, try resolve(ctx, dst_op), sel_width, .{ .konst = sel });
+    }
     const width = try widthOf(ctx, dst_op);
     const dst = try resolve(ctx, dst_op);
     const src = try resolve(ctx, src_op);
@@ -645,6 +661,7 @@ fn lowerXchg(ctx: *Ctx) Error!void {
 fn lowerPush(ctx: *Ctx) Error!void {
     if (ctx.opsize16) return ctx.refuse("16-bit push is not supported yet");
     const op = try ctx.operand(0);
+    if (segmentOf(op)) |sel| return pushValue(ctx, .{ .konst = sel });
     const src = try resolve(ctx, op);
     var v: Val = undefined;
     switch (src) {
@@ -672,6 +689,10 @@ fn lowerPush(ctx: *Ctx) Error!void {
 fn lowerPop(ctx: *Ctx) Error!void {
     if (ctx.opsize16) return ctx.refuse("16-bit pop is not supported yet");
     const op = try ctx.operand(0);
+    if (segmentOf(op) != null) {
+        _ = try popValue(ctx);
+        return;
+    }
     const old = try loadGpr(ctx.w, esp_index);
     const from = try guestPtr(ctx.w, old);
     const t = ctx.w.tmp();

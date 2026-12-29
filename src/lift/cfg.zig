@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const decode = @import("../x86/decode.zig");
+const refuse_table = @import("refuse.zig");
 const config = @import("../config/config.zig");
 const x86 = @import("x86.zig");
 
@@ -115,6 +116,9 @@ pub const Options = struct {
     /// VAs of trapped instructions (plan 06-03). Each one ends its block: the walk stops before it,
     /// and no successor is decoded or queued from it. Empty in function mode.
     traps: []const u32 = &.{},
+    /// Refuse `int n` and `int3` during the walk (whole-program mode), so the caller traps them before
+    /// the bytes after them, which are often padding, are decoded.
+    refuse_int: bool = false,
     limit: u32 = max_instructions,
 };
 
@@ -234,6 +238,11 @@ const Build = struct {
             const res = decode.decodeOne(self.opts.code[off..], cur);
             if (!res.ok) return self.refuse(cur, "undecodable", error.Undecodable);
             const insn = res.insn;
+            if (self.opts.refuse_int) {
+                const mnem = decode.mnemonic(&insn);
+                if (std.mem.eql(u8, mnem, "int3") or std.mem.eql(u8, mnem, "int"))
+                    return self.refuse(cur, refuse_table.reason_int, error.Undecodable);
+            }
             const n: usize = insn.length;
             var d: Decoded = .{ .va = cur, .raw = @splat(0), .raw_len = @intCast(n), .insn = insn };
             @memcpy(d.raw[0..n], self.opts.code[off .. off + n]);

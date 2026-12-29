@@ -294,6 +294,9 @@ const string_cases = [_]Case{
 /// form. The oracle runs this case on the same 264 vectors as the others.
 const segment_cases = [_]Case{
     .{ .name = "cs_override_flat", .bytes = &.{ 0x2E, 0x8B, 0x05, 0x10, 0x20, 0x40, 0x00, 0xC3 }, .flag_mask = mask_arith },
+    // push es; pop es; mov eax, ds; mov es, ax; mov ecx, es; push ds; pop edx; movzx edx, dx; ret.
+    // The upper half of a pushed selector slot differs between CPUs, so the movzx leaves it out.
+    .{ .name = "segment_round_trip", .bytes = &.{ 0x06, 0x07, 0x8C, 0xD8, 0x8E, 0xC0, 0x8C, 0xC1, 0x1E, 0x5A, 0x0F, 0xB7, 0xD2, 0xC3 }, .flag_mask = mask_arith },
 };
 
 /// `enter` at nesting level 0 (plan 06-08b, D-19). Each case ends in `leave; ret`: the harness calls
@@ -2075,6 +2078,28 @@ test "whole: a refused instruction makes its function a fallback: a declare, no 
     try testing.expect(std.mem.indexOf(u8, unit, "call void @llvm.trap()") == null);
 }
 
+test "whole: int n and int3 trap at the instruction and their function stays lifted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // test eax, eax; je 0x00401006; int 0x21; int3 at 0x00401006.
+    const image = try buildTextImage(gpa, &.{ 0x85, 0xC0, 0x74, 0x02, 0xCD, 0x21, 0xCC });
+    defer gpa.free(image);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runWholeLift(gpa, io, &tmp, image);
+    const unit = try readUnit(gpa, io, &tmp);
+    defer gpa.free(unit);
+    try testing.expect(std.mem.indexOf(u8, unit, "define void @sub_00401000()") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "call void @pe_recomp_trap(i32 4198404") != null);
+    try testing.expect(std.mem.indexOf(u8, unit, "call void @pe_recomp_trap(i32 4198406") != null);
+    const fallback = try tmp.dir.readFileAlloc(io, "out/fallback.txt", gpa, .unlimited);
+    defer gpa.free(fallback);
+    try testing.expectEqualStrings("", fallback);
+    const refusals = try tmp.dir.readFileAlloc(io, "out/refusals.txt", gpa, .unlimited);
+    defer gpa.free(refusals);
+    try testing.expectEqualStrings("0x00401004 unit_0000.ll software interrupt\n0x00401006 unit_0000.ll software interrupt\n", refusals);
+}
+
 test "whole: each refusal row makes its function a fallback whose reason is the row's" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2082,8 +2107,6 @@ test "whole: each refusal row makes its function a fallback whose reason is the 
     // 0x00401005. The rows are the refuse.zig table test's rows (refuse.zig:126-180), plus the bt row of the
     // lift.zig function-mode test (not in that table: the dispatcher refuses it by name).
     const rows = [_]struct { bytes: []const u8, reason: []const u8 }{
-        .{ .bytes = &.{0xCC}, .reason = "trap instruction (Phase 6)" },
-        .{ .bytes = &.{0xCD, 0x80}, .reason = "trap instruction (Phase 6)" },
         .{ .bytes = &.{0xCE}, .reason = "trap instruction (Phase 6)" },
         .{ .bytes = &.{0xF4}, .reason = "trap instruction (Phase 6)" },
         .{ .bytes = &.{0x0F, 0x0B}, .reason = "trap instruction (Phase 6)" },
@@ -2100,8 +2123,8 @@ test "whole: each refusal row makes its function a fallback whose reason is the 
         .{ .bytes = &.{0x0F, 0x00, 0x20}, .reason = "system or segment instruction" },
         .{ .bytes = &.{0x0F, 0x00, 0x00}, .reason = "system or segment instruction" },
         .{ .bytes = &.{0xC4, 0x00}, .reason = "system or segment instruction" },
-        .{ .bytes = &.{0x8E, 0xD8}, .reason = "segment register move" },
-        .{ .bytes = &.{0x8C, 0xC0}, .reason = "segment register move" },
+        .{ .bytes = &.{0x8E, 0xE0}, .reason = "segment register move" },
+        .{ .bytes = &.{0x8C, 0xE0}, .reason = "segment register move" },
         .{ .bytes = &.{0x9A, 0, 0, 0, 0, 0, 0}, .reason = "far control transfer" },
         .{ .bytes = &.{0xEA, 0, 0, 0, 0, 0, 0}, .reason = "far control transfer" },
         .{ .bytes = &.{0xCB}, .reason = "far control transfer" },

@@ -14,6 +14,7 @@ const x87 = @import("lift/x87.zig");
 const shifts = @import("lift/shift.zig");
 const cfg_graph = @import("lift/cfg.zig");
 const emit = @import("lift/emit.zig");
+const refuse = @import("lift/refuse.zig");
 const whole = @import("lift/whole.zig");
 const inputs = @import("analyze/inputs.zig");
 const discover = @import("analyze/discover.zig");
@@ -708,6 +709,7 @@ fn emitOne(
             .starts = starts,
             .switches = switches,
             .traps = trap_vas,
+            .refuse_int = mode.whole_program,
         }, &diag) catch |e| {
             // A failure that is not a trap at one instruction makes the whole function a trap-stub (plan 06-04).
             if (mode.whole_program and (e == error.TooLarge or e == error.Inconsistent)) {
@@ -737,10 +739,11 @@ fn emitOne(
             return e;
         };
 
-        // A function with any trap is a fallback (plan 06-08b, D-18): its body is replaced by a declare, so
+        // A function with any trap but a software interrupt is a fallback (plan 06-08b, D-18): its body is replaced by a declare, so
         // its text, its tail targets and its traps are dropped. The reason is the first trap in VA order.
-        if (mode.whole_program and trapped.items.len > 0) {
-            return emitFallback(gpa, w, va, firstTrapReason(trapped.items), mode);
+        // An `int` stays a trap in the lifted body, at its own VA.
+        if (mode.whole_program) {
+            if (firstFallbackReason(trapped.items)) |reason| return emitFallback(gpa, w, va, reason, mode);
         }
 
         try w.append(round.text());
@@ -773,13 +776,14 @@ fn emitFallback(gpa: std.mem.Allocator, w: *ir.Writer, va: u32, reason: []const 
     if (mode.fallbacks) |list| try list.append(gpa, .{ .va = va, .reason = reason });
 }
 
-/// The reason of the first trap in VA order. The caller has checked that there is at least one trap.
-fn firstTrapReason(traps: []const emit.Trap) []const u8 {
-    var best = traps[0];
-    for (traps[1..]) |t| {
-        if (t.va < best.va) best = t;
+/// The reason of the first trap in VA order that is not a software interrupt, or null when none is.
+fn firstFallbackReason(traps: []const emit.Trap) ?[]const u8 {
+    var best: ?emit.Trap = null;
+    for (traps) |t| {
+        if (std.mem.eql(u8, t.reason, refuse.reason_int)) continue;
+        if (best == null or t.va < best.?.va) best = t;
     }
-    return best.reason;
+    return if (best) |b| b.reason else null;
 }
 
 /// Whole-program mode: the function at `va` is a trap-stub, a body of only the entry trap, and it is
@@ -1113,13 +1117,13 @@ test "lift refuses each form in the refusal list by name with its reason, exits 
     // Each row is one refused form placed after `mov eax, 0` (5 bytes), so the refused instruction is
     // at 0x00401005 and the function ends in ret. The line is the exact refusal the CLI prints.
     const rows = [_]struct { bytes: []const u8, line: []const u8 }{
-        .{ .bytes = &.{0xCC}, .line = "lift: 0x00401005: unsupported int3: trap instruction (Phase 6)\n" },
-        .{ .bytes = &.{ 0xCD, 0x80 }, .line = "lift: 0x00401005: unsupported int: trap instruction (Phase 6)\n" },
+        .{ .bytes = &.{0xCC}, .line = "lift: 0x00401005: unsupported int3: software interrupt\n" },
+        .{ .bytes = &.{ 0xCD, 0x80 }, .line = "lift: 0x00401005: unsupported int: software interrupt\n" },
         .{ .bytes = &.{0xEC}, .line = "lift: 0x00401005: unsupported in: port I/O\n" },
         .{ .bytes = &.{0xFA}, .line = "lift: 0x00401005: unsupported cli: interrupt flag\n" },
         .{ .bytes = &.{0x37}, .line = "lift: 0x00401005: unsupported aaa: BCD (not in Phase 4 set)\n" },
         .{ .bytes = &.{ 0x62, 0x00 }, .line = "lift: 0x00401005: unsupported bound: system or segment instruction\n" },
-        .{ .bytes = &.{ 0x8E, 0xD8 }, .line = "lift: 0x00401005: unsupported mov: segment register move\n" },
+        .{ .bytes = &.{ 0x8E, 0xE0 }, .line = "lift: 0x00401005: unsupported mov: segment register move\n" },
         .{ .bytes = &.{ 0xCF }, .line = "lift: 0x00401005: unsupported iretd: far control transfer\n" },
         .{ .bytes = &.{ 0x0F, 0xA2 }, .line = "lift: 0x00401005: unsupported cpuid: CPU identification or timing\n" },
         .{ .bytes = &.{ 0xC8, 0x10, 0x00, 0x01 }, .line = "lift: 0x00401005: unsupported enter: enter with nesting level above 0 (not lifted)\n" },

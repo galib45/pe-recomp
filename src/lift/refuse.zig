@@ -19,7 +19,8 @@ pub const Class = struct {
 pub const classes = [_]Class{
     .{ .isa_prefixes = &.{"X87"}, .mnemonics = &.{"fwait"}, .reason = "x87 (Phase 5)" },
     .{ .isa_prefixes = &.{ "SSE", "SSSE", "MMX", "AVX", "3DNOW" }, .reason = "SSE or MMX (later phase)" },
-    .{ .mnemonics = &.{ "int", "int3", "into", "hlt", "ud2" }, .reason = "trap instruction (Phase 6)" },
+    .{ .mnemonics = &.{ "int", "int3" }, .reason = reason_int },
+    .{ .mnemonics = &.{ "into", "hlt", "ud2" }, .reason = "trap instruction (Phase 6)" },
     .{ .mnemonics = &.{ "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd" }, .reason = "port I/O" },
     .{ .mnemonics = &.{ "cli", "sti" }, .reason = "interrupt flag" },
     .{ .mnemonics = &.{ "aaa", "aas", "daa", "das", "aam", "aad" }, .reason = "BCD (not in Phase 4 set)" },
@@ -38,6 +39,10 @@ pub const Diag = struct {
     va: u32 = 0,
     reason: []const u8 = "",
 };
+
+/// `int n` and `int3`. Whole mode keeps the function and traps at the instruction; every other refusal
+/// makes the function a fallback. Function mode refuses it like the rest.
+pub const reason_int = "software interrupt";
 
 /// Reasons for the prefix and operand classes that the table above does not name.
 pub const reason_lock = "lock prefix";
@@ -88,7 +93,7 @@ fn scanPrefixes(bytes: []const u8) Scan {
 /// The reason a decoded instruction is refused, or null when lowering may handle it. `bytes` are the
 /// instruction's own bytes. Segment, lock and address-size prefixes come from the decoder attributes;
 /// the rep prefixes and the far return opcodes come from the bytes. es and cs are not refused: they
-/// are flat memory, because segment-register writes are refused (research assumption A5) and the
+/// are flat memory: es and ds always hold the flat selector (`flatSelector`), and the
 /// Linux host defines no CS base (plan 06-07 Task 1). ss stays refused: no check was run for it.
 pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
     if (decode.hasAttr(insn, decode.attr_has_lock)) return reason_lock;
@@ -125,16 +130,33 @@ pub fn check(insn: *const decode.Insn, bytes: []const u8) ?[]const u8 {
         if (strings.formOf(mnem) == null or !strings.hasIntegerIsa(insn)) return reason_rep_non_string;
     }
     if (scan.opcode == 0xCA or scan.opcode == 0xCB) return reason_far; // retf: Zydis reports it as ret
-    if (hasSegmentRegisterOperand(insn)) return reason_segment_move;
+    if (refusedSegmentOperand(insn, mnem)) return reason_segment_move;
     if (hasPointerOperand(insn)) return reason_far;
     return null;
 }
 
-/// True when an operand is a segment register (a mov to or from ds, es, ss, or push and pop of one).
-fn hasSegmentRegisterOperand(insn: *const decode.Insn) bool {
+/// The constant selector of a flat segment, or null for fs and gs. The values are the ones a 32-bit
+/// process sees on a 64-bit Windows or Linux host.
+pub fn flatSelector(reg: u32) ?u16 {
+    return switch (reg) {
+        decode.register_es, decode.register_es + 2, decode.register_es + 3 => 0x2B, // es, ss, ds
+        decode.register_es + 1 => 0x23, // cs
+        else => null, // fs, gs
+    };
+}
+
+/// True when a segment register operand has no lowering. mov and push read es, cs, ss and ds; mov and
+/// pop write es and ds only.
+fn refusedSegmentOperand(insn: *const decode.Insn, mnem: []const u8) bool {
     var i: usize = 0;
     while (decode.operand(insn, i)) |op| : (i += 1) {
-        if (op.type == decode.operand_register and decode.isSegmentRegister(op.reg)) return true;
+        if (op.type != decode.operand_register or !decode.isSegmentRegister(op.reg)) continue;
+        if (flatSelector(op.reg) == null) return true;
+        if (std.mem.eql(u8, mnem, "push")) continue;
+        const is_mov = std.mem.eql(u8, mnem, "mov");
+        if (is_mov and i == 1) continue;
+        if (!is_mov and !std.mem.eql(u8, mnem, "pop")) return true;
+        if (op.reg != decode.register_es and op.reg != decode.register_es + 3) return true;
     }
     return false;
 }
@@ -158,8 +180,8 @@ fn reasonOf(bytes: []const u8) ?[]const u8 {
 test "refuse: every class in the table refuses its form with its reason" {
     // One row per refused form. A row whose reason is null means the form is not refused.
     const rows = [_]struct { bytes: []const u8, reason: []const u8 }{
-        .{ .bytes = &.{0xCC}, .reason = "trap instruction (Phase 6)" }, // int3
-        .{ .bytes = &.{ 0xCD, 0x80 }, .reason = "trap instruction (Phase 6)" }, // int 0x80
+        .{ .bytes = &.{0xCC}, .reason = reason_int }, // int3
+        .{ .bytes = &.{ 0xCD, 0x80 }, .reason = reason_int }, // int 0x80
         .{ .bytes = &.{0xCE}, .reason = "trap instruction (Phase 6)" }, // into
         .{ .bytes = &.{0xF4}, .reason = "trap instruction (Phase 6)" }, // hlt
         .{ .bytes = &.{ 0x0F, 0x0B }, .reason = "trap instruction (Phase 6)" }, // ud2
@@ -176,8 +198,10 @@ test "refuse: every class in the table refuses its form with its reason" {
         .{ .bytes = &.{ 0x0F, 0x00, 0x20 }, .reason = "system or segment instruction" }, // verr [eax]
         .{ .bytes = &.{ 0x0F, 0x00, 0x00 }, .reason = "system or segment instruction" }, // sldt [eax]
         .{ .bytes = &.{ 0xC4, 0x00 }, .reason = "system or segment instruction" }, // les eax, [eax]
-        .{ .bytes = &.{ 0x8E, 0xD8 }, .reason = "segment register move" }, // mov ds, eax
-        .{ .bytes = &.{ 0x8C, 0xC0 }, .reason = "segment register move" }, // mov eax, es
+        .{ .bytes = &.{ 0x8E, 0xE0 }, .reason = "segment register move" }, // mov fs, eax
+        .{ .bytes = &.{ 0x8E, 0xD0 }, .reason = "segment register move" }, // mov ss, eax
+        .{ .bytes = &.{ 0x0F, 0xA0 }, .reason = "segment register move" }, // push fs
+        .{ .bytes = &.{ 0x8C, 0xE8 }, .reason = "segment register move" }, // mov eax, gs
         .{ .bytes = &.{ 0x9A, 0, 0, 0, 0, 0, 0 }, .reason = "far control transfer" }, // call far
         .{ .bytes = &.{ 0xEA, 0, 0, 0, 0, 0, 0 }, .reason = "far control transfer" }, // jmp far
         .{ .bytes = &.{0xCB}, .reason = "far control transfer" }, // retf
