@@ -17,7 +17,7 @@ pe-recomp is a toolkit, not a finished game port. A game project uses it as a li
 - Integer, flag and control-flow instructions are lifted.
 - x87 loads, stores, conversions, constants and arithmetic and compares are lifted, each form checked against the native CPU at 53-bit precision; some rarer forms (`fsqrt`, `fprem`, `fcomi` and others) are still refused. The lifted code uses 64-bit doubles, so results can differ from real 80-bit x87 (see `.planning/phases/05-x87-floating-point-lifting/05-PRECISION-POLICY.md`).
 - Instructions not yet supported are refused by name, or trapped at run time with a logged reason.
-- **First whole game:** thotd-recomp builds and runs on Linux using this lift. At the last game run 4038 of 4366 functions came from pe-recomp. Since then 4169 functions are found and 177 fall back (not yet run in the game). See `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/06-09-RUN-LOG.md`.
+- **First whole game:** thotd-recomp builds and runs on Linux using this lift, with 4010 of 4171 functions from pe-recomp. The build still copies 20 function bodies from the old lifter and has 146 trap stubs; a 100 s headless run (menus and attract mode) called one old body. See `.planning/phases/06-whole-program-lift-into-a-pcrecomp-style-host/06-09-RUN-LOG.md`.
 
 ## Requirements
 

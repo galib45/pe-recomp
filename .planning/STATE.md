@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-15)
 
 Phase: 6 (whole-program lift into thotd-recomp) - 06-01 to 06-10 done, 06-11 ledger written; phase not passed (criteria 1 and 2 open, INT-01 Pending)
 Status: MVP reached 2026-12-30: thotd builds, reaches the title screen and plays on Linux (06-09-RUN-LOG.md)
-Gaps (2026-12-30, at e707add): 177 of 4169 functions fall back (with the thotd config). The game was last built and run at 951dd82, before the analysis and segment-register changes. The game change is a patch (06-09-thotd.patch) not yet applied to thotd-recomp
-Old-C functions actually called in an 80 s headless run (at f8dc45d, 16): 0057BC33 0059368D 005936C6 0058781F 00593666 0058E221 00563440 005796F4 0058D054 00411940 0041196C 00411A60 00587F8A 0058E914 0043E304 004776C8. Menus/attract only. The thotd seed list is still needed (without it: 3059 functions instead of 4169); seed 0x0044B070 should be 0x0044B071 (now in 06-09-thotd.patch). Log old-C calls with THOTD_LOG_OLDC=1 (see README). In progress: fs: and leftover instructions, native mid-function entries, setjmp/longjmp
-Phase 5: 05-01, 05-02 and most of 05-03 to 05-06 landed in 2607f00 and 1b7db56 without per-plan summaries; 05-07 and verification open. x87 drift not measured; game rendering with lifted x87 not compared with the old build
+Gaps (2026-12-30, at 41a062a): 161 of 4171 functions fall back; the game build copies 20 old-C bodies and has 146 trap stubs. A 100 s headless run (menus/attract) called one old body, 00587F8A (x87 fyl2x not lifted). Gameplay not covered. The game change is a patch (06-09-thotd.patch) not yet applied to thotd-recomp. Log old-C calls with THOTD_LOG_OLDC=1 (see README)
+Landed without GSD plans or summaries: fs: and segment forms, 16-bit push/pop, 8/16-bit divide, fprem, lifted mid-function entries, guest setjmp/longjmp ([setjmp] config). Roadmap still places SEH and calling conventions in Phase 9
+Phase 5: 05-01, 05-02 and most of 05-03 to 05-06 landed without per-plan summaries; 05-07 and verification open. x87 drift not measured; rendering not compared with the old build
 Next: compare frames of the x87 build with the old build, then close Phase 5
 
 ## Performance Metrics

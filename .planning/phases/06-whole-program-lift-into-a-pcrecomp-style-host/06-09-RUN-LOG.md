@@ -26,6 +26,8 @@ On this machine, `~/.cache/pe-recomp-p11/repro.sh` sets the paths, builds pe-rec
 
 At pe-recomp `f8dc45d`, an 80 s headless run (menus and attract mode only) called 16 of the 44 old bodies: 0057BC33 0059368D 005936C6 0058781F 00593666 0058E221 00563440 005796F4 0058D054 00411940 0041196C 00411A60 00587F8A 0058E914 0043E304 004776C8. No trap stub was hit. The counts elsewhere in this log are from the earlier `bedf30c` run.
 
+At `41a062a` (fs:, leftover instructions, lifted mid-function entries, `[setjmp]`): 4010 of 4171 functions from pe-recomp, 20 old-C bodies, 146 trap stubs. A 100 s headless run called one old body, 00587F8A. The patch now sets `[setjmp]`, empties `[fallback] functions` and compiles `pe_recomp_setjmp.c`.
+
 The patch also corrects seed 0x0044B070 to 0x0044B071.
 
 ## The crash
