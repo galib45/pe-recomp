@@ -16,6 +16,7 @@ const cfg_graph = @import("lift/cfg.zig");
 const emit = @import("lift/emit.zig");
 const refuse = @import("lift/refuse.zig");
 const whole = @import("lift/whole.zig");
+const setjmp = @import("lift/setjmp.zig");
 const inputs = @import("analyze/inputs.zig");
 const discover = @import("analyze/discover.zig");
 
@@ -187,7 +188,7 @@ pub fn runWith(
     defer analysis.deinit(gpa);
     if (opts.all) {
         const extern_names: []const []const u8 = if (cfg_holder) |*c| c.extern_functions else &.{};
-        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names, shifted.wrap, shifted.fallback, shifted.extern_dispatch);
+        return liftAll(io, gpa, out, err, opts, bytes, rebased, rlayout, &analysis, extern_names, shifted.wrap, shifted.fallback, shifted.extern_dispatch, shifted.setjmp);
     }
     var starts: std.ArrayList(u32) = .empty;
     defer starts.deinit(gpa);
@@ -290,6 +291,7 @@ fn liftAll(
     wrapped: []const u32,
     forced_fallback: []const u32,
     extern_dispatch: []const u32,
+    sj: ?setjmp.Config,
 ) u8 {
     const raw = gpa.alloc(u32, analysis.functions.len) catch {
         err.print("lift: out of memory\n", .{}) catch {};
@@ -323,6 +325,25 @@ fn liftAll(
             opts.config_path orelse "(no config)", bad -% rebased.delta,
         }) catch {};
         return 1;
+    }
+
+    // `[setjmp]`: both routines must be starts, and a wrapped or fallback one would not get its new body.
+    if (sj) |c| {
+        const pair = [_]u32{ c.setjmp, c.longjmp };
+        for (pair) |va| {
+            const why = if (std.mem.indexOfScalar(u32, vas, va) == null)
+                "is not a function start found by analyze (add it to seeds.functions)"
+            else if (std.mem.indexOfScalar(u32, wrapped, va) != null)
+                "is also in wrap.functions"
+            else if (std.mem.indexOfScalar(u32, forced_fallback, va) != null)
+                "is also in fallback.functions"
+            else
+                continue;
+            err.print("lift: config: {s}: setjmp: 0x{x:0>8} {s}\n", .{
+                opts.config_path orelse "(no config)", va -% rebased.delta, why,
+            }) catch {};
+            return 1;
+        }
     }
 
     // `[output] extern_dispatch` (generic): a mid-function entry is never a function start. A listed VA
@@ -362,6 +383,7 @@ fn liftAll(
         const hi = @min(lo + whole.functions_per_unit, vas.len);
         var w = ir.Writer.init(gpa);
         defer w.deinit();
+        w.sj.config = sj;
         if (!emitModuleWhole(gpa, &w, rebased.bytes, rlayout, vas[lo..hi], vas, switches, @intCast(made), wrapped, opts.trace_enter, forced_fallback, &traps, &fallbacks, err)) return 1;
         unit_texts[made] = gpa.dupe(u8, w.text()) catch {
             err.print("lift: out of memory\n", .{}) catch {};
@@ -414,6 +436,7 @@ fn liftAll(
         .wrapped = wrapped,
         .fallbacks = fallbacks.items,
         .extern_dispatch = extern_dispatch,
+        .setjmp = sj != null,
     };
 
     std.Io.Dir.cwd().createDirPath(io, opts.out_dir) catch |e| {
@@ -688,6 +711,7 @@ fn emitModuleBody(
     try profile.emitPrelude(w);
     if (mode.whole_program) try profile.emitTrapDeclare(w);
     if (mode.trace_enter) try profile.emitTraceDeclare(w);
+    try setjmp.emitDeclares(w);
     try alu.emitDeclares(w);
     try shifts.emitDeclares(w);
     var tails: std.ArrayList(u32) = .empty;
@@ -722,6 +746,7 @@ fn emitOne(
     tails: *std.ArrayList(u32),
     err: *std.Io.Writer,
 ) EmitError!void {
+    if (try setjmp.emitBody(w, va)) return;
     // A function the config puts in `[fallback] functions` is a declare with no body (plan 06-08b, D-18).
     // The decision needs no build, so it comes first.
     if (mode.whole_program and std.mem.indexOfScalar(u32, mode.forced_fallback, va) != null) {
@@ -770,6 +795,7 @@ fn emitOne(
         var round = ir.Writer.init(gpa);
         defer round.deinit();
         round.callees = w.callees;
+        round.sj = w.sj;
         var round_tails: std.ArrayList(u32) = .empty;
         defer round_tails.deinit(gpa);
         var opts: emit.Options = .{ .whole = mode.whole_program, .trace_enter = mode.trace_enter, .traps = trapped.items };
@@ -890,6 +916,8 @@ const ShiftedConfig = struct {
     fallback: []u32,
     /// `[output] extern_dispatch`, shifted and sorted ascending.
     extern_dispatch: []u32,
+    /// `[setjmp]`, shifted.
+    setjmp: ?setjmp.Config,
 
     fn init(gpa: std.mem.Allocator, c: ?*const config.Config, delta: u32) std.mem.Allocator.Error!ShiftedConfig {
         const entry = try gpa.alloc(u32, if (c) |cc| cc.entry_points.len else 0);
@@ -911,10 +939,15 @@ const ShiftedConfig = struct {
             for (cc.fallback_functions, fallback) |v, *o| o.* = v +% delta;
             for (cc.extern_dispatch, extern_dispatch) |v, *o| o.* = v +% delta;
         }
+        var sj: ?setjmp.Config = if (c) |cc| cc.setjmp else null;
+        if (sj) |*p| {
+            p.setjmp +%= delta;
+            p.longjmp +%= delta;
+        }
         std.mem.sort(u32, wrap, {}, std.sort.asc(u32));
         std.mem.sort(u32, fallback, {}, std.sort.asc(u32));
         std.mem.sort(u32, extern_dispatch, {}, std.sort.asc(u32));
-        return .{ .entry = entry, .seeds = seeds, .skip = skip, .wrap = wrap, .fallback = fallback, .extern_dispatch = extern_dispatch };
+        return .{ .entry = entry, .seeds = seeds, .skip = skip, .wrap = wrap, .fallback = fallback, .extern_dispatch = extern_dispatch, .setjmp = sj };
     }
 
     fn deinit(self: *ShiftedConfig, gpa: std.mem.Allocator) void {

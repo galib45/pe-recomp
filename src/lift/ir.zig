@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const callee = @import("callee.zig");
+const setjmp = @import("setjmp.zig");
 
 /// Deterministic textual LLVM IR writer (LIFT-01). Output is built in memory and
 /// written by the caller only after the whole lift succeeds.
@@ -18,6 +19,8 @@ pub const Writer = struct {
     callees: callee.Namer = .{},
     /// The function being emitted has an x87 compare, so its entry block declares `%x87_cc`.
     x87_cc: bool = false,
+    /// The guest's setjmp pair (config `[setjmp]`) and the landing pads of the function being emitted.
+    sj: setjmp.State = .{},
 
     pub fn init(gpa: std.mem.Allocator) Writer {
         return .{ .buf = std.Io.Writer.Allocating.init(gpa) };

@@ -64,6 +64,8 @@ test {
     _ = @import("lift/emit.zig");
     _ = @import("lift/corpus.zig");
     _ = @import("lift/x87_test.zig");
+    _ = @import("lift/setjmp.zig");
+    _ = @import("lift/setjmp_test.zig");
     _ = @import("lift/game_test.zig");
     _ = @import("pe/pe32.zig");
     _ = @import("pe/imports.zig");

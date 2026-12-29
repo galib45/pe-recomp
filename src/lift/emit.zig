@@ -7,6 +7,7 @@ const x86 = @import("x86.zig");
 const x87 = @import("x87.zig");
 const refusal = @import("refuse.zig");
 const flags = @import("flags.zig");
+const setjmp = @import("setjmp.zig");
 const decode = @import("../x86/decode.zig");
 
 /// Errors of emitting one function: a write failure, or a refusal already printed to `err` (its
@@ -93,6 +94,7 @@ pub fn emitFunctionWith(
         } else false;
         if (has) break true;
     } else false;
+    w.sj.begin(g);
     try profile.emitEntry(w, g.function_va, opts.whole, opts.trace_enter);
     var k: u32 = 0;
     for (g.blocks) |blk| {
@@ -183,6 +185,12 @@ fn emitBlock(w: *ir.Writer, blk: *const cfg_mod.Block, func_va: u32, err: *std.I
             try x86.noteInsn(w, d.va, &d.insn);
             try x86.lowerSwitch(w, d.va, &d.insn, blk.term.table, err, &opts.diag);
             ended = true;
+            continue;
+        }
+        if (w.sj.isSite(d)) {
+            try checkBranch(d, bytes, err, &opts.diag);
+            try x86.noteInsn(w, d.va, &d.insn);
+            try setjmp.emitSite(w, func_va, d.insn.branch_target, d.va +% d.len());
             continue;
         }
         const step = try x86.lowerInsn(w, d.va, func_va, bytes, &d.insn, err, &opts.diag);

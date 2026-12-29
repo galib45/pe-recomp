@@ -672,7 +672,7 @@ pub fn exitedOk(term: std.process.Child.Term) bool {
 }
 
 /// Run `zig cc` (or any command) with stdout and stderr captured, and fail on a non-zero exit.
-fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+pub fn runChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const res = try std.process.run(gpa, io, .{ .argv = argv });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
@@ -2916,7 +2916,7 @@ fn runInterop(gpa: std.mem.Allocator, io: std.Io, image: []const u8, continue_mo
 
 /// PE32 image whose `.text` is `code` at RVA 0x1000 (VA 0x00401000), entry at 0x00401000, no relocations.
 /// The caller frees the result.
-fn buildCodeFixture(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
+pub fn buildCodeFixture(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
     const bytes = try pe32.build(gpa, .{
         .sections = &.{.{
             .name = ".text",
@@ -2936,7 +2936,7 @@ fn buildCodeFixture(gpa: std.mem.Allocator, code: []const u8) ![]u8 {
 
 /// Write `image` as in/game.exe and `cfg_text` as in/lift.toml under `tmp`, then run
 /// `lift <exe> --all --base 0x00400000 --config <cfg> --out <tmp>/<out_name>`. Returns the exit code.
-fn runAllConfigured(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []const u8, cfg_text: []const u8, out_name: []const u8) !u8 {
+pub fn runAllConfigured(gpa: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, image: []const u8, cfg_text: []const u8, out_name: []const u8) !u8 {
     try tmp.dir.createDirPath(io, "in");
     try tmp.dir.createDirPath(io, out_name);
     try tmp.dir.writeFile(io, .{ .sub_path = "in/game.exe", .data = image });

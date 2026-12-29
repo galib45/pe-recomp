@@ -22,6 +22,9 @@ pub fn build(b: *std.Build) void {
     _ = rt_files.addCopyFile(b.path("runtime/pe_recomp_rt.c"), "pe_recomp_rt.c");
     const rt_embed = rt_files.add("pe_recomp_rt_embed.zig", "pub const source = @embedFile(\"pe_recomp_rt.c\");\n");
     root_module.addAnonymousImport("pe_recomp_rt", .{ .root_source_file = rt_embed });
+    _ = rt_files.addCopyFile(b.path("runtime/pe_recomp_setjmp.c"), "pe_recomp_setjmp.c");
+    const sj_embed = rt_files.add("pe_recomp_setjmp_embed.zig", "pub const source = @embedFile(\"pe_recomp_setjmp.c\");\n");
+    root_module.addAnonymousImport("pe_recomp_setjmp", .{ .root_source_file = sj_embed });
 
     // Add include paths for Zydis and Zycore.
     root_module.addIncludePath(b.path("third_party/zydis/include"));

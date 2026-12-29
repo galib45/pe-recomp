@@ -12,6 +12,8 @@ const manifest = @import("manifest.zig");
 const rebase = @import("../pe/rebase.zig");
 /// `runtime/pe_recomp_rt.c`, embedded at build time (build.zig). Every output folder gets this copy (plan 06-06).
 const runtime = @import("pe_recomp_rt");
+/// `runtime/pe_recomp_setjmp.c`, embedded the same way. Written only when the config has `[setjmp]`.
+const runtime_setjmp = @import("pe_recomp_setjmp");
 
 /// One trap of the whole-program output (plan 06-03): the function it is in, the trapped instruction's
 /// VA, the fixed reason, and the index of the unit that holds it.
@@ -58,6 +60,8 @@ pub const Program = struct {
     /// mid-function entry: dispatched as `sub_<VA8>` and declared in recomp_funcs.h, never a function start.
     /// The body is in the last unit, or the host's when `fallbacks` lists the VA.
     extern_dispatch: []const u32 = &.{},
+    /// The config has `[setjmp]`: the units need pe_recomp_setjmp.c.
+    setjmp: bool = false,
 };
 
 /// `fallback.txt` (plan 06-08b): one line per fallback function, `0x<VA8> <reason>`, sorted by VA. An empty
@@ -295,6 +299,11 @@ pub fn writeProgram(
     // pe-recomp tree. The bytes are the embedded file's, the same on every run (research T-06-13).
     if (!writeAtomic(io, out_dir, "pe_recomp_rt.c", runtime.source, err)) return false;
     out.print("lift: wrote {s}/pe_recomp_rt.c\n", .{dir_name}) catch {};
+
+    if (p.setjmp) {
+        if (!writeAtomic(io, out_dir, "pe_recomp_setjmp.c", runtime_setjmp.source, err)) return false;
+        out.print("lift: wrote {s}/pe_recomp_setjmp.c\n", .{dir_name}) catch {};
+    }
 
     var man: std.Io.Writer.Allocating = .init(gpa);
     defer man.deinit();

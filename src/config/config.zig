@@ -1,5 +1,6 @@
 const std = @import("std");
 const toml = @import("toml.zig");
+const setjmp = @import("../lift/setjmp.zig");
 const testing = std.testing;
 
 /// Config files larger than this are rejected before parsing (T-01-05).
@@ -32,6 +33,9 @@ pub const Config = struct {
     /// `[fallback] functions` (plan 06-08b, D-18): function VAs whose bodies are not lifted under `lift --all`;
     /// each becomes a declare. Given in the input's coordinates; the lift shifts them by the rebase delta.
     fallback_functions: []const u32 = &.{},
+    /// `[setjmp]`: the guest's setjmp and longjmp and their jmp_buf convention (`lift --all` only). Given in the
+    /// input's coordinates; the lift shifts them by the rebase delta.
+    setjmp: ?setjmp.Config = null,
     /// `[image] base`: the base the image is rebased to. Null when the key is absent.
     image_base: ?u32 = null,
 
@@ -168,6 +172,8 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
             if (!std.mem.eql(u8, e.key, "functions")) return unknownKey(diag, t.name, e.key);
             cfg.fallback_functions = try functionList(a, diag, "fallback.functions", e.value);
         }
+    } else if (std.mem.eql(u8, t.name, "setjmp")) {
+        cfg.setjmp = try setjmpPair(diag, t);
     } else {
         return failKey(diag, t.name, "unknown table");
     }
@@ -176,6 +182,41 @@ fn applyTable(a: std.mem.Allocator, diag: *ConfigError, cfg: *Config, t: toml.Ta
 fn unknownKey(diag: *ConfigError, table: []const u8, key: []const u8) Failure {
     setKey(diag, "{s}.{s}", .{ table, key });
     return failReason(diag, "unknown key");
+}
+
+/// `[setjmp]`: `setjmp` and `longjmp` (function VAs) and `convention` (a name), all required.
+fn setjmpPair(diag: *ConfigError, t: toml.Table) Failure!setjmp.Config {
+    var set_va: ?u32 = null;
+    var long_va: ?u32 = null;
+    var convention: ?setjmp.Convention = null;
+    for (t.entries) |e| {
+        if (std.mem.eql(u8, e.key, "setjmp")) {
+            set_va = try functionVa(diag, "setjmp.setjmp", e.value);
+        } else if (std.mem.eql(u8, e.key, "longjmp")) {
+            long_va = try functionVa(diag, "setjmp.longjmp", e.value);
+        } else if (std.mem.eql(u8, e.key, "convention")) {
+            const name = switch (e.value) {
+                .string => |s| s,
+                else => return failKey(diag, "setjmp.convention", "expected a string"),
+            };
+            convention = std.meta.stringToEnum(setjmp.Convention, name) orelse
+                return failKey(diag, "setjmp.convention", "unknown convention (known: watcom)");
+        } else return unknownKey(diag, t.name, e.key);
+    }
+    const c: setjmp.Config = .{
+        .setjmp = set_va orelse return failKey(diag, "setjmp.setjmp", "missing"),
+        .longjmp = long_va orelse return failKey(diag, "setjmp.longjmp", "missing"),
+        .convention = convention orelse return failKey(diag, "setjmp.convention", "missing"),
+    };
+    if (c.setjmp == c.longjmp) return failKey(diag, "setjmp.longjmp", "same VA as setjmp.setjmp");
+    return c;
+}
+
+fn functionVa(diag: *ConfigError, key: []const u8, value: toml.Value) Failure!u32 {
+    return switch (value) {
+        .int => |x| std.math.cast(u32, x) orelse failKey(diag, key, "value exceeds u32"),
+        else => failKey(diag, key, "expected an integer"),
+    };
 }
 
 fn u32List(a: std.mem.Allocator, diag: *ConfigError, key: []const u8, value: toml.Value) Failure![]const u32 {

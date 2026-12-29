@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const ir = @import("ir.zig");
 const flags = @import("flags.zig");
+const setjmp = @import("setjmp.zig");
 
 /// Output ABI profile recomp32 (OD-1): the host interface of pcrecomp's recomp32
 /// runtime, used at the image's own base. Names and types follow
@@ -104,6 +105,7 @@ pub fn emitEntry(w: *ir.Writer, start_va: u32, whole: bool, trace: bool) !void {
         try w.line("  %x87_cc = alloca i32, align 4", .{});
         try w.line("  store i32 0, ptr %x87_cc, align 4", .{});
     }
+    try setjmp.emitEntry(w);
     try w.line("  store i32 {d}, ptr @g_cur_func, align 4", .{@as(i32, @bitCast(start_va))});
     for (reg_names) |name| {
         const t = w.tmp();
@@ -129,7 +131,7 @@ pub fn emitTraceDeclare(w: *ir.Writer) !void {
 }
 
 /// Store every register from its alloca to its global, the first half of every exit and tail.
-fn emitStoreRegs(w: *ir.Writer) !void {
+pub fn emitStoreRegs(w: *ir.Writer) !void {
     for (reg_names) |name| {
         const t = w.tmp();
         try w.line("  %t{d} = load i32, ptr %r_{s}, align 4", .{ t, name });
@@ -162,7 +164,7 @@ fn emitLoadFlags(w: *ir.Writer) !void {
 
 /// After a call returns: registers and flags from the callee's publication, then g_cur_func back
 /// to this function (RECOMP_CALL restores the caller's value after the callee's RECOMP_ENTER).
-fn emitReturnState(w: *ir.Writer, own_va: u32) !void {
+pub fn emitReturnState(w: *ir.Writer, own_va: u32) !void {
     try emitLoadRegs(w);
     try emitLoadFlags(w);
     try w.line("  store i32 {d}, ptr @g_cur_func, align 4", .{@as(i32, @bitCast(own_va))});
@@ -170,6 +172,11 @@ fn emitReturnState(w: *ir.Writer, own_va: u32) !void {
 
 /// Push the dummy return address at the new esp (RECOMP_CALL's PUSH32 of RECOMP_RETADDR).
 fn emitPushRetAddr(w: *ir.Writer) !void {
+    try emitPushRet(w, retaddr_ir);
+}
+
+/// Push `ret` at the new esp.
+pub fn emitPushRet(w: *ir.Writer, ret: i32) !void {
     const old = w.tmp();
     try w.line("  %t{d} = load i32, ptr %r_esp, align 4", .{old});
     const new = w.tmp();
@@ -179,7 +186,7 @@ fn emitPushRetAddr(w: *ir.Writer) !void {
     try w.line("  %t{d} = zext i32 %t{d} to i64", .{ wide, new });
     const p = w.tmp();
     try w.line("  %t{d} = getelementptr i8, ptr %mem, i64 %t{d}", .{ p, wide });
-    try w.line("  store i32 {d}, ptr %t{d}, align 1", .{ retaddr_ir, p });
+    try w.line("  store i32 {d}, ptr %t{d}, align 1", .{ ret, p });
 }
 
 /// Exit: store every register back to its global, publish the flags, then `ret void`.
@@ -187,6 +194,7 @@ fn emitPushRetAddr(w: *ir.Writer) !void {
 pub fn emitExit(w: *ir.Writer) !void {
     try emitStoreRegs(w);
     try flags.emitPublish(w);
+    try setjmp.emitLeave(w);
     try w.line("  ret void", .{});
 }
 
@@ -197,7 +205,8 @@ pub fn emitTail(w: *ir.Writer, target: u32) !void {
     try emitStoreRegs(w);
     try flags.emitPublish(w);
     var buf: [32]u8 = undefined;
-    try w.line("  musttail call void @{s}()", .{w.callees.symbol(&buf, target)});
+    try w.line("  {s} void @{s}()", .{ setjmp.tailCall(w), w.callees.symbol(&buf, target) });
+    try setjmp.emitLeave(w);
     try w.line("  ret void", .{});
 }
 
@@ -313,9 +322,11 @@ pub fn emitIndirectTail(w: *ir.Writer, target: ir.Val) !void {
     const r = try emitResolve(w, target);
     try w.line("unres{d}:", .{r.unres});
     try emitUnresolved(w, target);
+    try setjmp.emitLeave(w);
     try w.line("  ret void", .{});
     try w.line("go{d}:", .{r.go});
-    try w.line("  musttail call void %t{d}()", .{r.fn_t});
+    try w.line("  {s} void %t{d}()", .{ setjmp.tailCall(w), r.fn_t });
+    try setjmp.emitLeave(w);
     try w.line("  ret void", .{});
 }
 
@@ -343,6 +354,7 @@ pub fn emitSwitch(w: *ir.Writer, target: ir.Val, targets: []const u32) !void {
     try emitStoreRegs(w);
     try flags.emitPublish(w);
     try emitUnresolved(w, target);
+    try setjmp.emitLeave(w);
     try w.line("  ret void", .{});
 }
 
